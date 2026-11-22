@@ -170,6 +170,8 @@ class PluginManager
      */
     public function install(string $pluginCode): bool
     {
+        $this->assertValidPluginCode($pluginCode);
+
         $configFile = $this->getPluginPath($pluginCode) . '/config.json';
 
         if (!File::exists($configFile)) {
@@ -397,10 +399,23 @@ class PluginManager
     }
 
     /**
+     * 校验插件标识：只允许小写字母、数字与下划线，防止路径穿越。
+     * 供所有接收外部 code 的插件管理入口调用（防御纵深）。
+     */
+    protected function assertValidPluginCode(string $pluginCode): void
+    {
+        if (!preg_match('/^[a-z0-9_]+$/', $pluginCode)) {
+            throw new \Exception('插件标识格式非法');
+        }
+    }
+
+    /**
      * 启用插件
      */
     public function enable(string $pluginCode): bool
     {
+        $this->assertValidPluginCode($pluginCode);
+
         $plugin = $this->loadPlugin($pluginCode);
 
         if (!$plugin) {
@@ -446,6 +461,8 @@ class PluginManager
      */
     public function disable(string $pluginCode): bool
     {
+        $this->assertValidPluginCode($pluginCode);
+
         $plugin = $this->loadPlugin($pluginCode);
         if (!$plugin) {
             throw new \Exception('Plugin not found');
@@ -468,6 +485,8 @@ class PluginManager
      */
     public function uninstall(string $pluginCode): bool
     {
+        $this->assertValidPluginCode($pluginCode);
+
         $this->disable($pluginCode);
         $this->runMigrationsRollback($pluginCode);
         Plugin::query()->where('code', $pluginCode)->delete();
@@ -484,12 +503,16 @@ class PluginManager
      */
     public function delete(string $pluginCode): bool
     {
-        if (Plugin::where('code', $pluginCode)->exists()) {
-            $this->uninstall($pluginCode);
+        $this->assertValidPluginCode($pluginCode);
+
+        // 先校验再卸载，避免先删掉 DB 记录/回滚迁移后再抛异常留下不一致状态
+        if ($this->isCorePlugin($pluginCode)
+            || in_array($pluginCode, Plugin::PROTECTED_PLUGINS, true)) {
+            throw new \Exception('核心或受保护插件不允许删除');
         }
 
-        if ($this->isCorePlugin($pluginCode)) {
-            throw new \Exception('核心插件不允许删除');
+        if (Plugin::where('code', $pluginCode)->exists()) {
+            $this->uninstall($pluginCode);
         }
 
         $pluginPath = $this->getUserPluginPath($pluginCode);
@@ -525,6 +548,8 @@ class PluginManager
      */
     public function update(string $pluginCode): bool
     {
+        $this->assertValidPluginCode($pluginCode);
+
         $dbPlugin = Plugin::where('code', $pluginCode)->first();
         if (!$dbPlugin) {
             throw new \Exception('Plugin not installed: ' . $pluginCode);
@@ -617,7 +642,29 @@ class PluginManager
             throw new \Exception('插件配置文件格式错误');
         }
 
-        $targetPath = $this->getUserPluginPath($config['code']);
+        $pluginCode = $config['code'];
+
+        // 核心插件与受保护插件（支付/登录等）不允许被上传包覆盖。
+        // 上传只写 plugins/，虽 getPluginPath() 核心优先，仍需在落盘前拒绝，
+        // 避免留下同名影子目录引发后续加载/升级歧义。
+        if ($this->isCorePlugin($pluginCode)
+            || in_array($pluginCode, Plugin::PROTECTED_PLUGINS, true)) {
+            File::deleteDirectory($extractPath);
+            throw new \Exception('不允许上传覆盖核心或受保护插件');
+        }
+
+        // Str::studly 会折叠下划线写法（例如 my_plugin 与 my__plugin 均映射为 MyPlugin）。
+        // 若不校验此类碰撞，可用一个未安装的新 code 覆盖已安装插件的整个目录，
+        // 绕过版本比较并让插件在下次请求按旧 code 加载恶意代码。
+        foreach (Plugin::query()->pluck('code') as $existingCode) {
+            if ($existingCode !== $pluginCode
+                && Str::studly($existingCode) === Str::studly($pluginCode)) {
+                File::deleteDirectory($extractPath);
+                throw new \Exception('插件标识与已安装插件冲突');
+            }
+        }
+
+        $targetPath = $this->getUserPluginPath($pluginCode);
         if (File::exists($targetPath)) {
             $installedConfigPath = $targetPath . '/config.json';
             if (!File::exists($installedConfigPath)) {
@@ -641,8 +688,8 @@ class PluginManager
         File::deleteDirectory($pluginPath);
         File::deleteDirectory($extractPath);
 
-        if (Plugin::where('code', $config['code'])->exists()) {
-            return $this->update($config['code']);
+        if (Plugin::where('code', $pluginCode)->exists()) {
+            return $this->update($pluginCode);
         }
 
         return true;

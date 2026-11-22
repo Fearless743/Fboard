@@ -185,7 +185,7 @@ class PluginController extends Controller
     public function install(Request $request)
     {
         $request->validate([
-            'code' => 'required|string'
+            'code' => 'required|string|regex:/^[a-z0-9_]+$/'
         ]);
 
         try {
@@ -206,7 +206,7 @@ class PluginController extends Controller
     public function uninstall(Request $request)
     {
         $request->validate([
-            'code' => 'required|string'
+            'code' => 'required|string|regex:/^[a-z0-9_]+$/'
         ]);
 
         $code = $request->input('code');
@@ -235,7 +235,7 @@ class PluginController extends Controller
     public function upgrade(Request $request)
     {
         $request->validate([
-            'code' => 'required|string',
+            'code' => 'required|string|regex:/^[a-z0-9_]+$/',
         ]);
         try {
             $this->pluginManager->update($request->input('code'));
@@ -255,7 +255,7 @@ class PluginController extends Controller
     public function enable(Request $request)
     {
         $request->validate([
-            'code' => 'required|string'
+            'code' => 'required|string|regex:/^[a-z0-9_]+$/'
         ]);
 
         try {
@@ -276,7 +276,7 @@ class PluginController extends Controller
     public function disable(Request $request)
     {
         $request->validate([
-            'code' => 'required|string'
+            'code' => 'required|string|regex:/^[a-z0-9_]+$/'
         ]);
 
         $this->pluginManager->disable($request->input('code'));
@@ -292,7 +292,7 @@ class PluginController extends Controller
     public function getConfig(Request $request)
     {
         $request->validate([
-            'code' => 'required|string'
+            'code' => 'required|string|regex:/^[a-z0-9_]+$/'
         ]);
 
         try {
@@ -313,7 +313,7 @@ class PluginController extends Controller
     public function updateConfig(Request $request)
     {
         $request->validate([
-            'code' => 'required|string',
+            'code' => 'required|string|regex:/^[a-z0-9_]+$/',
             'config' => 'required|array'
         ]);
 
@@ -370,15 +370,16 @@ class PluginController extends Controller
     public function delete(Request $request)
     {
         $request->validate([
-            'code' => 'required|string'
+            'code' => 'required|string|regex:/^[a-z0-9_]+$/'
         ]);
 
         $code = $request->input('code');
 
-        // 检查是否为核心插件
-        if ($this->pluginManager->isCorePlugin($code)) {
+        // 检查是否为核心插件或受保护插件
+        if ($this->pluginManager->isCorePlugin($code)
+            || in_array($code, Plugin::PROTECTED_PLUGINS, true)) {
             return response()->json([
-                'message' => '该插件为系统核心插件，不允许删除'
+                'message' => '该插件为系统核心或受保护插件，不允许删除'
             ], 403);
         }
 
@@ -409,7 +410,7 @@ class PluginController extends Controller
     public function executeAction(Request $request)
     {
         $request->validate([
-            'code' => 'required|string',
+            'code' => 'required|string|regex:/^[a-z0-9_]+$/',
             'action' => 'required|string',
         ]);
 
@@ -439,7 +440,7 @@ class PluginController extends Controller
     public function getReadme(Request $request)
     {
         $request->validate([
-            'code' => 'required|string'
+            'code' => 'required|string|regex:/^[a-z0-9_]+$/'
         ]);
 
         $code = $request->input('code');
@@ -475,7 +476,7 @@ class PluginController extends Controller
     public function staticFiles(Request $request)
     {
         $request->validate([
-            'code' => 'required|string'
+            'code' => 'required|string|regex:/^[a-z0-9_]+$/'
         ]);
 
         $code = $request->input('code');

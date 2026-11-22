@@ -75,6 +75,7 @@ class Kernel extends HttpKernel
         'user' => \App\Http\Middleware\User::class,
         'maintenance' => \App\Http\Middleware\MaintenanceMode::class,
         'admin' => \App\Http\Middleware\Admin::class,
+        'super.admin' => \App\Http\Middleware\SuperAdmin::class,
         'client' => \App\Http\Middleware\Client::class,
         'staff' => \App\Http\Middleware\Staff::class,
         'log' => \App\Http\Middleware\RequestLog::class,

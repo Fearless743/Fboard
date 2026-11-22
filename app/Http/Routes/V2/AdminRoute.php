@@ -333,20 +333,24 @@ class AdminRoute
             ], function ($router) {
                 $router->get('/types', [PluginController::class, 'types']);
                 $router->get('/getPlugins', [PluginController::class, 'index']);
-                $router->post('/upload', [PluginController::class, 'upload']);
-                $router->post('/delete', [PluginController::class, 'delete']);
-                $router->post('install', [PluginController::class, 'install']);
-                $router->post('uninstall', [PluginController::class, 'uninstall']);
-                $router->post('enable', [PluginController::class, 'enable']);
-                $router->post('disable', [PluginController::class, 'disable']);
-                $router->get('config', [PluginController::class, 'getConfig']);
-                $router->post('config', [PluginController::class, 'updateConfig']);
-                $router->post('upgrade', [PluginController::class, 'upgrade']);
+
+                // 以下接口可执行插件代码或读写插件敏感配置，等价于服务器 RCE，
+                // 仅限 id=1 超级管理员（与普通管理员的提权防护保持一致）
+                $router->post('/upload', [PluginController::class, 'upload'])->middleware('super.admin');
+                $router->post('/delete', [PluginController::class, 'delete'])->middleware('super.admin');
+                $router->post('install', [PluginController::class, 'install'])->middleware('super.admin');
+                $router->post('uninstall', [PluginController::class, 'uninstall'])->middleware('super.admin');
+                $router->post('enable', [PluginController::class, 'enable'])->middleware('super.admin');
+                $router->post('disable', [PluginController::class, 'disable'])->middleware('super.admin');
+                $router->get('config', [PluginController::class, 'getConfig'])->middleware('super.admin');
+                $router->post('config', [PluginController::class, 'updateConfig'])->middleware('super.admin');
+                $router->post('upgrade', [PluginController::class, 'upgrade'])->middleware('super.admin');
+                $router->post('action', [PluginController::class, 'executeAction'])->middleware('super.admin');
+
                 $router->get('readme', [PluginController::class, 'getReadme']);
                 $router->get('staticFiles', [PluginController::class, 'staticFiles']);
                 $router->get('ui', [PluginController::class, 'uiExtensions']);
                 $router->get('ui/nav', [PluginController::class, 'uiNavigation']);
-                $router->post('action', [PluginController::class, 'executeAction']);
             });
 
             // 流量重置管理

@@ -87,6 +87,44 @@ class SafeZipTest extends TestCase
         $this->assertTrue($thrown, 'absolute entry must be rejected');
     }
 
+    public function test_rejects_symlink_entry(): void
+    {
+        $base = sys_get_temp_dir() . '/safezip-symlink-' . uniqid();
+        File::ensureDirectoryExists($base);
+        $this->cleanup[] = $base;
+
+        $zipPath = $base . '/test.zip';
+        $zip = new ZipArchive();
+        $zip->open($zipPath, ZipArchive::CREATE | ZipArchive::OVERWRITE);
+        $zip->addFromString('plugin/leak.txt', '/etc/passwd');
+        // S_IFLNK | 0777，模拟符号链接条目
+        $zip->setExternalAttributesName(
+            'plugin/leak.txt',
+            ZipArchive::OPSYS_UNIX,
+            0120777 << 16
+        );
+        $zip->addFromString('plugin/config.json', '{}');
+        $zip->close();
+
+        $target = $base . '/out';
+        File::ensureDirectoryExists($target);
+
+        $zip = new ZipArchive();
+        $this->assertTrue($zip->open($zipPath) === true);
+
+        $thrown = false;
+        try {
+            SafeZip::extractTo($zip, $target);
+        } catch (\Exception $e) {
+            $thrown = true;
+            $this->assertStringContainsString('符号链接', $e->getMessage());
+        }
+        $zip->close();
+
+        $this->assertTrue($thrown, 'symlink entry must be rejected');
+        $this->assertFileDoesNotExist($target . '/plugin/leak.txt');
+    }
+
     /**
      * @param  array<string, string>  $entries
      * @return array{0: string, 1: string} [zipPath, targetDir]

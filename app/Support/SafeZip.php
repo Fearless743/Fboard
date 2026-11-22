@@ -60,6 +60,15 @@ class SafeZip
             if (str_contains($normalized, "\0")) {
                 throw new Exception('压缩包包含非法条目名：' . $name);
             }
+
+            // 符号链接条目：ZipArchive::extractTo 会解引用（或在某些版本保留链接），
+            // 可把包外文件/路径带出目标目录，避开上面的路径名校验。
+            $opsys = 0;
+            $attr = 0;
+            if ($zip->getExternalAttributesIndex($i, $opsys, $attr)
+                && (($attr >> 16) & 0170000) === 0120000) {
+                throw new Exception('压缩包包含符号链接条目：' . $name);
+            }
         }
     }
 }

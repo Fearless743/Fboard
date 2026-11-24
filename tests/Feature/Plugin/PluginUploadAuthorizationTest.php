@@ -11,11 +11,10 @@ use Illuminate\Support\Str;
 use Tests\TestCase;
 
 /**
- * 插件管理接口的越权回归测试。
+ * 插件管理接口的权限回归测试。
  *
- * 背景：项目区分「超级管理员（id=1）」与「普通管理员（is_admin=1, id!=1）」，
- * 后者被禁止修改 is_admin、查看敏感配置；但插件上传/安装等价于服务器 RCE，
- * 若普通管理员可访问即可提权到超管同等权限。
+ * 背景：插件管理接口限超级管理员访问，判定为 id=1 或 is_admin=1；
+ * 普通用户与非管理员一律 403。用户提权/敏感配置仍限 id=1，不受此影响。
  */
 class PluginUploadAuthorizationTest extends TestCase
 {
@@ -83,24 +82,24 @@ class PluginUploadAuthorizationTest extends TestCase
         return 'auth_test_' . bin2hex(random_bytes(4));
     }
 
-    public function test_staff_admin_cannot_upload_plugin(): void
+    public function test_non_admin_cannot_upload_plugin(): void
     {
         $this->makeUser(['is_admin' => true]); // id=1 超级管理员
-        $staff = $this->makeUser(['is_admin' => true]); // id=2 普通管理员
+        $user = $this->makeUser(['is_admin' => false]); // id=2 普通用户
 
-        $res = $this->actingAs($staff, 'sanctum')->post(
+        $res = $this->actingAs($user, 'sanctum')->post(
             $this->pluginUrl('upload'),
             ['file' => $this->uploadPayload($this->randomCode())]
         );
 
+        // 非管理员先被 admin 中间件拦截（Unauthorized），到不了 super.admin
         $res->assertStatus(403);
-        $this->assertStringContainsString('仅超级管理员', (string) $res->json('message'));
     }
 
-    public function test_staff_admin_cannot_mutate_plugins(): void
+    public function test_non_admin_cannot_mutate_plugins(): void
     {
         $this->makeUser(['is_admin' => true]); // id=1
-        $staff = $this->makeUser(['is_admin' => true]); // id=2
+        $user = $this->makeUser(['is_admin' => false]); // id=2
 
         $cases = [
             ['install', ['code' => 'some_plugin']],
@@ -114,15 +113,44 @@ class PluginUploadAuthorizationTest extends TestCase
         ];
 
         foreach ($cases as [$endpoint, $payload]) {
-            $res = $this->actingAs($staff, 'sanctum')->postJson(
+            $res = $this->actingAs($user, 'sanctum')->postJson(
                 $this->pluginUrl($endpoint),
                 $payload
             );
-            $res->assertStatus(403, "普通管理员不应能调用 plugin/{$endpoint}");
+            $res->assertStatus(403, "普通用户不应能调用 plugin/{$endpoint}");
         }
 
         // 读取配置同样含插件密钥，限制为超管
-        $res = $this->actingAs($staff, 'sanctum')->getJson(
+        $res = $this->actingAs($user, 'sanctum')->getJson(
+            $this->pluginUrl('config') . '?code=some_plugin'
+        );
+        $res->assertStatus(403);
+    }
+
+    public function test_admin_can_manage_plugins(): void
+    {
+        $this->makeUser(['is_admin' => true]); // id=1
+        $admin = $this->makeUser(['is_admin' => true]); // id=2，is_admin=1
+
+        // 插件配置读写：is_admin=1 的管理员应通过权限校验
+        $res = $this->actingAs($admin, 'sanctum')->getJson(
+            $this->pluginUrl('config') . '?code=some_plugin'
+        );
+        $res->assertOk();
+
+        $res = $this->actingAs($admin, 'sanctum')->postJson(
+            $this->pluginUrl('config'),
+            ['code' => 'some_plugin', 'config' => ['key' => 'value']]
+        );
+        $res->assertStatus(400); // 插件配置结构不存在，业务报错而非 403
+        $this->assertStringNotContainsString('仅超级管理员', (string) $res->json('message'));
+    }
+
+    public function test_banned_admin_cannot_manage_plugins(): void
+    {
+        $admin = $this->makeUser(['is_admin' => true, 'banned' => true]);
+
+        $res = $this->actingAs($admin, 'sanctum')->getJson(
             $this->pluginUrl('config') . '?code=some_plugin'
         );
         $res->assertStatus(403);

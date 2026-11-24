@@ -335,7 +335,7 @@ class AdminRoute
                 $router->get('/getPlugins', [PluginController::class, 'index']);
 
                 // 以下接口可执行插件代码或读写插件敏感配置，等价于服务器 RCE，
-                // 仅限 id=1 超级管理员（与普通管理员的提权防护保持一致）
+                // 仅限超级管理员（id=1 或 is_admin=1，且未封禁）
                 $router->post('/upload', [PluginController::class, 'upload'])->middleware('super.admin');
                 $router->post('/delete', [PluginController::class, 'delete'])->middleware('super.admin');
                 $router->post('install', [PluginController::class, 'install'])->middleware('super.admin');

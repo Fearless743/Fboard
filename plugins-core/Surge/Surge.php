@@ -21,6 +21,7 @@ class Surge extends AbstractProtocol
         ProtocolTypes::ANYTLS,
         ProtocolTypes::SOCKS,
         ProtocolTypes::HTTP,
+        ProtocolTypes::SNELL,
     ];
     protected $protocolRequirements = [
         'surge.hysteria.protocol_settings.version' => [2 => '2398'],
@@ -65,6 +66,10 @@ class Surge extends AbstractProtocol
             }
             if ($item['type'] === ProtocolTypes::ANYTLS) {
                 $proxies .= self::buildAnyTLS($item['password'], $item);
+                $proxyGroup .= $item['name'] . ', ';
+            }
+            if ($item['type'] === ProtocolTypes::SNELL) {
+                $proxies .= self::buildSnell($item['password'], $item);
                 $proxyGroup .= $item['name'] . ', ';
             }
             if ($item['type'] === ProtocolTypes::SOCKS) {
@@ -218,6 +223,22 @@ class Surge extends AbstractProtocol
     }
 
     //参考文档: https://manual.nssurge.com/policy/proxy.html
+    public static function buildSnell($password, $server)
+    {
+        $protocolSettings = data_get($server, 'protocol_settings', []) ?: [];
+        $version = (int) data_get($protocolSettings, 'version', 5);
+        $config = [
+            "{$server['name']} = snell",
+            "{$server['host']}",
+            "{$server['port']}",
+            'psk=' . data_get($protocolSettings, 'psk', ''),
+            'client-id=' . $password,
+            'version=' . $version,
+            'udp-relay=true',
+        ];
+        return implode(', ', $config) . "\r\n";
+    }
+
     public static function buildAnyTLS($password, $server)
     {
         $protocol_settings = data_get($server, 'protocol_settings', []);

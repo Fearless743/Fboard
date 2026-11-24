@@ -92,6 +92,16 @@ class PasswordGenerators
     }
 
     /**
+     * Snell：由服务端 PSK 与用户 uuid 派生每用户 user key（客户端 id）。
+     * 节点侧用户列表的 uuid 字段会被该值覆盖（transform_node_user_uuid）。
+     */
+    public static function snell(Server $node, User $user): string
+    {
+        $psk = (string) data_get($node, 'protocol_settings.psk', '');
+        return substr(hash_hmac('sha256', (string) $user->uuid, $psk), 0, 32);
+    }
+
+    /**
      * 订阅侧 server_key（Shadowsocks 用 16 字节摘要）。
      */
     public static function shadowsocksServerKey(Server $node): ?string

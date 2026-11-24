@@ -253,6 +253,24 @@ class NodeConfigBuildersTest extends TestCase
         $this->assertSame(7, $config['sudoku_config']['handshake_timeout']);
     }
 
+    public function test_snell_builder(): void
+    {
+        $node = $this->server('snell', [
+            'version' => 6,
+            'psk' => 'snell-server-pre-shared-key',
+            'v6_mode' => 'unshaped',
+        ]);
+
+        $config = NodeConfigBuilders::snell($node, $this->baseConfig('snell'));
+
+        $this->assertSame('snell', $config['protocol']);
+        $this->assertSame(443, $config['server_port']);
+        $this->assertSame(6, $config['snell_version']);
+        $this->assertSame('snell-server-pre-shared-key', $config['snell_psk']);
+        $this->assertSame('none', $config['snell_obfs']);
+        $this->assertSame('unshaped', $config['snell_v6_mode']);
+    }
+
     public function test_shadowquic_defaults(): void
     {
         $node = $this->server('shadowquic', [

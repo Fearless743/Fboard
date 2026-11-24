@@ -21,6 +21,7 @@ class SingBox extends AbstractProtocol
         ProtocolTypes::SOCKS,
         ProtocolTypes::HTTP,
         ProtocolTypes::MASQUE,
+        ProtocolTypes::SNELL,
     ];
     private $config;
     const CUSTOM_TEMPLATE_FILE = 'resources/rules/custom.sing-box.json';
@@ -178,6 +179,9 @@ class SingBox extends AbstractProtocol
             if ($item['type'] === ProtocolTypes::HTTP) {
                 $httpConfig = $this->buildHttp($this->user['uuid'], $item);
                 $proxies[] = $httpConfig;
+            }
+            if ($item['type'] === ProtocolTypes::SNELL) {
+                $proxies[] = $this->buildSnell($item['password'], $item);
             }
             // NOTE: MASQUE 为 endpoint 类型节点，由 buildEndpoints() 单独下发，
             // 不进入 outbounds（sing-box masque-client 不是 outbound）。
@@ -775,6 +779,39 @@ class SingBox extends AbstractProtocol
             $array['password'] = $password;
         }
 
+        return $array;
+    }
+
+    protected function buildSnell($password, $server): array
+    {
+        $protocolSettings = data_get($server, 'protocol_settings', []);
+        $version = (int) data_get($protocolSettings, 'version', 5);
+        $array = [
+            'type' => 'snell',
+            'tag' => $server['name'],
+            'server' => $server['host'],
+            'server_port' => $server['port'],
+            'psk' => data_get($protocolSettings, 'psk', ''),
+            'userkey' => $password,
+            'version' => $version,
+        ];
+        if ($version === 5) {
+            $obfs = data_get($protocolSettings, 'obfs', 'none');
+            if ($obfs && $obfs !== 'none') {
+                $array['obfs_mode'] = $obfs;
+                if ($obfsHost = data_get($protocolSettings, 'obfs_host')) {
+                    $array['obfs_host'] = $obfsHost;
+                }
+            }
+        } else {
+            $mode = data_get($protocolSettings, 'v6_mode', 'default');
+            if ($mode && $mode !== 'default') {
+                $array['mode'] = $mode;
+            }
+        }
+        if (data_get($protocolSettings, 'reuse', false)) {
+            $array['reuse'] = true;
+        }
         return $array;
     }
 

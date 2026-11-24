@@ -267,6 +267,20 @@ class NodeConfigBuilders
         ];
     }
 
+    public static function snell(Server $node, array $baseConfig): array
+    {
+        $protocolSettings = $node->protocol_settings;
+
+        return [
+            ...$baseConfig,
+            'server_port' => (int) $node->server_port,
+            'snell_version' => (int) data_get($protocolSettings, 'version', 5),
+            'snell_psk' => (string) data_get($protocolSettings, 'psk', ''),
+            'snell_obfs' => (string) data_get($protocolSettings, 'obfs', 'none'),
+            'snell_v6_mode' => (string) data_get($protocolSettings, 'v6_mode', 'default'),
+        ];
+    }
+
     public static function trusttunnel(Server $node, array $baseConfig): array
     {
         $protocolSettings = $node->protocol_settings;

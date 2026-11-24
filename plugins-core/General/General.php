@@ -24,6 +24,7 @@ class General extends AbstractProtocol
         ProtocolTypes::SHADOWQUIC,
         ProtocolTypes::TRUSTTUNNEL,
         ProtocolTypes::MASQUE,
+        ProtocolTypes::SNELL,
     ];
 
     protected $protocolRequirements = [
@@ -51,6 +52,7 @@ class General extends AbstractProtocol
                 ProtocolTypes::SHADOWQUIC => self::buildShadowQUIC($item['password'], $item),
                 ProtocolTypes::TRUSTTUNNEL => self::buildTrustTunnel($item['password'], $item),
                 ProtocolTypes::MASQUE => self::buildMasque($item['password'], $item),
+                ProtocolTypes::SNELL => self::buildSnell($item['password'], $item),
                 default => '',
             };
         }
@@ -458,6 +460,35 @@ class General extends AbstractProtocol
 
 
 
+
+    public static function buildSnell($password, $server)
+    {
+        // snell://<psk>:<userkey>@host:port/?version=5&obfs=http&obfs-host=...#name
+        $protocolSettings = data_get($server, 'protocol_settings', []) ?: [];
+        $version = (int) data_get($protocolSettings, 'version', 5);
+        $name = rawurlencode((string) ($server['name'] ?? ''));
+        $userinfo = rawurlencode((string) data_get($protocolSettings, 'psk', '')) . ':' . rawurlencode((string) $password);
+        $params = ['version' => $version];
+        if ($version === 5) {
+            $obfs = data_get($protocolSettings, 'obfs', 'none');
+            if ($obfs && $obfs !== 'none') {
+                $params['obfs'] = $obfs;
+                if ($obfsHost = data_get($protocolSettings, 'obfs_host')) {
+                    $params['obfs-host'] = $obfsHost;
+                }
+            }
+        } else {
+            $mode = data_get($protocolSettings, 'v6_mode', 'default');
+            if ($mode && $mode !== 'default') {
+                $params['mode'] = $mode;
+            }
+        }
+        if (data_get($protocolSettings, 'reuse', false)) {
+            $params['reuse'] = '1';
+        }
+        $addr = Helper::wrapIPv6($server['host']);
+        return "snell://{$userinfo}@{$addr}:{$server['port']}/?" . http_build_query($params) . "#{$name}\r\n";
+    }
 
     public static function buildAnyTLS($password, $server)
     {

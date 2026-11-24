@@ -20,6 +20,7 @@ class Shadowrocket extends AbstractProtocol
         ProtocolTypes::SOCKS,
         ProtocolTypes::MIERU,
         ProtocolTypes::SUDOKU,
+        ProtocolTypes::SNELL,
     ];
 
     protected $protocolRequirements = [
@@ -66,6 +67,9 @@ class Shadowrocket extends AbstractProtocol
             }
             if ($item['type'] === ProtocolTypes::ANYTLS) {
                 $uri .= self::buildAnyTLS($item['password'], $item);
+            }
+            if ($item['type'] === ProtocolTypes::SNELL) {
+                $uri .= self::buildSnell($item['password'], $item);
             }
             if ($item['type'] === ProtocolTypes::SOCKS) {
                 $uri .= self::buildSocks($item['password'], $item);
@@ -458,6 +462,28 @@ class Shadowrocket extends AbstractProtocol
         $uri = "tuic://{$addr}:{$server['port']}?{$query}#{$name}";
         $uri .= "\r\n";
         return $uri;
+    }
+
+    public static function buildSnell($password, $server)
+    {
+        $protocolSettings = data_get($server, 'protocol_settings', []) ?: [];
+        $version = (int) data_get($protocolSettings, 'version', 5);
+        $name = rawurlencode((string) ($server['name'] ?? ''));
+        $userinfo = rawurlencode((string) data_get($protocolSettings, 'psk', '')) . ':' . rawurlencode((string) $password);
+        $params = ['version' => $version];
+        if ($version === 5) {
+            $obfs = data_get($protocolSettings, 'obfs', 'none');
+            if ($obfs && $obfs !== 'none') {
+                $params['obfs'] = $obfs;
+            }
+        } else {
+            $mode = data_get($protocolSettings, 'v6_mode', 'default');
+            if ($mode && $mode !== 'default') {
+                $params['mode'] = $mode;
+            }
+        }
+        $addr = Helper::wrapIPv6($server['host']);
+        return "snell://{$userinfo}@{$addr}:{$server['port']}/?" . http_build_query($params) . "#{$name}\r\n";
     }
 
     public static function buildAnyTLS($password, $server)

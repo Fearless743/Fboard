@@ -24,6 +24,7 @@ class Plugin extends AbstractPlugin
         $this->registerSudoku();
         $this->registerTrustTunnel();
         $this->registerMasque();
+        $this->registerSnell();
     }
 
     /**
@@ -658,6 +659,56 @@ class Plugin extends AbstractPlugin
             'endpoint_private_key' => 'required|string',
             'endpoint_public_key' => 'required|string',
         ], '[masque]', self::builder('masque'), self::password('masque'), [], true);
+    }
+
+    private function registerSnell(): void
+    {
+        // Snell（sing-snell）：服务端支持 v5（可选 HTTP/TLS obfs）与 v6（三种流量形态），
+        // UDP 固定承载在 TCP 连接内。服务端 PSK + 每用户 user key 双因子鉴权。
+        $this->registerProtocolDefinition(ProtocolTypes::SNELL, 'Snell', [
+            'version' => [
+                'type' => 'integer',
+                'default' => 5,
+                'label' => '协议版本',
+                'options' => ['5' => 'v5（obfs）', '6' => 'v6（unshaped/raw）'],
+                'description' => 'v5 支持 HTTP/TLS 混淆；v6 使用流量形态伪装，无 obfs。',
+            ],
+            'psk' => [
+                'type' => 'string',
+                'default' => null,
+                'label' => '服务端 PSK',
+                'description' => '至少 12 字节的预共享密钥（v6 强制要求），需与客户端一致。',
+                'placeholder' => 'snell-server-pre-shared-key',
+            ],
+            'obfs' => [
+                'type' => 'string',
+                'default' => 'none',
+                'label' => '混淆模式 (v5)',
+                'options' => ['none' => '无', 'http' => 'HTTP', 'tls' => 'TLS'],
+                'show_when' => ['version' => '5'],
+                'description' => '仅 v5 生效；v6 请忽略。',
+            ],
+            'v6_mode' => [
+                'type' => 'string',
+                'default' => 'default',
+                'label' => '流量形态 (v6)',
+                'options' => ['default' => 'default', 'unshaped' => 'unshaped', 'unsafe-raw' => 'unsafe-raw'],
+                'show_when' => ['version' => '6'],
+                'description' => '仅 v6 生效。',
+            ],
+            'reuse' => [
+                'type' => 'boolean',
+                'default' => false,
+                'label' => '连接复用',
+                'description' => '客户端复用底层 TCP 连接（sing-box 客户端的 reuse 选项）。',
+            ],
+        ], [
+            'version' => 'required|integer|in:5,6',
+            'psk' => 'required|string|min:12|max:255',
+            'obfs' => 'nullable|string|in:none,http,tls',
+            'v6_mode' => 'nullable|string|in:default,unshaped,unsafe-raw',
+            'reuse' => 'nullable|boolean',
+        ], '[snell]', self::builder('snell'), self::password('snell'), [], true);
     }
 
     private static function getRealityFields(): array

@@ -17,6 +17,7 @@ class QuantumultX extends AbstractProtocol
         ProtocolTypes::ANYTLS,
         ProtocolTypes::SOCKS,
         ProtocolTypes::HTTP,
+        ProtocolTypes::SNELL,
     ];
 
     public function handle()
@@ -33,6 +34,7 @@ class QuantumultX extends AbstractProtocol
                 ProtocolTypes::ANYTLS => self::buildAnyTLS($item['password'], $item),
                 ProtocolTypes::SOCKS => self::buildSocks5($item['password'], $item),
                 ProtocolTypes::HTTP => self::buildHttp($item['password'], $item),
+                ProtocolTypes::SNELL => self::buildSnell($item['password'], $item),
                 default => ''
             };
         }
@@ -205,6 +207,22 @@ class QuantumultX extends AbstractProtocol
         self::applyCommonSettings($config, $server);
 
         return implode(',', array_filter($config)) . "\r\n";
+    }
+
+    public static function buildSnell($password, $server)
+    {
+        $protocolSettings = data_get($server, 'protocol_settings', []) ?: [];
+        $version = (int) data_get($protocolSettings, 'version', 5);
+        $addr = Helper::wrapIPv6($server['host']);
+        $config = [
+            "snell={$addr}:{$server['port']}",
+            'psk=' . data_get($protocolSettings, 'psk', ''),
+            'client-id=' . $password,
+            'version=' . $version,
+            'udp-relay=true',
+            "tag={$server['name']}",
+        ];
+        return implode(', ', $config) . "\r\n";
     }
 
     public static function buildAnyTLS($password, $server)

@@ -19,6 +19,7 @@ class Clash extends AbstractProtocol
         ProtocolTypes::TROJAN,
         ProtocolTypes::SOCKS,
         ProtocolTypes::HTTP,
+        ProtocolTypes::SNELL,
     ];
     public function handle()
     {
@@ -53,6 +54,10 @@ class Clash extends AbstractProtocol
             }
             if ($item['type'] === ProtocolTypes::TROJAN) {
                 array_push($proxy, self::buildTrojan($item['password'], $item));
+                array_push($proxies, $item['name']);
+            }
+            if ($item['type'] === ProtocolTypes::SNELL) {
+                array_push($proxy, self::buildSnell($item['password'], $item));
                 array_push($proxies, $item['name']);
             }
             if ($item['type'] === ProtocolTypes::SOCKS) {
@@ -118,6 +123,29 @@ class Clash extends AbstractProtocol
         }
 
         return $config;
+    }
+
+    public static function buildSnell($password, $server)
+    {
+        $protocolSettings = data_get($server, 'protocol_settings', []);
+        $version = (int) data_get($protocolSettings, 'version', 5);
+        $array = [
+            'name' => $server['name'],
+            'type' => 'snell',
+            'server' => $server['host'],
+            'port' => $server['port'],
+            'psk' => data_get($protocolSettings, 'psk', ''),
+            'client-id' => $password,
+            'version' => $version,
+            'udp' => true,
+        ];
+        if ($version === 5) {
+            $obfs = data_get($protocolSettings, 'obfs', 'none');
+            if ($obfs && $obfs !== 'none') {
+                $array['obfs'] = $obfs;
+            }
+        }
+        return $array;
     }
 
     public static function buildShadowsocks($uuid, $server)

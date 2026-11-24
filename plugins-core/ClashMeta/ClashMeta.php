@@ -30,6 +30,7 @@ class ClashMeta extends AbstractProtocol
         ProtocolTypes::SUDOKU,
         ProtocolTypes::TRUSTTUNNEL,
         ProtocolTypes::MASQUE,
+        ProtocolTypes::SNELL,
     ];
 
     protected $protocolRequirements = [
@@ -211,6 +212,10 @@ class ClashMeta extends AbstractProtocol
             }
             if ($item['type'] === ProtocolTypes::TRUSTTUNNEL) {
                 array_push($proxy, self::buildTrustTunnel($item['password'], $item));
+                array_push($proxies, $item['name']);
+            }
+            if ($item['type'] === ProtocolTypes::SNELL) {
+                array_push($proxy, self::buildSnell($item['password'], $item));
                 array_push($proxies, $item['name']);
             }
             if ($item['type'] === ProtocolTypes::MASQUE) {
@@ -737,6 +742,37 @@ class ClashMeta extends AbstractProtocol
         }
         self::appendEch($array, data_get($protocol_settings, 'tls.ech'));
 
+        return $array;
+    }
+
+    public static function buildSnell($password, $server)
+    {
+        $protocolSettings = data_get($server, 'protocol_settings', []);
+        $version = (int) data_get($protocolSettings, 'version', 5);
+        $array = [
+            'name' => $server['name'],
+            'type' => 'snell',
+            'server' => $server['host'],
+            'port' => $server['port'],
+            'psk' => data_get($protocolSettings, 'psk', ''),
+            'client-id' => $password,
+            'version' => $version,
+            'udp' => true,
+        ];
+        if ($version === 5) {
+            $obfs = data_get($protocolSettings, 'obfs', 'none');
+            if ($obfs && $obfs !== 'none') {
+                $array['obfs'] = $obfs;
+            }
+        } else {
+            $mode = data_get($protocolSettings, 'v6_mode', 'default');
+            if ($mode && $mode !== 'default') {
+                $array['mode'] = $mode;
+            }
+        }
+        if (data_get($protocolSettings, 'reuse', false)) {
+            $array['reuse'] = true;
+        }
         return $array;
     }
 

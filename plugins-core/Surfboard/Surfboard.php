@@ -15,6 +15,7 @@ class Surfboard extends AbstractProtocol
         ProtocolTypes::VMESS,
         ProtocolTypes::TROJAN,
         ProtocolTypes::ANYTLS,
+        ProtocolTypes::SNELL,
     ];
     const CUSTOM_TEMPLATE_FILE = 'resources/rules/custom.surfboard.conf';
     const DEFAULT_TEMPLATE_FILE = 'resources/rules/default.surfboard.conf';
@@ -62,6 +63,10 @@ class Surfboard extends AbstractProtocol
             }
             if ($item['type'] === ProtocolTypes::ANYTLS) {
                 $proxies .= self::buildAnyTLS($item['password'], $item);
+                $proxyGroup .= $item['name'] . ', ';
+            }
+            if ($item['type'] === ProtocolTypes::SNELL) {
+                $proxies .= self::buildSnell($item['password'], $item);
                 $proxyGroup .= $item['name'] . ', ';
             }
         }
@@ -208,6 +213,22 @@ class Surfboard extends AbstractProtocol
         return $uri;
     }
     
+    public static function buildSnell($password, $server)
+    {
+        $protocolSettings = data_get($server, 'protocol_settings', []) ?: [];
+        $version = (int) data_get($protocolSettings, 'version', 5);
+        $config = [
+            "{$server['name']}=snell",
+            "{$server['host']}",
+            "{$server['port']}",
+            'psk=' . data_get($protocolSettings, 'psk', ''),
+            'client-id=' . $password,
+            'version=' . $version,
+            'udp-relay=true',
+        ];
+        return implode(', ', $config) . "\r\n";
+    }
+
     public static function buildAnyTLS($password, $server)
     {
         $protocol_settings = data_get($server, 'protocol_settings', []);

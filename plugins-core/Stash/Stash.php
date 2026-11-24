@@ -21,6 +21,7 @@ class Stash extends AbstractProtocol
         ProtocolTypes::ANYTLS,
         ProtocolTypes::SOCKS,
         ProtocolTypes::HTTP,
+        ProtocolTypes::SNELL,
     ];
     protected $protocolRequirements = [
         // Global rules applied regardless of client version (features Stash never supports)
@@ -135,6 +136,10 @@ class Stash extends AbstractProtocol
             }
             if ($item['type'] === ProtocolTypes::ANYTLS) {
                 array_push($proxy, self::buildAnyTLS($item['password'], $item));
+                array_push($proxies, $item['name']);
+            }
+            if ($item['type'] === ProtocolTypes::SNELL) {
+                array_push($proxy, self::buildSnell($item['password'], $item));
                 array_push($proxies, $item['name']);
             }
             if ($item['type'] === ProtocolTypes::SOCKS) {
@@ -576,6 +581,34 @@ class Stash extends AbstractProtocol
             $array['sni'] = $serverName;
         }
 
+        return $array;
+    }
+
+    public static function buildSnell($password, $server)
+    {
+        $protocolSettings = data_get($server, 'protocol_settings', []);
+        $version = (int) data_get($protocolSettings, 'version', 5);
+        $array = [
+            'name' => $server['name'],
+            'type' => 'snell',
+            'server' => $server['host'],
+            'port' => $server['port'],
+            'psk' => data_get($protocolSettings, 'psk', ''),
+            'client-id' => $password,
+            'version' => $version,
+            'udp' => true,
+        ];
+        if ($version === 5) {
+            $obfs = data_get($protocolSettings, 'obfs', 'none');
+            if ($obfs && $obfs !== 'none') {
+                $array['obfs'] = $obfs;
+            }
+        } else {
+            $mode = data_get($protocolSettings, 'v6_mode', 'default');
+            if ($mode && $mode !== 'default') {
+                $array['mode'] = $mode;
+            }
+        }
         return $array;
     }
 

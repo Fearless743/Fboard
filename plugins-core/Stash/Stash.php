@@ -46,7 +46,17 @@ class Stash extends AbstractProtocol
                 ],
                 'protocol_settings.flow' => [
                     'xtls-rprx-vision' => '3.1.0',
-                ]
+                ],
+                // XHTTP 承载为 Stash iOS/tvOS 3.6+、macOS 4.3+ 功能
+                'protocol_settings.network' => [
+                    'xhttp' => '3.6.0',
+                ],
+            ],
+            // Stash iOS/tvOS 3.6+、macOS 4.3+ 起 VMess 可用 Reality 替代常规 TLS
+            'vmess' => [
+                'protocol_settings.tls' => [
+                    '2' => '3.6.0',
+                ],
             ],
             'hysteria' => [
                 'base_version' => '2.0.0',
@@ -170,10 +180,22 @@ class Stash extends AbstractProtocol
         }
 
         $yaml = Yaml::dump($config, 2, 4, Yaml::DUMP_EMPTY_ARRAY_AS_SEQUENCE);
-        $yaml = str_replace('$app_name', admin_setting('app_name', 'Fboard'), $yaml);
+        $yaml = str_replace('$app_name', $appName, $yaml);
+        // Stash 只识别配置「首行」的 #SUBSCRIBED，用来标记服务提供商订阅并定时更新；
+        // 缺失时导入的 YAML 会被当成普通本地配置，无法自动续期。
+        // 保留实际请求 URL（含 token / flag），确保后续更新仍指向同一份订阅。
+        // 注意：Yaml::dump 不会保留自定义模板里的注释，因此这里始终重新写入。
+        $yaml = '#SUBSCRIBED ' . request()->fullUrl() . PHP_EOL . $yaml;
         return response($yaml)
             ->header('content-type', 'text/yaml')
-            ->header('subscription-userinfo', "upload={$user['u']}; download={$user['d']}; total={$user['transfer_enable']}; expire={$user['expired_at']}")
+            // Stash 要求 expire 为数值；长期有效用户 expired_at 为 null，必须写成 0
+            ->header('subscription-userinfo', sprintf(
+                'upload=%d; download=%d; total=%d; expire=%d',
+                (int) $user['u'],
+                (int) $user['d'],
+                (int) $user['transfer_enable'],
+                (int) ($user['expired_at'] ?? 0)
+            ))
             ->header('profile-update-interval', '24')
             ->header('content-disposition', 'attachment;filename*=UTF-8\'\'' . rawurlencode($appName));
     }
@@ -258,6 +280,18 @@ class Stash extends AbstractProtocol
         if ($alpn = data_get($protocol_settings, 'tls_settings.client_alpn', data_get($protocol_settings, 'tls_settings.alpn'))) {
             $array['alpn'] = is_array($alpn) ? array_values($alpn) : [$alpn];
         }
+        // Reality：官方文档要求 reality-opts + servername/sni，未下发会导致节点无法握手
+        if ((int) data_get($protocol_settings, 'tls') === 2) {
+            $array['tls'] = true;
+            if ($serverName = data_get($protocol_settings, 'reality_settings.server_name')) {
+                $array['servername'] = $serverName;
+                $array['sni'] = $serverName;
+            }
+            $array['reality-opts'] = [
+                'public-key' => data_get($protocol_settings, 'reality_settings.public_key'),
+                'short-id' => data_get($protocol_settings, 'reality_settings.short_id'),
+            ];
+        }
 
         switch (data_get($protocol_settings, 'network')) {
             case 'tcp':
@@ -307,6 +341,11 @@ class Stash extends AbstractProtocol
         $array['port'] = $server['port'];
         $array['uuid'] = $uuid;
         $array['udp'] = true;
+
+        // Stash 3.6+/4.3+ 支持 VLESS Encryption（mlkem768x25519plus...）
+        if ($encryption = data_get($protocol_settings, 'encryption')) {
+            $array['encryption'] = $encryption;
+        }
 
         if ($fingerprint = Helper::getTlsFingerprint(data_get($protocol_settings, 'utls'))) {
             $array['client-fingerprint'] = $fingerprint;
@@ -371,6 +410,25 @@ class Stash extends AbstractProtocol
                     $array['h2-opts']['path'] = $path;
                 if ($host = data_get($protocol_settings, 'network_settings.host'))
                     $array['h2-opts']['host'] = is_array($host) ? $host : [$host];
+                break;
+            case 'xhttp':
+                $array['network'] = 'xhttp';
+                $xhttpOpts = [];
+                if ($path = data_get($protocol_settings, 'network_settings.path'))
+                    $xhttpOpts['path'] = $path;
+                if ($host = data_get($protocol_settings, 'network_settings.host'))
+                    $xhttpOpts['host'] = $host;
+                if ($mode = data_get($protocol_settings, 'network_settings.mode'))
+                    $xhttpOpts['mode'] = $mode;
+                foreach (['downloadSettings', 'download-settings', 'download_settings'] as $dsKey) {
+                    $ds = data_get($protocol_settings, 'network_settings.' . $dsKey);
+                    if (is_array($ds) && !empty($ds)) {
+                        $xhttpOpts['download-settings'] = $ds;
+                        break;
+                    }
+                }
+                if (!empty($xhttpOpts))
+                    $array['xhttp-opts'] = $xhttpOpts;
                 break;
         }
 
@@ -466,13 +524,16 @@ class Stash extends AbstractProtocol
                 $array['type'] = 'hysteria';
                 $array['auth-str'] = $password;
                 $array['protocol'] = 'udp';
+                // Stash 官方文档要求 Hysteria 1 的 ALPN 为 hysteria
+                $array['alpn'] = ['hysteria'];
                 if (data_get($protocol_settings, 'obfs.open')) {
                     $array['obfs'] = data_get($protocol_settings, 'obfs.password');
                 }
                 break;
             case 2:
-                // mihomo/Stash 使用 password（非 auth），见 MetaCubeX hysteria2 outbound
+                // Stash 官方文档使用 auth；同时保留 password 以兼容 mihomo 内核
                 $array['type'] = 'hysteria2';
+                $array['auth'] = $password;
                 $array['password'] = $password;
                 $array['fast-open'] = true;
                 if (data_get($protocol_settings, 'obfs.open')) {

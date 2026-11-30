@@ -2499,7 +2499,8 @@
             "configured": "\u5DF2\u914D\u7F6E {{count}} \u6761\u89C4\u5219",
             "not_configured": "\u672A\u914D\u7F6E",
             "description": "\u7528\u4E8E\u6DF7\u6DC6\u6D41\u91CF\u7279\u5F81\u7684\u586B\u5145\u65B9\u6848\uFF0C\u6BCF\u884C\u4E00\u6761\u89C4\u5219\uFF0C\u652F\u6301\u901A\u914D\u7B26 *",
-            "use_default": "\u4F7F\u7528\u9ED8\u8BA4\u65B9\u6848"
+            "use_default": "\u4F7F\u7528\u9ED8\u8BA4\u65B9\u6848",
+            "generate": "\u751F\u6210\u586B\u5145\u65B9\u6848"
           }
         },
         "shadowsocks": {
@@ -2763,13 +2764,15 @@
           "encryption": {
             "label": "VLESS Encryption",
             "description": "\u542F\u7528 VLESS \u52A0\u5BC6",
-            "server_label": "decryption",
-            "server_placeholder": "./xray vlessenc \u751F\u6210",
-            "server_description": "\u670D\u52A1\u7AEF decryption \u53C2\u6570\uFF0C\u53EF\u7531 ./xray vlessenc \u751F\u6210",
-            "client_label": "encryption",
-            "client_placeholder": "./xray vlessenc \u751F\u6210",
+            "server_label": "decryption\uFF08\u670D\u52A1\u7AEF\uFF09",
+            "server_placeholder": "\u70B9\u51FB\u53F3\u4FA7\u56FE\u6807\u4E00\u952E\u751F\u6210\u540E\u91CF\u5B50\u5BC6\u94A5\u5BF9",
+            "server_description": "\u670D\u52A1\u7AEF decryption \u53C2\u6570\uFF08ML-KEM-768\uFF09\uFF1B\u70B9\u51FB\u53F3\u4FA7\u56FE\u6807\u81EA\u52A8\u751F\u6210\u914D\u5BF9\u7684\u5BC6\u94A5\u5BF9",
+            "client_label": "encryption\uFF08\u5BA2\u6237\u7AEF\uFF09",
+            "client_placeholder": "\u70B9\u51FB\u53F3\u4FA7\u56FE\u6807\u4E00\u952E\u751F\u6210\u540E\u91CF\u5B50\u5BC6\u94A5\u5BF9",
             "client_description": "\u5BA2\u6237\u7AEF encryption \u53C2\u6570\uFF0C\u9700\u4E0E\u670D\u52A1\u7AEF\u914D\u5BF9",
-            "generate_hint": "./xray vlessenc \u751F\u6210"
+            "generate": "\u751F\u6210 ML-KEM-768 \u540E\u91CF\u5B50\u5BC6\u94A5\u5BF9",
+            "generate_success": "\u540E\u91CF\u5B50\u5BC6\u94A5\u5BF9\u5DF2\u751F\u6210\u5E76\u586B\u5165",
+            "generate_hint": "\u6D4F\u89C8\u5668\u672C\u5730\u751F\u6210\uFF0C\u4E0E ./xray vlessenc \u683C\u5F0F\u517C\u5BB9"
           }
         },
         "tuic": {
@@ -3595,22 +3598,6 @@
         "copyFailed": "\u590D\u5236\u5931\u8D25",
         "loading": "\u6B63\u5728\u751F\u6210\u547D\u4EE4...",
         "hint": "\u9700\u8981 root \u6216 sudo \u6743\u9650\uFF0C\u4E14\u76EE\u6807\u670D\u52A1\u5668\u9700\u4E3A\u652F\u6301 systemd \u7684 Linux\u3002"
-      },
-      "logs": {
-        "title": "\u8FD0\u884C\u65E5\u5FD7",
-        "description": "\u6765\u81EA Fboard-Node \u8FDB\u7A0B\u5185\u5B58\u4E2D\u7684\u6700\u8FD1\u65E5\u5FD7\uFF08\u6700\u591A\u7EA6 1000 \u884C\uFF09\u3002",
-        "refresh": "\u5237\u65B0\u65E5\u5FD7",
-        "copy": "\u590D\u5236\u65E5\u5FD7",
-        "copied": "\u65E5\u5FD7\u5DF2\u590D\u5236",
-        "loading": "\u6B63\u5728\u62C9\u53D6\u65E5\u5FD7...",
-        "empty": "\u6682\u65E0\u65E5\u5FD7",
-        "offline": "\u670D\u52A1\u5668\u79BB\u7EBF\uFF0C\u65E0\u6CD5\u62C9\u53D6\u5B9E\u65F6\u65E5\u5FD7",
-        "stale": "\u663E\u793A\u7F13\u5B58\u65E5\u5FD7\uFF08\u53EF\u80FD\u4E0D\u662F\u6700\u65B0\uFF09",
-        "timeout": "\u7B49\u5F85\u8282\u70B9\u54CD\u5E94\u8D85\u65F6",
-        "updatedAt": "\u66F4\u65B0\u4E8E {{time}}",
-        "lineCount": "{{count}} \u884C",
-        "autoScroll": "\u81EA\u52A8\u6EDA\u52A8\u5230\u5E95\u90E8",
-        "fetchFailed": "\u62C9\u53D6\u65E5\u5FD7\u5931\u8D25"
       },
       "detail": {
         "title": "\u670D\u52A1\u5668\u8BE6\u60C5",

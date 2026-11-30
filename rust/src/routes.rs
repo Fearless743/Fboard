@@ -390,7 +390,6 @@ fn admin_router() -> Router<SharedState> {
         .route("/server/machine/reload", post(admin::machine_reload))
         .route("/server/machine/batchUpgrade", post(admin::machine_batch_upgrade))
         .route("/server/machine/ops-ack", get(admin::machine_ops_ack))
-        .route("/server/machine/logs", get(admin::machine_logs))
         // users
         .route("/user/fetch", post(admin_user::users_fetch))
         .route("/user/update", post(admin_user::user_update))

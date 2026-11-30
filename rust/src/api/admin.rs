@@ -2172,43 +2172,6 @@ pub async fn machine_ops_ack(
     Ok(ok(json!({"machine_id": id, "acks": acks})))
 }
 
-pub async fn machine_logs(
-    State(state): State<SharedState>,
-    AdminUser(_admin): AdminUser,
-    Query(query): Query<HashMap<String, String>>,
-) -> ApiResult<Response> {
-    let id = query.get("id").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-    let connected = state.ws.machine_connected(id);
-    if connected {
-        let req_id = util::random_chars(12);
-        let limit = query
-            .get("limit")
-            .and_then(|v| v.parse::<i64>().ok())
-            .unwrap_or(200);
-        let _ = state.ws.send_machine(
-            id,
-            "sync.logs",
-            json!({"limit": limit, "req_id": req_id}),
-        );
-    }
-    let cached = state.ws.get_logs(id);
-    let lines = cached
-        .as_ref()
-        .and_then(|v| v.get("lines").cloned())
-        .unwrap_or_else(|| json!([]));
-    let updated_at = cached
-        .as_ref()
-        .and_then(|v| v.get("updated_at").cloned())
-        .unwrap_or(Value::Null);
-    Ok(ok(json!({
-        "online": connected,
-        "lines": lines,
-        "updated_at": updated_at,
-        "stale": cached.is_none(),
-        "message": if connected { Value::Null } else { json!("机器未通过 WebSocket 连接") },
-    })))
-}
-
 pub async fn machine_upgrade(
     State(state): State<SharedState>,
     AdminUser(_admin): AdminUser,

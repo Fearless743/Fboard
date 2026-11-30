@@ -29,14 +29,12 @@ pub struct WsRegistry {
     /// node_id -> (user_id -> IPs)
     devices: DashMap<u64, HashMap<i64, Vec<String>>>,
     acks: DashMap<String, Value>,
-    logs: DashMap<u64, Value>,
     bridge: OnceLock<Arc<RedisBridge>>,
     pub remote_nodes: DashMap<u64, i64>,
     pub remote_machines: DashMap<u64, i64>,
     pub remote_machine_nodes: DashMap<u64, Vec<u64>>,
     pub remote_devices: DashMap<u64, HashMap<i64, Vec<String>>>,
     pub remote_acks: DashMap<String, Value>,
-    pub remote_logs: DashMap<u64, Value>,
 }
 
 impl WsRegistry {
@@ -240,19 +238,6 @@ impl WsRegistry {
         out
     }
 
-    pub fn store_logs(&self, machine_id: u64, payload: Value) {
-        self.logs.insert(machine_id, payload.clone());
-        if self.bridge.get().is_some() {
-            self.publish(json!({"kind": "logs", "id": machine_id, "payload": payload}));
-        }
-    }
-
-    pub fn get_logs(&self, machine_id: u64) -> Option<Value> {
-        self.logs
-            .get(&machine_id)
-            .map(|v| v.clone())
-            .or_else(|| self.remote_logs.get(&machine_id).map(|v| v.clone()))
-    }
 }
 
 pub async fn ws_handler(
@@ -605,29 +590,6 @@ async fn handle_event(
                 if let Some(tx) = state.ws.nodes.get(&id).map(|v| v.clone()) {
                     push_full_sync(state, id, &node, &tx).await;
                 }
-            }
-        }
-        "report.logs" => {
-            if let Some(id) = machine_id {
-                let lines = data
-                    .get("lines")
-                    .and_then(|v| v.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                            .take(1000)
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                state.ws.store_logs(
-                    id,
-                    json!({
-                        "lines": lines,
-                        "req_id": data.get("req_id").cloned().unwrap_or(Value::Null),
-                        "updated_at": util::now(),
-                        "count": lines.len(),
-                    }),
-                );
             }
         }
         "op.ack" => {

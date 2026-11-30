@@ -1,0 +1,2 @@
+var e=1500;function t(e,t){return e+Math.floor(Math.random()*(t-e+1))}function n(){let n=t(100,e-100);return`${n}-${t(n+20,Math.min(e,n+600))}`}function r(){let e=t(6,12),r=[`stop=${e}`],i=t(16,64);r.push(`0=${i}-${i}`);for(let i=1;i<e;i++){let e=[],a=t(1,5);for(let t=0;t<a;t++)e.push(n()),t<a-1&&Math.random()<.5&&e.push(`c`);r.push(`${i}=${e.join(`,`)}`)}return r.join(`
+`)}export{r as generateAnyTLSPaddingScheme};

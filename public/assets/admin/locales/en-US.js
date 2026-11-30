@@ -2524,7 +2524,8 @@
             "use_default": "Use Default Scheme",
             "edit_btn": "Edit Padding Scheme",
             "configured": "{{count}} rules configured",
-            "not_configured": "Not configured"
+            "not_configured": "Not configured",
+            "generate": "Generate Scheme"
           }
         },
         "shadowsocks": {
@@ -2788,13 +2789,15 @@
           "encryption": {
             "label": "VLESS Encryption",
             "description": "Enable VLESS encryption",
-            "server_label": "decryption",
-            "server_placeholder": "./xray vlessenc",
-            "server_description": "Server-side decryption value; generate with ./xray vlessenc",
-            "client_label": "encryption",
-            "client_placeholder": "./xray vlessenc",
+            "server_label": "decryption (server)",
+            "server_placeholder": "Click the icon to generate a post-quantum key pair",
+            "server_description": "Server-side decryption value (ML-KEM-768). Click the icon to generate a matching key pair automatically",
+            "client_label": "encryption (client)",
+            "client_placeholder": "Click the icon to generate a post-quantum key pair",
             "client_description": "Client-side encryption value; must pair with the server",
-            "generate_hint": "./xray vlessenc"
+            "generate": "Generate ML-KEM-768 post-quantum key pair",
+            "generate_success": "Post-quantum key pair generated and filled in",
+            "generate_hint": "Generated locally in the browser; compatible with ./xray vlessenc"
           }
         },
         "tuic": {
@@ -3595,22 +3598,6 @@
         "copyFailed": "Copy failed",
         "loading": "Generating command...",
         "hint": "Requires root or sudo privileges and a Linux server with systemd."
-      },
-      "logs": {
-        "title": "Runtime Logs",
-        "description": "Recent logs from the Fboard-Node process memory ring (up to ~1000 lines).",
-        "refresh": "Refresh",
-        "copy": "Copy logs",
-        "copied": "Logs copied",
-        "loading": "Fetching logs...",
-        "empty": "No logs yet",
-        "offline": "Server is offline; live logs unavailable",
-        "stale": "Showing cached logs (may be stale)",
-        "timeout": "Timed out waiting for node logs",
-        "updatedAt": "Updated {{time}}",
-        "lineCount": "{{count}} lines",
-        "autoScroll": "Auto-scroll to bottom",
-        "fetchFailed": "Failed to fetch logs"
       },
       "detail": {
         "title": "Server Detail",

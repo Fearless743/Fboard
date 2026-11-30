@@ -235,10 +235,6 @@ async fn handle(state: &SharedState, payload: Value) {
             let data = payload.get("payload").cloned().unwrap_or(Value::Null);
             state.ws.remote_acks.insert(format!("{id}:{op}"), data);
         }
-        "logs" => {
-            let data = payload.get("payload").cloned().unwrap_or(Value::Null);
-            state.ws.remote_logs.insert(id, data);
-        }
         _ => {}
     }
 }

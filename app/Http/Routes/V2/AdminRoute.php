@@ -155,7 +155,6 @@ class AdminRoute
                 $router->post('/reload', [MachineController::class, 'reload']);
                 $router->post('/batchUpgrade', [MachineController::class, 'batchUpgrade']);
                 $router->get('/ops-ack', [MachineController::class, 'opsAck']);
-                $router->get('/logs', [MachineController::class, 'logs']);
             });
 
             // Order

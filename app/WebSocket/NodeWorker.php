@@ -34,7 +34,6 @@ class NodeWorker
         'report.devices' => [NodeEventHandlers::class, 'handleDeviceReport'],
         'request.devices' => [NodeEventHandlers::class, 'handleDeviceRequest'],
         'request.sync' => [NodeEventHandlers::class, 'handleSyncRequest'],
-        'report.logs' => [NodeEventHandlers::class, 'handleReportLogs'],
         'op.ack' => [NodeEventHandlers::class, 'handleOpAck'],
     ];
 
@@ -384,8 +383,8 @@ class NodeWorker
                 return;
             }
 
-            // Machine-level events (no node_id), e.g. report.logs
-            if ($event === 'report.logs' || $event === 'op.ack' || $event === 'machine.status') {
+            // Machine-level events (no node_id)
+            if ($event === 'op.ack' || $event === 'machine.status') {
                 $handler = $this->handlers[$event] ?? null;
                 if ($handler) {
                     $handler($conn, 0, $msg['data'] ?? []);

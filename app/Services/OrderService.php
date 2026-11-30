@@ -4,6 +4,7 @@ namespace App\Services;
 
 use App\Exceptions\ApiException;
 use App\Jobs\OrderHandleJob;
+use App\Models\CommissionLog;
 use App\Models\Coupon;
 use App\Models\Order;
 use App\Models\Plan;
@@ -314,6 +315,14 @@ class OrderService
     public function setInvite(User $user): void
     {
         $order = $this->order;
+
+        // 首购标记必须在改写前读取：本单一旦创建，该用户就不再算首购。
+        // 用持久化字段而不是查订单表，历史订单被清理后也不会误判。
+        $isFirstPurchase = (bool) $user->is_first_purchase;
+        if (!self::isDepositOrder($order) && $isFirstPurchase) {
+            $user->forceFill(['is_first_purchase' => false])->save();
+        }
+
         if ($user->invite_user_id && ($order->total_amount <= 0))
             return;
         $order->invite_user_id = $user->invite_user_id;
@@ -330,7 +339,10 @@ class OrderService
                 $isCommission = true;
                 break;
             case User::COMMISSION_TYPE_ONETIME:
-                $isCommission = !$this->haveValidOrder($user);
+                // 首购 + 从未产生过佣金。佣金日志不随订单删除而消失，
+                // 即便历史订单被清理、is_first_purchase 被人工改回，也不会重复发佣。
+                $isCommission = $isFirstPurchase
+                    && !CommissionLog::where('user_id', $user->id)->exists();
                 break;
         }
 
@@ -342,16 +354,6 @@ class OrderService
             ? $inviter->commission_rate
             : admin_setting('invite_commission', 10);
         $order->commission_balance = Helper::percentOfCents((int) $order->total_amount, $rate);
-    }
-
-    private function haveValidOrder(User $user): Order|null
-    {
-        // 余额充值不算「有效套餐订单」，避免阻断首单返佣
-        return Order::where('user_id', $user->id)
-            ->whereNotIn('status', [Order::STATUS_PENDING, Order::STATUS_CANCELLED])
-            ->where('period', '!=', Order::PERIOD_DEPOSIT)
-            ->where('type', '!=', Order::TYPE_DEPOSIT)
-            ->first();
     }
 
     private function getSurplusValue(User $user, Order $order)

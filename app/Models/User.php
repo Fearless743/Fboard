@@ -35,6 +35,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
  * @property int|null $commission_balance 佣金余额
  * @property float $commission_rate 返佣比例
  * @property int|null $commission_type 返佣类型
+ * @property bool $is_first_purchase 是否首次购买（返佣判定用，订单删除不影响）
  * @property int|null $device_limit 设备限制数量
  * @property int|null $discount 折扣
  * @property int|null $last_login_at 最后登录时间
@@ -77,6 +78,7 @@ class User extends Authenticatable
         'remind_expire' => 'boolean',
         'remind_traffic' => 'boolean',
         'commission_auto_check' => 'boolean',
+        'is_first_purchase' => 'boolean',
         'commission_rate' => 'float',
         'next_reset_at' => 'timestamp',
         'last_reset_at' => 'timestamp',

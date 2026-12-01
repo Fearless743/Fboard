@@ -13,6 +13,12 @@ use Illuminate\Support\Facades\Log;
 
 class GiftCardController extends Controller
 {
+    /** 兑换码等价于 bearer 凭证，日志只保留末 4 位便于排查。 */
+    private static function maskCode(string $code): string
+    {
+        return '****' . substr($code, -4);
+    }
+
     /**
      * 查询兑换码信息
      */
@@ -44,7 +50,7 @@ class GiftCardController extends Controller
             return $this->fail([400, $e->getMessage()]);
         } catch (\Exception $e) {
             Log::error('礼品卡查询失败', [
-                'code' => $request->input('code'),
+                'code' => self::maskCode((string) $request->input('code')),
                 'user_id' => $request->user()->id,
                 'error' => $e->getMessage(),
             ]);
@@ -69,7 +75,7 @@ class GiftCardController extends Controller
             ]);
 
             Log::info('礼品卡使用成功', [
-                'code' => $request->input('code'),
+                'code' => self::maskCode((string) $request->input('code')),
                 'user_id' => $request->user()->id,
                 'rewards' => $result['rewards'],
             ]);
@@ -85,10 +91,9 @@ class GiftCardController extends Controller
             return $this->fail([400, $e->getMessage()]);
         } catch (\Exception $e) {
             Log::error('礼品卡使用失败', [
-                'code' => $request->input('code'),
+                'code' => self::maskCode((string) $request->input('code')),
                 'user_id' => $request->user()->id,
                 'error' => $e->getMessage(),
-                'trace' => $e->getTraceAsString(),
             ]);
             return $this->fail([500, '兑换失败，请稍后重试']);
         }

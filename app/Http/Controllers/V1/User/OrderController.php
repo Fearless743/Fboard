@@ -119,6 +119,9 @@ class OrderController extends Controller
     {
         $request->validate([
             'trade_no' => 'required|string',
+            // 免费订单无需 method，故不设 required；数组型 method 会在校验阶段被拒绝。
+            'method' => 'nullable|integer',
+            'token' => 'nullable|string|max:255',
         ]);
         $tradeNo = $request->input('trade_no');
         $method = $request->input('method');

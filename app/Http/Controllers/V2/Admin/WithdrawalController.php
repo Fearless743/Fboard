@@ -8,11 +8,14 @@ use App\Models\TicketMessage;
 use App\Models\User;
 use App\Models\Withdrawal;
 use App\Models\WithdrawalMessage;
+use App\Traits\QueryOperators;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 
 class WithdrawalController extends Controller
 {
+    use QueryOperators;
+
     public function fetch(Request $request)
     {
         $query = Withdrawal::with(['user', 'operator'])
@@ -30,8 +33,11 @@ class WithdrawalController extends Controller
 
         if ($request->has('filter')) {
             collect($request->input('filter'))->each(function ($filter) use ($query) {
-                $key = $filter['id'];
-                $value = $filter['value'];
+                $key = $filter['id'] ?? null;
+                $value = $filter['value'] ?? null;
+                if (!is_string($key) || !$this->isSafeQueryField($key)) {
+                    return;
+                }
                 $query->where(function ($q) use ($key, $value) {
                     if (is_array($value)) {
                         $q->whereIn($key, $value);
@@ -44,8 +50,11 @@ class WithdrawalController extends Controller
 
         if ($request->has('sort')) {
             collect($request->input('sort'))->each(function ($sort) use ($query) {
-                $key = $sort['id'];
-                $value = $sort['desc'] ? 'DESC' : 'ASC';
+                $key = $sort['id'] ?? null;
+                if (!is_string($key) || !$this->isSafeQueryField($key)) {
+                    return;
+                }
+                $value = !empty($sort['desc']) ? 'DESC' : 'ASC';
                 $query->orderBy($key, $value);
             });
         }
@@ -82,29 +91,39 @@ class WithdrawalController extends Controller
             'id.required' => '提现单ID不能为空',
         ]);
 
-        $withdrawal = Withdrawal::where('id', $request->input('id'))
-            ->where('status', Withdrawal::STATUS_PENDING)
-            ->lockForUpdate()
-            ->first();
+        $withdrawalId = $request->input('id');
+        $operatorId = $request->user()->id;
+        $remark = $request->input('remark');
 
-        if (!$withdrawal) {
-            return $this->fail([400202, '提现单不存在或状态不正确']);
-        }
+        // 行锁必须在事务内获取：事务外的 lockForUpdate 在查询返回时即释放，
+        // 并发请求可同时通过 status 检查，造成重复确认。
+        $found = DB::transaction(function () use ($withdrawalId, $operatorId, $remark) {
+            $withdrawal = Withdrawal::whereKey($withdrawalId)
+                ->where('status', Withdrawal::STATUS_PENDING)
+                ->lockForUpdate()
+                ->first();
+            if (!$withdrawal) {
+                return false;
+            }
 
-        DB::transaction(function () use ($withdrawal, $request) {
             $withdrawal->status = Withdrawal::STATUS_CONFIRMED;
-            $withdrawal->remark = $request->input('remark');
-            $withdrawal->operator_id = $request->user()->id;
+            $withdrawal->remark = $remark;
+            $withdrawal->operator_id = $operatorId;
             $withdrawal->save();
 
             // 写入提现单系统消息
             WithdrawalMessage::create([
                 'withdrawal_id' => $withdrawal->id,
-                'user_id' => $request->user()->id,
+                'user_id' => $operatorId,
                 'message' => "【系统】提现已确认\r\n金额：" . sprintf('%.2f', $withdrawal->amount / 100) . " 元",
                 'is_admin' => 1,
             ]);
+            return true;
         });
+
+        if (!$found) {
+            return $this->fail([400202, '提现单不存在或状态不正确']);
+        }
 
         return $this->success(true);
     }
@@ -118,23 +137,27 @@ class WithdrawalController extends Controller
             'id.required' => '提现单ID不能为空',
         ]);
 
-        $withdrawal = Withdrawal::where('id', $request->input('id'))
-            ->where('status', Withdrawal::STATUS_PENDING)
-            ->lockForUpdate()
-            ->first();
+        $withdrawalId = $request->input('id');
+        $operatorId = $request->user()->id;
+        $remark = $request->input('remark');
 
-        if (!$withdrawal) {
-            return $this->fail([400202, '提现单不存在或状态不正确']);
-        }
+        // 行锁必须在事务内获取，否则并发关闭可重复返还佣金（资金安全问题）。
+        $found = DB::transaction(function () use ($withdrawalId, $operatorId, $remark) {
+            $withdrawal = Withdrawal::whereKey($withdrawalId)
+                ->where('status', Withdrawal::STATUS_PENDING)
+                ->lockForUpdate()
+                ->first();
+            if (!$withdrawal) {
+                return false;
+            }
 
-        DB::transaction(function () use ($withdrawal, $request) {
             $withdrawal->status = Withdrawal::STATUS_CLOSED;
-            $withdrawal->remark = $request->input('remark');
-            $withdrawal->operator_id = $request->user()->id;
+            $withdrawal->remark = $remark;
+            $withdrawal->operator_id = $operatorId;
             $withdrawal->save();
 
-            // 返还佣金
-            $user = User::find($withdrawal->user_id);
+            // 返还佣金：同一事务内锁住用户行，避免与佣金消费/其他提现操作竞态
+            $user = User::whereKey($withdrawal->user_id)->lockForUpdate()->first();
             if ($user) {
                 $user->commission_balance = ($user->commission_balance ?? 0) + $withdrawal->amount;
                 $user->save();
@@ -143,11 +166,16 @@ class WithdrawalController extends Controller
             // 写入提现单系统消息
             WithdrawalMessage::create([
                 'withdrawal_id' => $withdrawal->id,
-                'user_id' => $request->user()->id,
+                'user_id' => $operatorId,
                 'message' => "【系统】提现已拒绝\r\n金额：" . sprintf('%.2f', $withdrawal->amount / 100) . " 元已返还",
                 'is_admin' => 1,
             ]);
+            return true;
         });
+
+        if (!$found) {
+            return $this->fail([400202, '提现单不存在或状态不正确']);
+        }
 
         return $this->success(true);
     }

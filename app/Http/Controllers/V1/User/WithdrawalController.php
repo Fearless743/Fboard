@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\Withdrawal;
 use App\Models\WithdrawalMessage;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 
 class WithdrawalController extends Controller
 {
@@ -128,36 +129,47 @@ class WithdrawalController extends Controller
         $inputId = $request->input('id');
         $numericId = preg_replace('/^withdrawal_/', '', $inputId);
 
-        $withdrawal = Withdrawal::where('id', $numericId)
-            ->where('user_id', $request->user()->id)
-            ->first();
+        $userId = $request->user()->id;
 
-        if (!$withdrawal) {
+        // 提现单与用户余额必须在同一事务内行锁保护，否则并发取消/管理端返款
+        // 可重复入账或丢失更新（资金安全问题）。
+        $result = DB::transaction(function () use ($numericId, $userId) {
+            $withdrawal = Withdrawal::whereKey($numericId)
+                ->where('user_id', $userId)
+                ->lockForUpdate()
+                ->first();
+            if (!$withdrawal) {
+                return 'missing';
+            }
+            if ($withdrawal->status !== Withdrawal::STATUS_PENDING) {
+                return 'processed';
+            }
+
+            $user = \App\Models\User::whereKey($withdrawal->user_id)->lockForUpdate()->first();
+            if ($user) {
+                $user->commission_balance += $withdrawal->amount;
+                $user->save();
+            }
+
+            $withdrawal->status = Withdrawal::STATUS_CLOSED;
+            $withdrawal->save();
+
+            WithdrawalMessage::create([
+                'withdrawal_id' => $withdrawal->id,
+                'user_id' => $userId,
+                'message' => "【系统】用户取消了提现申请\r\n金额：" . sprintf('%.2f', $withdrawal->amount / 100) . " 元已返还",
+                'is_admin' => 1,
+            ]);
+
+            return 'ok';
+        });
+
+        if ($result === 'missing') {
             return $this->fail([400, __('Withdrawal does not exist')]);
         }
-
-        if ($withdrawal->status !== Withdrawal::STATUS_PENDING) {
+        if ($result === 'processed') {
             return $this->fail([400, __('This withdrawal has been processed')]);
         }
-
-        // 返还佣金
-        $user = \App\Models\User::find($withdrawal->user_id);
-        if ($user) {
-            $user->commission_balance += $withdrawal->amount;
-            $user->save();
-        }
-
-        // 更新提现单状态
-        $withdrawal->status = Withdrawal::STATUS_CLOSED;
-        $withdrawal->save();
-
-        // 写入提现单系统消息
-        WithdrawalMessage::create([
-            'withdrawal_id' => $withdrawal->id,
-            'user_id' => $request->user()->id,
-            'message' => "【系统】用户取消了提现申请\r\n金额：" . sprintf('%.2f', $withdrawal->amount / 100) . " 元已返还",
-            'is_admin' => 1,
-        ]);
 
         return $this->success(true);
     }

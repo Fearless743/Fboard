@@ -57,10 +57,20 @@ class AuthService
         $token = str_replace('Bearer ', '', $bearerToken);
         
         $accessToken = PersonalAccessToken::findToken($token);
-        
-        $tokenable = $accessToken?->tokenable;
-        
-        return $tokenable instanceof User ? $tokenable : null;
+
+        // findToken 只做哈希比对，不会检查过期时间；已签发但过期的 token
+        // 必须在这里拒绝，否则 decryptAuthData（含 staff 中间件）会放行过期凭证。
+        if (!$accessToken) {
+            return null;
+        }
+        $expiresAt = $accessToken->expires_at;
+        if ($expiresAt !== null && $expiresAt->isPast()) {
+            return null;
+        }
+
+        $tokenable = $accessToken->tokenable;
+
+        return $tokenable instanceof User && (int) $tokenable->banned !== 1 ? $tokenable : null;
     }
 
     /**

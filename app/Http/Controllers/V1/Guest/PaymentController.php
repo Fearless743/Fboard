@@ -18,7 +18,10 @@ class PaymentController extends Controller
         try {
             $paymentService = new PaymentService($method, null, $uuid);
             $verify = $paymentService->notify($request->input());
-            if (!$verify) {
+            if (!is_array($verify) || !isset($verify['trade_no'], $verify['callback_no'])) {
+                // 插件 notify() 可能只返回 true；缺少交易号/回调号时不能继续 handle，
+                // 否则会触发 undefined index 并让回调处理失败、订单不开通。
+                Log::warning('payment notify: invalid verification result', ['method' => $method]);
                 HookManager::call('payment.notify.failed', [$method, $uuid, $request]);
                 return $this->fail([422, 'verify error']);
             }

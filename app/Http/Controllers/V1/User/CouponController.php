@@ -14,6 +14,8 @@ class CouponController extends Controller
     {
         $request->validate([
             'code' => 'required|string',
+            'plan_id' => 'nullable|integer',
+            'period' => 'nullable|string|max:32',
         ]);
         if (empty($request->input('code'))) {
             return $this->fail([422, __('Coupon cannot be empty')]);

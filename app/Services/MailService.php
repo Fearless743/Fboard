@@ -307,12 +307,24 @@ class MailService
             Log::error($e);
             $error = $e->getMessage();
         }
+        // 只持久化连接元数据，绝不把 config('mail') 整体入库——其中包含 SMTP 明文密码，
+        // 且 testSendMail 会把该日志原样回显给调用方。
+        $mailConfig = config('mail');
         $log = [
             'email' => $params['email'],
             'subject' => $params['subject'],
             'template_name' => $params['template_name'],
             'error' => $error,
-            'config' => config('mail')
+            'config' => [
+                'host' => $mailConfig['host'] ?? null,
+                'port' => $mailConfig['port'] ?? null,
+                'encryption' => $mailConfig['encryption'] ?? null,
+                'username' => $mailConfig['username'] ?? null,
+                'from' => [
+                    'address' => $mailConfig['from']['address'] ?? null,
+                    'name' => $mailConfig['from']['name'] ?? null,
+                ],
+            ],
         ];
         MailLog::create($log);
         return $log;

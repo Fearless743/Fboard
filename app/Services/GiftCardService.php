@@ -232,7 +232,8 @@ class GiftCardService
             return null;
         }
 
-        $inviteUser = User::find($this->user->invite_user_id);
+        // redeem() 已在事务内；邀请人的流量字段在此读改写，必须锁行避免并发兑换丢失更新。
+        $inviteUser = User::whereKey($this->user->invite_user_id)->lockForUpdate()->first();
         if (!$inviteUser) {
             return null;
         }
@@ -357,7 +358,7 @@ class GiftCardService
     {
         Log::info('礼品卡使用记录', [
             'action' => $action,
-            'code' => $this->code->code,
+            'code' => '****' . substr($this->code->code, -4),
             'template_id' => $this->template->id,
             'user_id' => $this->user?->id,
             'data' => $data,

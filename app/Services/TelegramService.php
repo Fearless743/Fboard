@@ -59,10 +59,15 @@ class TelegramService
         return $this->request('getMe');
     }
 
-    public function setWebhook(string $url): object
+    public function setWebhook(string $url, ?string $secretToken = null): object
     {
-        $result = $this->request('setWebhook', ['url' => $url]);
-        return $result;
+        $params = ['url' => $url];
+        if ($secretToken !== null && $secretToken !== '') {
+            // Telegram 会把 secret_token 放在回调的 X-Telegram-Bot-Api-Secret-Token 头中带回，
+            // 凭据无需出现在 URL query（会落入代理/访问日志）。
+            $params['secret_token'] = $secretToken;
+        }
+        return $this->request('setWebhook', $params);
     }
 
     /**
@@ -148,9 +153,13 @@ class TelegramService
             return $data;
 
         } catch (\Exception $e) {
+            $logParams = $params;
+            if (isset($logParams['secret_token'])) {
+                $logParams['secret_token'] = '[REDACTED]';
+            }
             Log::error('Telegram API 请求失败', [
                 'method' => $method,
-                'params' => $params,
+                'params' => $logParams,
                 'error' => $e->getMessage(),
             ]);
 

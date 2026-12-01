@@ -16,6 +16,13 @@ class ServerV2
 {
     public function handle(Request $request, Closure $next)
     {
+        // 节点优先用 Authorization: Bearer 传凭据，避免 GET 请求把 token 写进 URL；
+        // 仍兼容通过 query/body 传 token 的旧节点。
+        $authorization = $request->header('Authorization');
+        if (is_string($authorization) && stripos($authorization, 'Bearer ') === 0) {
+            $request->merge(['token' => trim(substr($authorization, 7))]);
+        }
+
         if ($request->filled('machine_id')) {
             $this->authenticateByMachine($request);
         } else {

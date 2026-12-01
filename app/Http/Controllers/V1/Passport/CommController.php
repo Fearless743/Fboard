@@ -53,7 +53,7 @@ class CommController extends Controller
         // 如果用户存在，用 DB 中存储的邮箱作为收件人，防止变体邮箱攻击
         $recipientEmail = $user ? $user->email : $email;
 
-        $code = rand(100000, 999999);
+        $code = random_int(100000, 999999);
         $subject = admin_setting('app_name', 'Fboard') . __('Email verification code');
 
         SendEmailJob::dispatch([

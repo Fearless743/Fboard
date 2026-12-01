@@ -193,6 +193,15 @@ class NodeWorker
 
             parse_str($queryString, $params);
 
+            // 新节点用 Authorization: Bearer 握手，避免 token 落进代理/访问日志；
+            // 旧节点仍从 query 传 token，保留兼容。
+            if ($httpMessage instanceof \Workerman\Protocols\Http\Request) {
+                $authHeader = $httpMessage->header('Authorization');
+                if (is_string($authHeader) && stripos($authHeader, 'Bearer ') === 0) {
+                    $params['token'] = trim(substr($authHeader, 7));
+                }
+            }
+
             if (isset($conn->authTimer)) {
                 Timer::del($conn->authTimer);
             }

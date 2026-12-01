@@ -34,10 +34,12 @@ class CommController extends Controller
 
     public function getStripePublicKey(Request $request)
     {
+        $request->validate(['id' => 'required|integer']);
         $payment = Payment::where('id', $request->input('id'))
             ->where('payment', 'StripeCredit')
+            ->where('enable', 1)
             ->first();
         if (!$payment) throw new ApiException('payment is not found');
-        return $this->success($payment->config['stripe_pk_live']);
+        return $this->success($payment->config['stripe_pk_live'] ?? null);
     }
 }

@@ -22,6 +22,8 @@ class Kernel extends HttpKernel
         \App\Http\Middleware\TrimStrings::class,
         \Illuminate\Foundation\Http\Middleware\ConvertEmptyStringsToNull::class,
         \App\Http\Middleware\InitializePlugins::class,
+        // Octane 长驻进程：请求结束后若仍有未闭合事务，强制回滚，避免状态泄漏到下一个请求。
+        \App\Http\Middleware\EnsureTransactionState::class,
     ];
 
     /**

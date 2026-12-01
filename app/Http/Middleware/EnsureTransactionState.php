@@ -16,12 +16,14 @@ class EnsureTransactionState
      */
     public function handle(Request $request, Closure $next): Response
     {
+        // 只回滚本次请求内新增的事务层级：测试用 RefreshDatabase 会在请求外
+        // 预置一层事务，直接 rollback 到 0 会破坏测试隔离；Octane 下则能清掉
+        // 因异常未闭合的事务，防止状态泄漏到下一个请求。
+        $entryLevel = DB::transactionLevel();
         try {
             return $next($request);
         } finally {
-            // Rollback any stale transactions to ensure a clean state for the next request.
-            // This is crucial for long-running processes like Octane.
-            while (DB::transactionLevel() > 0) {
+            while (DB::transactionLevel() > $entryLevel) {
                 DB::rollBack();
             }
         }

@@ -43,7 +43,9 @@ class RequestLog
                 'admin_id' => $admin->id,
                 'action' => $action,
                 'method' => $request->method(),
-                'uri' => $request->getRequestUri(),
+                // query string 可能包含 access_token/auth_data/token 等凭证，
+                // redact() 只作用于 body，URI 必须只保留 path。
+                'uri' => explode('?', $request->getRequestUri(), 2)[0],
                 'request_data' => json_encode($data, JSON_UNESCAPED_UNICODE),
                 'ip' => $request->getClientIp(),
                 'created_at' => time(),

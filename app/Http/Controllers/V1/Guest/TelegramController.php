@@ -25,14 +25,20 @@ class TelegramController extends Controller
     public function webhook(Request $request): void
     {
         $botToken = (string) admin_setting('telegram_bot_token');
-        // 未配置 token 时 md5('') 是公开常量，任何人都能算出 access_token，必须直接拒绝。
+        // 未配置 token 时 md5('') 是公开常量，任何人都能算出校验值，必须直接拒绝。
         if ($botToken === '') {
             throw new ApiException('telegram bot is not configured', 401);
         }
-        // 注意：access_token 走 query 会落进 access 日志/代理日志，建议用 WSS 并在 Telegram 端配置 secret_token。
+
+        // 首选 Telegram 官方 secret_token 头；兼容已注册旧 webhook 的 query access_token。
+        // 两种方式都使用常量时间比较，避免时序侧信道。
         $expectedToken = md5($botToken);
-        if ($request->input('access_token') !== $expectedToken) {
-            throw new ApiException('access_token is error', 401);
+        $provided = $request->header('X-Telegram-Bot-Api-Secret-Token');
+        if (!is_string($provided) || $provided === '') {
+            $provided = $request->input('access_token');
+        }
+        if (!is_string($provided) || !hash_equals($expectedToken, $provided)) {
+            throw new ApiException('webhook secret is invalid', 401);
         }
 
         $data = $request->json()->all();

@@ -721,6 +721,14 @@ class Plugin extends AbstractPlugin
                 'private_key' => ['type' => 'string', 'default' => null, 'label' => '私钥'],
                 'short_id' => ['type' => 'string', 'default' => null, 'label' => 'Short ID'],
                 'allow_insecure' => ['type' => 'boolean', 'default' => false, 'label' => '允许不安全连接'],
+                'ech' => ['type' => 'object', 'fields' => [
+                    'enabled' => ['type' => 'boolean', 'default' => false, 'label' => 'ECH'],
+                    'config' => ['type' => 'string', 'default' => null, 'label' => 'ECH配置', 'show_when' => ['enabled' => 'true']],
+                    'key' => ['type' => 'string', 'default' => null, 'label' => 'ECH密钥', 'show_when' => ['enabled' => 'true']],
+                    'query_server_name' => ['type' => 'string', 'default' => null, 'label' => 'ECH查询域名', 'show_when' => ['enabled' => 'true']],
+                    'key_path' => ['type' => 'string', 'default' => null, 'label' => 'ECH密钥路径', 'show_when' => ['enabled' => 'true']],
+                    'config_path' => ['type' => 'string', 'default' => null, 'label' => 'ECH配置路径', 'show_when' => ['enabled' => 'true']],
+                ], 'label' => 'ECH配置'],
             ], 'label' => 'Reality设置'],
         ];
     }
@@ -762,14 +770,19 @@ class Plugin extends AbstractPlugin
 
     private static function getRealityValidationRules(): array
     {
-        return [
+        $result = [
             'reality_settings.allow_insecure' => 'nullable|boolean',
             'reality_settings.server_name' => 'nullable|string',
             'reality_settings.server_port' => 'nullable|integer',
             'reality_settings.private_key' => 'nullable|string',
             'reality_settings.public_key' => 'nullable|string',
             'reality_settings.short_id' => 'nullable|string',
+            'reality_settings.ech' => 'nullable|array',
         ];
+        foreach (self::getEchValidationRules() as $field => $rule) {
+            $result['reality_settings.ech.' . $field] = $rule;
+        }
+        return $result;
     }
 
     private static function getMultiplexValidationRules(): array

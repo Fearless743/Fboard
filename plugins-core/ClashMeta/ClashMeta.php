@@ -470,6 +470,7 @@ class ClashMeta extends AbstractProtocol
                     'public-key' => data_get($protocol_settings, 'reality_settings.public_key'),
                     'short-id' => data_get($protocol_settings, 'reality_settings.short_id')
                 ];
+                self::appendEch($array, data_get($protocol_settings, 'reality_settings.ech'));
                 self::appendUtls($array, $protocol_settings);
                 break;
             default:
@@ -571,6 +572,7 @@ class ClashMeta extends AbstractProtocol
                     'public-key' => data_get($protocol_settings, 'reality_settings.public_key'),
                     'short-id' => data_get($protocol_settings, 'reality_settings.short_id'),
                 ];
+                self::appendEch($array, data_get($protocol_settings, 'reality_settings.ech'));
                 break;
             default: // Standard TLS
                 $array['skip-cert-verify'] = (bool) data_get($protocol_settings, 'tls_settings.allow_insecure', false);

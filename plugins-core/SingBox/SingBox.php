@@ -633,6 +633,7 @@ class SingBox extends AbstractProtocol
                         'public_key' => data_get($protocol_settings, 'reality_settings.public_key'),
                         'short_id' => data_get($protocol_settings, 'reality_settings.short_id')
                     ];
+                    $this->appendEch($tlsConfig, data_get($protocol_settings, 'reality_settings.ech'));
                     break;
             }
 
@@ -671,6 +672,7 @@ class SingBox extends AbstractProtocol
                     'public_key' => data_get($protocol_settings, 'reality_settings.public_key'),
                     'short_id' => data_get($protocol_settings, 'reality_settings.short_id'),
                 ];
+                $this->appendEch($tlsConfig, data_get($protocol_settings, 'reality_settings.ech'));
                 break;
             default: // Standard TLS
                 $tlsConfig['insecure'] = (bool) data_get($protocol_settings, 'tls_settings.allow_insecure', false);

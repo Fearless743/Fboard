@@ -222,6 +222,16 @@ class General extends AbstractProtocol
                 if ($fp = Helper::getTlsFingerprint(data_get($protocol_settings, 'utls'))) {
                     $config['fp'] = $fp;
                 }
+                // ECH over REALITY: same query params as TLS mode, sourced from
+                // reality_settings.ech.
+                if ($ech = Helper::normalizeEchSettings(data_get($protocol_settings, 'reality_settings.ech'))) {
+                    if ($echConfigList = Helper::toMihomoEchConfig(data_get($ech, 'config'))) {
+                        $config['ech'] = $echConfigList;
+                    }
+                    if ($echSni = data_get($ech, 'query_server_name')) {
+                        $config['echSni'] = $echSni;
+                    }
+                }
                 break;
             default:
                 break;
@@ -294,6 +304,14 @@ class General extends AbstractProtocol
                 $array['sni'] = data_get($protocol_settings, 'reality_settings.server_name');
                 if ($fp = Helper::getTlsFingerprint(data_get($protocol_settings, 'utls'))) {
                     $array['fp'] = $fp;
+                }
+                if ($ech = Helper::normalizeEchSettings(data_get($protocol_settings, 'reality_settings.ech'))) {
+                    if ($echConfigList = Helper::toMihomoEchConfig(data_get($ech, 'config'))) {
+                        $array['ech'] = $echConfigList;
+                    }
+                    if ($echSni = data_get($ech, 'query_server_name')) {
+                        $array['echSni'] = $echSni;
+                    }
                 }
                 break;
             default:

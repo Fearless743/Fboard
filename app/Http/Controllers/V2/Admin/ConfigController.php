@@ -45,17 +45,28 @@ class ConfigController extends Controller
     }
     public function setTelegramWebhook(Request $request)
     {
+        $request->validate([
+            'telegram_bot_token' => 'nullable|string|max:255',
+        ]);
+
+        $botToken = trim((string) ($request->input('telegram_bot_token') ?: admin_setting('telegram_bot_token')));
+        if ($botToken === '') {
+            return $this->fail([422, 'Telegram Bot Token 未配置']);
+        }
+
         $hookUrl = $this->resolveTelegramWebhookUrl();
         if (blank($hookUrl)) {
             return $this->fail([422, 'Telegram Webhook地址未配置']);
         }
-        $hookUrl .= '?' . http_build_query([
-            'access_token' => md5(admin_setting('telegram_bot_token', $request->input('telegram_bot_token')))
-        ]);
-        $telegramService = new TelegramService($request->input('telegram_bot_token'));
+
+        // 校验值改由 Telegram 的 secret_token 头带回，不再拼进 URL query；
+        // 取值与旧 access_token 相同，已注册的旧 webhook 仍可平滑过渡。
+        $secretToken = md5($botToken);
+        $telegramService = new TelegramService($botToken);
         $telegramService->getMe();
-        $telegramService->setWebhook(url: $hookUrl);
+        $telegramService->setWebhook(url: $hookUrl, secretToken: $secretToken);
         $telegramService->registerBotCommands();
+
         return $this->success([
             'success' => true,
             'webhook_url' => $hookUrl,

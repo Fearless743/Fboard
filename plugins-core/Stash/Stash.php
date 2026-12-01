@@ -28,7 +28,8 @@ class Stash extends AbstractProtocol
         '*' => [
             'trojan' => [
                 'protocol_settings.tls' => [
-                    '2' => '9999.0.0',  // Trojan Reality not supported in Stash
+                    // Stash iOS/tvOS 3.6+、macOS 4.3+ 起支持 Trojan Reality
+                    '2' => '3.6.0',
                 ],
             ],
             'vmess' => [

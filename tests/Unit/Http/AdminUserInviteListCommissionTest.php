@@ -8,6 +8,7 @@ use App\Models\User;
 use App\Utils\Helper;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Hash;
 use Tests\TestCase;
 
 /**
@@ -60,7 +61,7 @@ class AdminUserInviteListCommissionTest extends TestCase
         $user = new User();
         $user->forceFill([
             'email' => 'invite-' . Helper::guid() . '@example.com',
-            'password' => password_hash('p', PASSWORD_DEFAULT),
+            'password' => Hash::make('p'),
             'uuid' => Helper::guid(true),
             'token' => Helper::guid(),
             'invite_user_id' => $inviteUserId,

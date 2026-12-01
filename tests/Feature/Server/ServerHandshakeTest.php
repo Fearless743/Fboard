@@ -35,6 +35,15 @@ class ServerHandshakeTest extends TestCase
         $response->assertOk()->assertJsonStructure(['websocket' => ['enabled']]);
     }
 
+    public function test_v2_handshake_accepts_bearer_header_token(): void
+    {
+        // 节点不再把 token 放进 URL，必须通过 Authorization: Bearer 传递。
+        $response = $this->withHeader('Authorization', 'Bearer server-token')
+            ->postJson('/api/v2/server/handshake');
+
+        $response->assertOk()->assertJsonStructure(['websocket' => ['enabled']]);
+    }
+
     public function test_v2_handshake_rejects_invalid_token(): void
     {
         $response = $this->postJson('/api/v2/server/handshake', [

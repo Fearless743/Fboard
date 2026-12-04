@@ -143,13 +143,31 @@ fn pay(
         .collect::<Vec<_>>()
         .join("&");
     let sign = util::md5_hex(&format!("{query}{key}"));
+    params.push(("sign".into(), sign));
+    params.push(("sign_type".into(), "MD5".into()));
+    // submit.php 同时兼容 GET/POST；改用 POST 表单提交，避免订单参数与签名暴露在 URL 中
+    let action = format!("{}/submit.php", url.trim_end_matches('/'));
+    let mut form = format!("<form action=\"{action}\" method=\"post\">");
+    for (k, v) in &params {
+        form.push_str(&format!(
+            "<input type=\"hidden\" name=\"{}\" value=\"{}\">",
+            html_escape(k),
+            html_escape(v)
+        ));
+    }
+    form.push_str("<script>document.forms[0].submit()</script></form>");
     Some(json!({
-        "type": 1,
-        "data": format!(
-            "{}/submit.php?{query}&sign={sign}&sign_type=MD5",
-            url.trim_end_matches('/')
-        )
+        "type": 2,
+        "data": form
     }))
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 fn notify(config: &Value, params: &HashMap<String, Value>) -> Option<Value> {
@@ -189,13 +207,25 @@ mod tests {
     }
 
     #[test]
-    fn pay_builds_signed_url() {
+    fn pay_builds_signed_post_form() {
         let result = pay(&config(), "T1", 1234, "https://panel/notify", "https://panel/return").unwrap();
-        let url = result["data"].as_str().unwrap();
-        assert!(url.starts_with("https://pay.example.com/submit.php?"));
-        assert!(url.contains("money=12.34"));
-        assert!(url.contains("sign_type=MD5"));
-        assert!(url.contains("&sign="));
+        assert_eq!(result["type"], 2);
+        let form = result["data"].as_str().unwrap();
+        assert!(form.starts_with("<form action=\"https://pay.example.com/submit.php\" method=\"post\">"));
+        assert!(form.contains("name=\"money\""));
+        assert!(form.contains("value=\"12.34\""));
+        assert!(form.contains("name=\"out_trade_no\""));
+        assert!(form.contains("value=\"T1\""));
+        assert!(form.contains("name=\"pid\""));
+        assert!(form.contains("value=\"1001\""));
+        assert!(form.contains("name=\"sign_type\""));
+        assert!(form.contains("value=\"MD5\""));
+        assert!(form.contains("document.forms[0].submit()"));
+        // 表单里的签名与通知回调验签规则一致（按 ASCII 排序 + URL 编码拼接 + 密钥）
+        let expected = util::md5_hex(
+            "money=12.34&name=T1&notify_url=https%3A%2F%2Fpanel%2Fnotify&out_trade_no=T1&pid=1001&return_url=https%3A%2F%2Fpanel%2Freturnsecret",
+        );
+        assert!(form.contains(&format!("value=\"{expected}\"")));
     }
 
     #[test]

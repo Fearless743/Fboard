@@ -71,9 +71,17 @@ class Plugin extends AbstractPlugin implements PaymentInterface
         $params['sign'] = md5($str);
         $params['sign_type'] = 'MD5';
 
+        // submit.php 同时兼容 GET/POST；改用 POST 表单提交，避免订单参数与签名暴露在 URL 中
+        $action = rtrim($this->getConfig('url'), '/') . '/submit.php';
+        $form = sprintf('<form action="%s" method="post">', e($action));
+        foreach ($params as $key => $value) {
+            $form .= sprintf('<input type="hidden" name="%s" value="%s">', e($key), e($value));
+        }
+        $form .= '<script>document.forms[0].submit()</script></form>';
+
         return [
-            'type' => 1,
-            'data' => $this->getConfig('url') . '/submit.php?' . http_build_query($params)
+            'type' => 2,
+            'data' => $form
         ];
     }
 

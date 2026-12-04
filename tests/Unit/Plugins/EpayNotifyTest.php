@@ -121,4 +121,25 @@ class EpayNotifyTest extends TestCase
 
         $this->assertFalse($plugin->notify($params));
     }
+
+    public function test_pay_returns_auto_submitting_post_form(): void
+    {
+        $plugin = $this->makePlugin();
+        $result = $plugin->pay([
+            'trade_no' => 'ORDER-200',
+            'total_amount' => 123400,
+            'notify_url' => 'https://panel.test/api/v1/guest/payment/notify/EPay/abc',
+            'return_url' => 'https://panel.test/#/order/ORDER-200',
+        ]);
+
+        $this->assertSame(2, $result['type']);
+        $this->assertStringStartsWith('<form action="https://pay.example.com/submit.php" method="post">', $result['data']);
+        $this->assertStringContainsString('name="money"', $result['data']);
+        $this->assertStringContainsString('value="1234"', $result['data']);
+        $this->assertStringContainsString('name="out_trade_no"', $result['data']);
+        $this->assertStringContainsString('value="ORDER-200"', $result['data']);
+        $this->assertStringContainsString('name="sign_type"', $result['data']);
+        $this->assertStringContainsString('value="MD5"', $result['data']);
+        $this->assertStringContainsString('document.forms[0].submit()', $result['data']);
+    }
 }

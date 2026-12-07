@@ -24,6 +24,11 @@ class ServerObserver
             }
             NodeSyncService::notifyFullSync($server->id);
         } elseif ($server->wasChanged([
+            // Every column NodeConfigBuilders::* reads: host feeds
+            // server_name/host in most protocol builders, port feeds the
+            // Hysteria2 listen range, server_port the listen socket.
+            'host',
+            'port',
             'server_port',
             'protocol_settings',
             'type',

@@ -60,6 +60,10 @@ cargo run --manifest-path rust/Cargo.toml -- serve
 | `FBOARD_UPLOAD_DIR` | 上传目录，默认 `storage/app` |
 | `FBOARD_ALLOW_DESTRUCTIVE` | 执行 `migrate down` 必须设为 `1` |
 | `FBOARD_TEST_DATABASE_URL` | 运行数据库集成测试时使用，未设置则跳过 |
+| `DB_PASSWORD_FILE` / `APP_KEY_FILE` / `REDIS_PASSWORD_FILE` / `FBOARD_METRICS_TOKEN_FILE` | 密钥文件回退：对应直填项非空优先，未设/空时读文件（仅去尾随 CR/LF），不可读启动失败（见手册第 2 节） |
+| `FBOARD_DB_SSL_MODE` | MySQL TLS 模式：`disable`（默认）/`prefer`/`require`/`verify-ca`/`verify-full`，非法值启动失败（见手册第 2 节） |
+| `REDIS_TLS` | `1`/`true` 时 Redis 改用 `rediss://`，服务端须为 TLS 端口（见手册第 2 节） |
+| `FBOARD_LOG_FORMAT` | `json` 时结构化 JSON 日志，缺省其他值文本日志；级别仍由 `FBOARD_LOG` 控制（见手册第 2 节） |
 
 ## 内置功能
 
@@ -174,11 +178,12 @@ Lua 状态仅加载 `string` / `table` / `math` / `utf8` / `coroutine`，不提�
 ## 运维端点
 
 - `GET /healthz`：进程存活检查，不依赖数据库。
-- `GET /readyz`：数据库就绪检查，失败返回 503。
-- `GET /metrics`：Prometheus 文本格式的基础指标（运行时间、DB、用户数、插件数、WS 连接数、Redis 状态）。
+- `GET /readyz`：数据库 `SELECT 1` + 迁移账本检查（drift/pending 或账本查询失败均 503，见手册第 7 节）。
+- `GET /metrics`：Prometheus 文本格式的基础指标（运行时间、DB、用户数、插件数、WS 连接数、Redis 状态、DB 连接池 size/idle、进程 RSS）。
 
 配置 `REDIS_URL` 后：
 
+- 登录限流、邮箱验证码等共享缓存（`SharedCache`）进 Redis、跨实例一致；未接 Redis 时回退单机内存（见手册第 5 节）。
 - 流量重置与提醒邮件使用 Redis 分布式锁，多实例只执行一次。
 - 配置保存、插件上传/删除会通过 Redis 广播失效事件，其他实例自动刷新。
 - WebSocket 跨实例广播继续使用 Redis pub/sub。
@@ -198,6 +203,22 @@ docker compose -f rust/docker-compose.example.yml run --rm fboard migrate
 ```
 
 镜像内包含 Rust 二进制、默认订阅/邮件模板；用户 Lua 插件挂载到 `/app/plugins`。默认监听 `7001`。
+
+## 裸机部署（systemd）
+
+与容器部署并列：单元文件 `rust/deploy/fboard.service`（`User=fboard`、`WorkingDirectory=/opt/fboard`、`EnvironmentFile=-/opt/fboard/rust/.env`、`ExecStart=/opt/fboard/fboard serve`、`Restart=on-failure`、`ProtectSystem=strict` 且 `ReadWritePaths` 仅放行 `plugins` 与 `storage/app`、`NoNewPrivileges`、`TimeoutStopSec=30`）。其头部注释即部署步骤，概要：
+
+```bash
+useradd --system --create-home --home-dir /opt/fboard fboard
+mkdir -p /opt/fboard/plugins /opt/fboard/storage/app /opt/fboard/rust
+cargo build --release --manifest-path rust/Cargo.toml   # 拷 target/release/fboard 到 /opt/fboard/fboard
+cp rust/.env.example /opt/fboard/rust/.env               # 填真实值；单元的 After= 里 mariadb/redis 单元名按发行版改（如 mysql.service、redis-server.service）
+/opt/fboard/fboard migrate                               # 首次建表，再启动 serve
+cp rust/deploy/fboard.service /etc/systemd/system/
+systemctl daemon-reload && systemctl enable --now fboard
+```
+
+仓库根的 `resources/` 与 `public/` 须拷到 `/opt/fboard/` 下（进程相对路径以 `WorkingDirectory` 为根）。停机走 SIGTERM 优雅停机（见手册第 7 节），`TimeoutStopSec=30` 与之呼应。
 
 ## 生产替换上线手册
 
@@ -230,6 +251,15 @@ openssl rand -hex 32   # 填入 APP_KEY（仅全新安装）/ DB_PASSWORD / REDI
 
 口令用十六进制字符可直接拼入 `REDIS_URL` 等连接串，避免特殊字符需要 URL 编码。
 
+密钥文件回退（`config.rs` 的 `resolve_secret`）：`DB_PASSWORD_FILE`、`APP_KEY_FILE`、`REDIS_PASSWORD_FILE`、`FBOARD_METRICS_TOKEN_FILE` 分别对应 `DB_PASSWORD`、`APP_KEY`、`REDIS_PASSWORD`、`FBOARD_METRICS_TOKEN`。直填项非空优先；直填未设或为空才读 `_FILE` 指向的文件（内容仅去掉尾随 CR/LF）。配置了文件但不可读是启动错误并指出变量名，不静默降级为空密钥；`production` 强校验（上段）作用于解析后的值。使用 `_FILE` 时对应直填项留空。
+
+连接 TLS：
+
+- `FBOARD_DB_SSL_MODE`（`validate_db_ssl_mode`）：合法值仅 `disable`/`prefer`/`require`/`verify-ca`/`verify-full`（去空格、不分大小写归一化），未设/空默认 `disable`，非法值启动失败。非 `disable` 时拼入由 `DB_*` 自建的连接串的 `ssl-mode` 参数（`append_db_ssl_mode_param` 按 sqlx 方言映射：`prefer→preferred`、`require→required`、`verify-ca→verify_ca`、`verify-full→verify_identity`）；`disable` 时连接串与旧行为一致。已设 `FBOARD_DATABASE_URL` 整串时合法的该变量不改整串，但非法值仍在校验阶段被拒绝。
+- `REDIS_TLS`（`config.rs`，`parse_flag` 同口径 `1`/`true`）：由 `REDIS_URL` 得到时把 `redis://` 改写为 `rediss://`（已是 `rediss://` 或非 Redis URL 不动）；由 `REDIS_HOST` 等拼装时直接用 `rediss` scheme。服务端须为 TLS 端口，模板见 `rust/.env.example`。
+
+日志格式：`FBOARD_LOG_FORMAT=json`（不分大小写）时 `main` 走 `tracing_subscriber` JSON 输出，其余缺省文本输出；日志级别仍由 `FBOARD_LOG` / `EnvFilter` 控制，格式与级别互不替代。
+
 ### 3. 首次启动
 
 两条路径最终都执行同一套 `migrate up`（`CREATE TABLE IF NOT EXISTS` 建表 + 在 `v2_rust_migrations` 记账）。对已有 Laravel 库是兼容的：既有表不重建，只补缺失表并写入账本；但列级差异不会自动调和，上线前须在备份库上先跑通 `migrate status` 与冒烟（见第 7 节）。
@@ -260,7 +290,9 @@ cargo run --manifest-path rust/Cargo.toml -- migrate status
 cargo run --manifest-path rust/Cargo.toml -- serve
 ```
 
-迁移有 checksum 漂移保护：已应用版本记录的 checksum 与当前迁移 SQL 不一致时，`migrate up`（含自动迁移）会在执行任何迁移 Up SQL 前中止并报错（账本表 `v2_rust_migrations` 的幂等 DDL 除外，它始终先执行），`migrate status` 输出 `DRIFT`。这表示账本记录与代码中的迁移文件对不上（迁移文件被改过，或库被其他版本初始化过）——处置见第 6 节，不要直接改账本蒙混。
+迁移有 checksum 漂移保护：已应用版本记录的 checksum 与当前迁移 SQL 不一致时，`migrate up`（含自动迁移）会在执行任何迁移 Up SQL 前中止并报错（账本表 `v2_rust_migrations` 的幂等 DDL 除外，它始终先执行），`migrate status` 输出 `DRIFT`。这表示账本记录与代码中的迁移文件对不上（迁移文件被改过，或库被其他版本初始化过）——处置见第 6 节，不要直接改账本蒙混。`migrate status` 还逐版本输出 `pending`（账本无记录），并以 `MISSING_COLUMNS <表> <列,…>` 报告关键列缺失（`CRITICAL_COLUMNS`，仅报告、不改表）。
+
+启动预检：`serve` 在自动迁移（开启时）之后调用 `migration_state` 做只读预检（账本 drift/pending + 关键列缺失；不执行账本 DDL、不改任何表，列检查只读 `information_schema`）。不干净时 `FBOARD_ENV=production` 直接启动失败并打印 `summary`（形如 `not clean; drift: …; pending: …; missing_columns: 表.列,…`，空段省略），非生产环境仅 `warn` 后继续启动；预检本身查询失败则任何环境都启动失败。因此稳态关掉 `FBOARD_AUTO_MIGRATE` 也照样预检——旧库缺列在生产上线时会被拦下，先按第 6 节处置再放行。
 
 ### 4. 反向代理（仅示例，需替换证书与域名）
 
@@ -311,7 +343,7 @@ server {
 
 指标端点如需对外抓取，配置 `FBOARD_METRICS_TOKEN` 后 `/metrics` 要求 `Authorization: Bearer <token>`，无/错 token 返回 401；未配置 token 时不要把 `/metrics` 暴露到公网（按第 4 节在反代层隐藏）。
 
-已知限制（单实例内存缓存不跨实例共享）：登录失败计数、邮箱验证码、注册限流等存于进程内 `MemoryCache`，多实例下各算各的——同一账号从不同实例可绕过限流、验证码可能落到另一实例取不到。Redis 只覆盖 WebSocket 广播、配置/插件失效广播与流量重置分布式锁，不覆盖上述缓存；需要强一致限流时只跑单实例或接受此限制。
+共享缓存语义（`SharedCache` 双后端，`main.rs` 接线）：Redis 桥接成功且以同一 `redis_url` 建 `SharedCache::from_redis_url` 后端成功时，登录失败计数、邮箱验证码、注册/找回限流、节点在线用户等进 Redis 共享、多实例一致（`auth`/`remind`/`server`/`ws` 调用均已改 async），启动日志报 `cache backend: redis (shared across instances)`；`FBOARD_REQUIRE_REDIS=1` 时该后端不可用直接启动失败。非 REQUIRE 时后端不可用 `warn` 并回退单机内存，且若 Redis 桥接在而缓存回退内存仍提示「登录限流/邮箱验证码等内存缓存不跨实例共享」。未配置 Redis（或不可达回退）时用进程内 `MemoryCache`，多实例下各算各的——同一账号从不同实例可绕过限流、验证码可能落到另一实例取不到，此时只跑单实例或接受此限制。Redis 后端错误 fail-open：`warn` 后 `get` 视为未命中、`put`/`forget` 不落库、`increment` 返回 0（Lua 原子递增、每次刷新过期），故障期限制判定可能放行，强一致场景以 Redis 可用性为准。
 
 ### 6. 回滚
 
@@ -340,11 +372,11 @@ docker compose -f rust/docker-compose.example.yml exec -T mariadb \
   mysql -u root -p"$MARIADB_ROOT_PASSWORD" fboard < fboard-pre-rust-YYYYMMDDHHMMSS.sql
 ```
 
-checksum 漂移的处置：`migrate status` 显示 `DRIFT` 时，不要手工 UPDATE `v2_rust_migrations.checksum`。或恢复与账本一致的迁移文件版本，或用迁移前的 DB 备份恢复后重新执行迁移。
+checksum 漂移的处置：`migrate status` 显示 `DRIFT` 时，不要手工 UPDATE `v2_rust_migrations.checksum`。或恢复与账本一致的迁移文件版本，或用迁移前的 DB 备份恢复后重新执行迁移。`MISSING_COLUMNS`（如 `v2_user.password`）同样只报告、不自动补列：先在备份库核对现库与 `rust/migrations/001_schema.sql` 的差异，用备份恢复或补列迁移处置后重跑 `migrate status` 确认消失；生产预检也会因缺列拒绝启动（第 3 节）。`pending` 表示账本无记录，先显式跑 `migrate`（或开自动迁移重启）落账后再上线。
 
 ### 7. 运维
 
-四个端点的区别：`/healthz` 只报进程存活（不查库）；`/readyz` 查库（`SELECT 1`），失败 503——探活前者、流量就绪后者；`/metrics` 是 Prometheus 文本指标（见第 5 节 token）；`/version` 返回 JSON（恒含 `version` 与 `git_sha`；未在构建时注入 `FBOARD_GIT_SHA` 时 `git_sha` 为 `"unknown"`），用于核对上线版本。
+四个端点的区别：`/healthz` 只报进程存活（不查库）；`/readyz` 先 `SELECT 1`（2 秒超时），库可达后才轻量查迁移账本（`ledger_clean`，只看 drift/pending、不查 `information_schema`）：账本不干净返回 503 `migration ledger not clean: drift or pending`，账本查询失败/超时返回 503 `migration ledger unavailable`，库本身不可达短路返回 503 `database unavailable`，两者皆过才 200 `ready`——探活前者、流量就绪后者，账本漂移时即使库能查也要摘流；`/metrics` 是 Prometheus 文本指标（见第 5 节 token），含 `fboard_db_pool_size`/`fboard_db_pool_idle`（连接池当前大小/空闲数，即 `pool.size()`/`num_idle()`）与 `fboard_process_rss_bytes`（进程 RSS 字节：Linux 读 `/proc/self/status` 的 `VmRSS` 换算，非 Linux 或读不到为 0）；`/version` 返回 JSON（恒含 `version` 与 `git_sha`；未在构建时注入 `FBOARD_GIT_SHA` 时 `git_sha` 为 `"unknown"`），用于核对上线版本。
 
 ```bash
 curl -fsS http://127.0.0.1:7001/healthz
@@ -353,7 +385,7 @@ curl -fsS http://127.0.0.1:7001/version
 curl -fsS http://127.0.0.1:7001/metrics -H "Authorization: Bearer $FBOARD_METRICS_TOKEN"
 ```
 
-日志级别由 `FBOARD_LOG` 控制（默认 `info`）。进程响应 SIGTERM/Ctrl-C 优雅停机（排空在途请求），用 compose 时执行 `docker compose -f rust/docker-compose.example.yml stop` 即可（路径 A1 改用 `-f rust/docker-compose.yml`）。
+日志级别由 `FBOARD_LOG` 控制（默认 `info`），`FBOARD_LOG_FORMAT=json` 时输出结构化 JSON（见第 2 节）。进程响应 SIGTERM/Ctrl-C 优雅停机：信号路径调用 `WsRegistry::close_all` 断开长连接、排空在途请求，`serve` 返回后关闭连接池（compose 下 `docker compose stop`、systemd 下 `systemctl stop fboard` 均为此路径）。用 compose 时执行 `docker compose -f rust/docker-compose.example.yml stop` 即可（路径 A1 改用 `-f rust/docker-compose.yml`）。
 
 备份建议：至少每日一份全量 + 每次升级/迁移前一份，保留最近 7 份以上并定期验证可恢复。外部库用第 1 节的 `mysqldump` 命令；上线后 compose 自带 MariaDB 的日常备份（未发布 3306 端口，只能进容器导出）为：
 
@@ -364,11 +396,23 @@ docker compose -f rust/docker-compose.example.yml exec -T mariadb \
   > "fboard-backup-$(date +%Y%m%d%H%M%S).sql"
 ```
 
+日常备份也可直接用封装脚本 `rust/scripts/backup.sh`（`mysqldump|gzip` + sha256，密码经 `MYSQL_PWD` 不走命令行；无客户端时明确报错退出）：
+
+```bash
+set -a && . ./rust/.env && set +a   # 脚本读 DB_HOST/DB_PORT/DB_DATABASE/DB_USERNAME/DB_PASSWORD（缺省同 .env.example）
+rust/scripts/backup.sh backup                 # -> $BACKUP_DIR/fboard-backup-<时间戳>.sql.gz(.sha256)，默认 ./backups
+BACKUP_DRY_RUN=1 rust/scripts/backup.sh backup # 只打印将来执行的命令
+rust/scripts/backup.sh verify backups/fboard-backup-<时间戳>.sql.gz   # 仅 gzip -t + sha256sum -c，不连库
+FBOARD_ALLOW_DESTRUCTIVE=1 rust/scripts/backup.sh restore backups/fboard-backup-<时间戳>.sql.gz fboard  # 目标库名须与 DB_DATABASE 相同，先 verify 通过才导入
+```
+
+`BACKUP_RETENTION_DAYS`（默认 7，非负整数）控制保留天数：每次 `backup` 后清理超期旧备份（本次新建文件不删）；`BACKUP_DRY_RUN=1` 时 `restore` 也只打印 `gunzip|mysql` 命令不真导入。脚本 `umask 077`，且本身不安装定时器——自动备份仍靠外部计划任务触发本脚本（见第 8 节）。
+
 ### 8. 已知限制清单
 
-- 无自动 DB 备份：备份靠运维计划执行第 1 节命令并验证恢复。
+- 无内置自动 DB 备份调度：`backup.sh`（第 7 节）与第 1 节命令都靠外部计划任务触发，并验证可恢复。
 - 第三方 Lua 插件只能用现有宿主能力（JSON/HTTP/加密等）；需要直查库的插件须等宿主新增窄 API（见「Lua 插件」节），不要假设可任意访问 DB。
-- 单实例内存缓存限制见第 5 节（登录限流、邮箱验证码不跨实例共享）。
+- 共享缓存条件见第 5 节：未接 Redis 时登录限流/邮箱验证码为单机内存、不跨实例共享；已接 Redis 时进 Redis 共享，但后端错误 fail-open，故障期限制可能放行。
 - `migrate down` 是删表回滚，需 `FBOARD_ALLOW_DESTRUCTIVE=1` 且仅用于测试/重建，生产回滚走第 6 节备份恢复。
 
 ## 测试

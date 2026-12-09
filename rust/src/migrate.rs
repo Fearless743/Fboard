@@ -11,11 +11,18 @@ pub struct Migration {
     pub down: &'static str,
 }
 
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: "001_schema",
-    up: include_str!("../migrations/001_schema.sql"),
-    down: include_str!("../migrations/001_schema.down.sql"),
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: "001_schema",
+        up: include_str!("../migrations/001_schema.sql"),
+        down: include_str!("../migrations/001_schema.down.sql"),
+    },
+    Migration {
+        version: "002_first_purchase",
+        up: include_str!("../migrations/002_first_purchase.sql"),
+        down: "ALTER TABLE v2_user DROP COLUMN is_first_purchase;",
+    },
+];
 
 const LEDGER_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS `v2_rust_migrations` (
@@ -390,6 +397,7 @@ mod tests {
 
     #[test]
     fn migrations_are_ordered_and_have_down_sql() {
+        assert_eq!(MIGRATIONS.len(), 2);
         let versions: Vec<&str> = MIGRATIONS.iter().map(|m| m.version).collect();
         let mut sorted = versions.clone();
         sorted.sort();
@@ -397,7 +405,14 @@ mod tests {
         for migration in MIGRATIONS {
             assert!(!migration.up.trim().is_empty());
             assert!(!migration.down.trim().is_empty());
-            assert!(migration.down.to_ascii_lowercase().contains("drop table"));
+            // Rollback SQL: DROP TABLE for schema migrations, DROP COLUMN
+            // for additive ones (002_first_purchase).
+            let down = migration.down.to_ascii_lowercase();
+            assert!(
+                down.contains("drop table") || down.contains("drop column"),
+                "down SQL is not a rollback: {}",
+                migration.down
+            );
         }
     }
 

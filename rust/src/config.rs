@@ -200,13 +200,22 @@ fn validate_db_ssl_mode(raw: Option<&str>) -> Result<String> {
 /// Append `ssl-mode` to a MySQL URL unless it is `disable` (or empty),
 /// which keeps the legacy URL byte-identical. Uses `&` when the URL
 /// already carries a query string.
+///
+/// The accepted `FBOARD_DB_SSL_MODE` spellings are MySQL's, but sqlx 0.8's
+/// `MySqlSslMode::from_str` only accepts its own dialect, so map here:
+/// prefer->preferred, require->required, verify-ca->verify_ca,
+/// verify-full->verify_identity. Anything else (disable/empty, or a value
+/// `validate_db_ssl_mode` would have rejected) leaves the URL untouched.
 fn append_db_ssl_mode_param(url: &str, ssl_mode: &str) -> String {
-    let mode = ssl_mode.trim().to_ascii_lowercase();
-    if mode.is_empty() || mode == "disable" {
-        return url.to_string();
-    }
+    let sqlx_mode = match ssl_mode.trim().to_ascii_lowercase().as_str() {
+        "prefer" => "preferred",
+        "require" => "required",
+        "verify-ca" => "verify_ca",
+        "verify-full" => "verify_identity",
+        _ => return url.to_string(),
+    };
     let separator = if url.contains('?') { "&" } else { "?" };
-    format!("{url}{separator}ssl-mode={mode}")
+    format!("{url}{separator}ssl-mode={sqlx_mode}")
 }
 
 /// Build the self-constructed MySQL URL from parts, splicing in
@@ -695,11 +704,11 @@ mod tests {
         assert_eq!(legacy, "mysql://root:p%40ss@127.0.0.1:3306/fboard");
         assert_eq!(
             build_database_url("root", "p@ss", "127.0.0.1", "3306", "fboard", "require"),
-            "mysql://root:p%40ss@127.0.0.1:3306/fboard?ssl-mode=require"
+            "mysql://root:p%40ss@127.0.0.1:3306/fboard?ssl-mode=required"
         );
         assert_eq!(
             build_database_url("root", "", "db.local", "3307", "app", "verify-full"),
-            "mysql://root:@db.local:3307/app?ssl-mode=verify-full"
+            "mysql://root:@db.local:3307/app?ssl-mode=verify_identity"
         );
         assert_eq!(
             build_database_url("root", "", "db.local", "3307", "app", ""),
@@ -711,12 +720,38 @@ mod tests {
     fn append_db_ssl_mode_param_handles_existing_query() {
         assert_eq!(
             append_db_ssl_mode_param("mysql://h/db?foo=bar", "prefer"),
-            "mysql://h/db?foo=bar&ssl-mode=prefer"
+            "mysql://h/db?foo=bar&ssl-mode=preferred"
         );
         assert_eq!(
             append_db_ssl_mode_param("mysql://h/db?foo=bar", "disable"),
             "mysql://h/db?foo=bar"
         );
+    }
+
+    #[test]
+    fn build_database_url_ssl_mode_parses_with_sqlx() {
+        use sqlx::mysql::{MySqlConnectOptions, MySqlSslMode};
+        use std::str::FromStr;
+        // Every legal FBOARD_DB_SSL_MODE must survive sqlx 0.8 URL parsing
+        // and land on the matching MySqlSslMode (guards the dialect mapping).
+        let cases: &[(&str, fn(MySqlSslMode) -> bool)] = &[
+            // disable 不拼参 -> sqlx 缺省 Preferred（旧行为不变）
+            ("disable", |m| matches!(m, MySqlSslMode::Preferred)),
+            ("prefer", |m| matches!(m, MySqlSslMode::Preferred)),
+            ("require", |m| matches!(m, MySqlSslMode::Required)),
+            ("verify-ca", |m| matches!(m, MySqlSslMode::VerifyCa)),
+            ("verify-full", |m| matches!(m, MySqlSslMode::VerifyIdentity)),
+        ];
+        for &(mode, check) in cases {
+            let url = build_database_url("root", "pw", "127.0.0.1", "3306", "fboard", mode);
+            let options = MySqlConnectOptions::from_str(&url)
+                .unwrap_or_else(|e| panic!("sqlx must parse built URL for {mode}: {url}: {e}"));
+            assert!(
+                check(options.get_ssl_mode()),
+                "{mode}: unexpected ssl_mode {:?} in {url}",
+                options.get_ssl_mode()
+            );
+        }
     }
 
     #[test]

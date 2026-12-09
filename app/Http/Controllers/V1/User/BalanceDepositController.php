@@ -70,6 +70,12 @@ class BalanceDepositController extends Controller
 
                 $bonus = OrderService::calculateDepositBonus($amount);
 
+                // 建单期防线：锁内余额 + 本次入账（本金+冻结赠送）超过 INT32 上限时在此拒绝，
+                // 避免网关扣款后入账期 balance 落库溢出、订单卡 PROCESSING
+                if ((int) $lockedUser->balance > 2147483647 - $amount - $bonus) {
+                    throw new \RuntimeException(__('Your balance plus this deposit would exceed the maximum limit, please reduce the deposit amount'));
+                }
+
                 $order = new Order([
                     'user_id' => $lockedUser->id,
                     'plan_id' => 0,

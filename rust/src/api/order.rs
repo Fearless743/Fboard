@@ -1077,7 +1077,9 @@ pub async fn balance_deposit_create(
     }
     let bonus = deposit_bonus(&state, amount).await;
     if deposit_exceeds_int32_balance_limit(user.balance, amount, bonus) {
-        return Err(ApiError::bad_request("充值后余额将超出上限，请减少充值金额"));
+        return Err(ApiError::bad_request(
+            "充值后余额将超出上限，请减少充值金额",
+        ));
     }
     let trade_no = util::generate_order_no();
     let now = util::now();

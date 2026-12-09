@@ -2065,6 +2065,7 @@ pub async fn system_queue_stats(
         "status": true,
         "wait": {},
         "processes": 0,
+        "pausedMasters": 0,
         "failedJobs": failed.0,
         "recentJobs": failed_recent.0,
         "jobsPerMinute": 0,

@@ -38,7 +38,7 @@ jobs:
       - name: Audit
         working-directory: rust
         run: cargo audit
-      # 预留集成测试库：当前测试代码未读取 FBOARD_TEST_DATABASE_URL（rust/.env.example 已预留同名变量），接入后直接可用；MYSQL_DATABASE 已创建 fboard_test 库
+      # 集成测试库已接入：rust/src/migrate.rs 的 live_migrate_is_idempotent 读取 FBOARD_TEST_DATABASE_URL（未设/为空时 skip），CI MariaDB 注入后实跑（两次 Up 幂等、账本无漂移、表与关键列存在）；MYSQL_DATABASE 已创建 fboard_test 库，rust/.env.example 预留同名变量供本地复用
       - name: Test
         env:
           FBOARD_TEST_DATABASE_URL: mysql://root:root@127.0.0.1:3306/fboard_test

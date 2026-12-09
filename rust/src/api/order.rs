@@ -29,6 +29,11 @@ const TYPE_DEPOSIT: i64 = 5;
 
 const PERIOD_DEPOSIT: &str = "deposit";
 
+// PHP app/Models/User.php:88-90 常量数值：SYSTEM=0 / PERIOD=1 / ONETIME=2（Rust 现映射一致）
+const COMMISSION_TYPE_SYSTEM: i64 = 0;
+const COMMISSION_TYPE_PERIOD: i64 = 1;
+const COMMISSION_TYPE_ONETIME: i64 = 2;
+
 fn legacy_period(period: &str) -> &str {
     match period {
         "hourly" => "hour_price",
@@ -294,6 +299,27 @@ pub async fn save(
     }
 
     // Invite commission (first order or every period).
+    // PHP setInvite :322-324：首购标记在改写前读取，充值单不消耗；无邀请人同样消耗标记。
+    let is_deposit_order = period == PERIOD_DEPOSIT || order_type == TYPE_DEPOSIT;
+    let first_purchase: (i64,) =
+        sqlx::query_as("SELECT is_first_purchase FROM v2_user WHERE id = ?")
+            .bind(locked.id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let is_first_purchase = first_purchase.0 != 0;
+    // consume 与邀请人佣金类型无关（决策函数第二输出位），以 PERIOD 占位取 consume。
+    let (_, consume) = invite_commission_decision(
+        COMMISSION_TYPE_PERIOD,
+        is_first_purchase,
+        is_deposit_order,
+        false,
+    );
+    if consume {
+        sqlx::query("UPDATE v2_user SET is_first_purchase = 0 WHERE id = ?")
+            .bind(locked.id)
+            .execute(&mut *tx)
+            .await?;
+    }
     let mut invite_user_id = locked.invite_user_id;
     let mut commission_balance = 0i64;
     if let Some(inviter_id) = invite_user_id {
@@ -304,28 +330,34 @@ pub async fn save(
                 .await?;
         if let Some((_, rate, commission_type)) = inviter {
             let settings = state.settings().await;
-            let commission_type = if commission_type == 0 {
+            // SYSTEM(0) 解析沿用现行：commission_first_time_enable 默认 true → ONETIME。
+            let commission_type = if commission_type == COMMISSION_TYPE_SYSTEM {
                 if settings.bool("commission_first_time_enable", true) {
-                    2
+                    COMMISSION_TYPE_ONETIME
                 } else {
-                    1
+                    COMMISSION_TYPE_PERIOD
                 }
             } else {
                 commission_type
             };
-            let should = if commission_type == 1 {
-                true
+            // ONETIME 以佣金日志判「从未产生过佣金」（表名 = CommissionLog::$table，
+            // admin_user.rs 已用 v2_commission_log）；PERIOD 不查。
+            let has_commission_log = if commission_type == COMMISSION_TYPE_ONETIME {
+                let exists: (i64,) =
+                    sqlx::query_as("SELECT EXISTS(SELECT 1 FROM v2_commission_log WHERE user_id = ?)")
+                        .bind(locked.id)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                exists.0 != 0
             } else {
-                let prior: (i64,) = sqlx::query_as(
-                    "SELECT COUNT(*) FROM v2_order WHERE user_id = ? AND status NOT IN (0, 2) AND period != ? AND type != ?",
-                )
-                .bind(locked.id)
-                .bind(PERIOD_DEPOSIT)
-                .bind(TYPE_DEPOSIT)
-                .fetch_one(&mut *tx)
-                .await?;
-                prior.0 == 0
+                false
             };
+            let (should, _) = invite_commission_decision(
+                commission_type,
+                is_first_purchase,
+                is_deposit_order,
+                has_commission_log,
+            );
             if should && total_amount > 0 {
                 let pct = rate.unwrap_or(settings.i64("invite_commission", 10));
                 commission_balance = total_amount * pct / 100;
@@ -706,6 +738,25 @@ pub async fn cancel(
     }
     tx.commit().await?;
     Ok(ok(json!(true)))
+}
+
+/// 纯决策（PHP OrderService::setInvite :337-359 的判定面）：输入为解析后的
+/// commission_type、首购标记、是否充值单、是否已有佣金日志，输出 (should, consume)。
+/// consume=!is_deposit&&is_first_purchase（:322-324：充值单不消耗标记）；
+/// should：PERIOD 恒 true（外层 total_amount>0 门控）；
+/// ONETIME=!is_deposit&&is_first_purchase&&!has_commission_log（日志不随订单删除）。
+fn invite_commission_decision(
+    commission_type: i64,
+    is_first_purchase: bool,
+    is_deposit_order: bool,
+    has_commission_log: bool,
+) -> (bool, bool) {
+    let should = match commission_type {
+        COMMISSION_TYPE_PERIOD => true,
+        COMMISSION_TYPE_ONETIME => !is_deposit_order && is_first_purchase && !has_commission_log,
+        _ => false,
+    };
+    (should, !is_deposit_order && is_first_purchase)
 }
 
 /// Pure decision for a payment callback against a locked order row.
@@ -1232,6 +1283,34 @@ mod tests {
                 callback_decision(status, has, dup),
                 expected,
                 "status={status} has_callback_no={has} exists_on_other={dup}"
+            );
+        }
+    }
+
+    #[test]
+    fn invite_commission_decision_matrix() {
+        // (commission_type, is_first_purchase, is_deposit_order, has_commission_log, should, consume)
+        let cases: [(i64, bool, bool, bool, bool, bool); 10] = [
+            // PERIOD：每期都计佣，与首购/日志无关
+            (COMMISSION_TYPE_PERIOD, true, false, false, true, true),
+            (COMMISSION_TYPE_PERIOD, true, false, true, true, true),
+            (COMMISSION_TYPE_PERIOD, false, false, false, true, false),
+            (COMMISSION_TYPE_PERIOD, true, true, false, true, false),
+            // ONETIME：非充值 + 首购 + 从未产生佣金
+            (COMMISSION_TYPE_ONETIME, true, false, false, true, true),
+            (COMMISSION_TYPE_ONETIME, true, false, true, false, true),
+            (COMMISSION_TYPE_ONETIME, true, true, false, false, false),
+            (COMMISSION_TYPE_ONETIME, false, false, false, false, false),
+            (COMMISSION_TYPE_ONETIME, true, true, true, false, false),
+            // 未解析类型（SYSTEM 应在调用方解析后传入；防御性 false）
+            (COMMISSION_TYPE_SYSTEM, true, false, false, false, true),
+        ];
+        for (ct, first, deposit, log, should, consume) in cases {
+            let (got_should, got_consume) = invite_commission_decision(ct, first, deposit, log);
+            assert_eq!(
+                (got_should, got_consume),
+                (should, consume),
+                "ct={ct} first={first} deposit={deposit} log={log}"
             );
         }
     }

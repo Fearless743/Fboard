@@ -60,24 +60,6 @@ pub struct PluginMeta {
     pub readme: String,
 }
 
-impl PluginMeta {
-    pub fn to_json(&self, enabled: bool, config: Value) -> Value {
-        json!({
-            "name": self.name,
-            "code": self.code,
-            "type": self.kind.as_str(),
-            "version": self.version,
-            "description": self.description,
-            "author": self.author,
-            "is_enabled": enabled,
-            "config": config,
-            "is_core": self.builtin,
-            "builtin": self.builtin,
-            "path": self.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
-        })
-    }
-}
-
 pub struct PluginContext<'a> {
     pub db: &'a MySqlPool,
     pub settings: &'a Settings,
@@ -182,21 +164,6 @@ impl PluginRegistry {
             .find(|plugin| plugin.meta().code.eq_ignore_ascii_case(&wanted))
     }
 
-    pub fn contains(&self, code: &str) -> bool {
-        self.get(code).is_some()
-    }
-
-    pub fn types(&self) -> Vec<String> {
-        let mut types: Vec<String> = self
-            .all()
-            .iter()
-            .map(|plugin| plugin.meta().kind.as_str().to_string())
-            .collect();
-        types.sort();
-        types.dedup();
-        types
-    }
-
     pub fn config_fields(&self, code: &str) -> Value {
         self.get(code)
             .map(|plugin| plugin.meta().config_fields)
@@ -220,20 +187,6 @@ impl PluginRegistry {
         row.and_then(|(raw,)| raw)
             .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
             .unwrap_or_else(|| json!({}))
-    }
-
-    pub async fn is_enabled(&self, db: &MySqlPool, code: &str) -> bool {
-        let default = self
-            .get(code)
-            .map(|plugin| {
-                plugin.meta().builtin
-                    && matches!(
-                        plugin.meta().kind,
-                        PluginKind::Protocol | PluginKind::Output
-                    )
-            })
-            .unwrap_or(false);
-        self.is_enabled_or(db, code, default).await
     }
 
     pub async fn is_enabled_or(&self, db: &MySqlPool, code: &str, default: bool) -> bool {

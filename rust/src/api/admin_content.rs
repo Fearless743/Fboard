@@ -2160,19 +2160,19 @@ fn failed_jobs_envelope(data: &[Value], total: i64, current: i64, page_size: i64
 }
 
 /// PHP 分页参数钳制：current >= 1（默认 1），page_size 钳制到 10..=100（默认 20）。
-/// 非数字按缺失处理，等价 PHP (int) 转换后的默认值语义。
+/// 参数存在但非数字时按 PHP (int) 转换语义视为 0（(int)"abc"=0），再走钳制。
 pub(crate) fn failed_jobs_pagination(
     current_raw: Option<&str>,
     page_size_raw: Option<&str>,
 ) -> (i64, i64) {
-    let current = current_raw
-        .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(1)
-        .max(1);
-    let page_size = page_size_raw
-        .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(20)
-        .clamp(10, 100);
+    let current = match current_raw {
+        None => 1,
+        Some(v) => v.parse::<i64>().unwrap_or(0).max(1),
+    };
+    let page_size = match page_size_raw {
+        None => 20,
+        Some(v) => v.parse::<i64>().unwrap_or(0).clamp(10, 100),
+    };
     (current, page_size)
 }
 
@@ -3164,7 +3164,7 @@ mod system_queue_tests {
         assert_eq!(failed_jobs_pagination(None, Some("1000")), (1, 100));
         assert_eq!(failed_jobs_pagination(None, Some("50")), (1, 50));
         assert_eq!(failed_jobs_pagination(None, Some("10")), (1, 10));
-        // 非数字按缺失处理（PHP (int) "abc" = 0 → max(1,0)=1 / max(10,0)=10）
+        // 非数字按 PHP (int) 转换语义视为 0（(int)"abc"=0 → max(1,0)=1 / max(10,0)=10），与缺失默认值不同
         assert_eq!(failed_jobs_pagination(Some("abc"), Some("xyz")), (1, 10));
         // 同时给定
         assert_eq!(failed_jobs_pagination(Some("7"), Some("30")), (7, 30));
@@ -3196,11 +3196,11 @@ mod system_queue_tests {
 
     #[test]
     fn group_workload_merges_connections_and_sorts_by_name() {
-        // 行序 (queue, connection, failed)，同名 queue 跨 connection 合并计数
+        // 行序 (connection, queue, failed)，与 SQL SELECT connection, queue, COUNT(*) 一致；同名 queue 跨 connection 合并计数
         let rows = vec![
-            ("stat".to_string(), "redis".to_string(), 3),
-            ("default".to_string(), "redis".to_string(), 1),
-            ("stat".to_string(), "sqs".to_string(), 2),
+            ("redis".to_string(), "stat".to_string(), 3),
+            ("redis".to_string(), "default".to_string(), 1),
+            ("sqs".to_string(), "stat".to_string(), 2),
         ];
         let grouped = group_workload(&rows);
         assert_eq!(grouped[0], ("default".to_string(), 1));

@@ -13,7 +13,6 @@ class PaymentService
     protected $config;
     protected $payment;
     protected $pluginManager;
-    protected $class;
 
     public function __construct($method, $id = NULL, $uuid = NULL)
     {
@@ -36,12 +35,20 @@ class PaymentService
             if (!$paymentModel) {
                 throw new ApiException('payment not found');
             }
+            // notify 的 method 来自 URL 路径（调用方控制），必须与 uuid 对应行绑定的网关一致，
+            // 否则可用 A 网关的行驱动 B 网关插件，B 的密钥配置缺失会以空密钥验签被伪造
+            if (($paymentModel->payment ?? null) !== $this->method) {
+                throw new ApiException('payment method mismatch');
+            }
             $payment = $paymentModel->makeVisible('config')->toArray();
         }
 
         $this->config = [];
         if (isset($payment)) {
             $this->config = is_string($payment['config']) ? json_decode($payment['config'], true) : $payment['config'];
+            if (!is_array($this->config)) {
+                $this->config = [];
+            }
             $this->config['enable'] = $payment['enable'];
             $this->config['id'] = $payment['id'];
             $this->config['uuid'] = $payment['uuid'];
@@ -50,7 +57,7 @@ class PaymentService
 
         $paymentMethods = $this->getAvailablePaymentMethods();
         if (isset($paymentMethods[$this->method])) {
-            $pluginCode = $paymentMethods[$this->method]['plugin_code'];
+            $pluginCode = $paymentMethods[$this->method]['plugin_code'] ?? null;
             $paymentPlugins = $this->pluginManager->getEnabledPaymentPlugins();
             foreach ($paymentPlugins as $plugin) {
                 if ($plugin->getPluginCode() === $pluginCode) {
@@ -61,13 +68,24 @@ class PaymentService
             }
         }
 
-        $this->payment = new $this->class($this->config);
+        // 网关不存在/未启用/插件未安装时 fail-closed（原 $this->class 从未赋值，会触发未捕获 Error）
+        throw new ApiException('payment gateway not available');
     }
 
     public function notify($params)
     {
-        if (!$this->config['enable'])
+        if (empty($this->config['enable']) || !$this->payment) {
             throw new ApiException('gate is not enable');
+        }
+        // 必填配置缺失时插件会以空密钥验签，攻击者可自算签名伪造回调，必须 fail-closed
+        foreach ($this->payment->form() as $key => $field) {
+            if (is_array($field) && !empty($field['required'])) {
+                $value = $this->config[$key] ?? null;
+                if ($value === null || $value === '' || $value === []) {
+                    throw new ApiException('payment config incomplete');
+                }
+            }
+        }
         return $this->payment->notify($params);
     }
 

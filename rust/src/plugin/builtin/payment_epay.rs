@@ -855,7 +855,10 @@ mod tests {
             .map(|(k, v)| format!("{}={}", k, urlencoding::encode(v)))
             .collect::<Vec<_>>()
             .join("&");
-        params.insert("sign".into(), json!(util::md5_hex(&format!("{query}secret"))));
+        params.insert(
+            "sign".into(),
+            json!(util::md5_hex(&format!("{query}secret"))),
+        );
         params
     }
 

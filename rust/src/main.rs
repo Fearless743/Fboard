@@ -91,6 +91,16 @@ async fn serve(cfg: Config) -> anyhow::Result<()> {
             .context("auto_migrate failed")?;
     }
 
+    let preflight = migrate::migration_state(&pool)
+        .await
+        .context("startup migration preflight failed")?;
+    if !preflight.is_clean() {
+        if cfg.env == "production" {
+            anyhow::bail!("startup preflight failed: {}", preflight.summary());
+        }
+        tracing::warn!("startup preflight: {}", preflight.summary());
+    }
+
     let loaded = if cfg.env == "production" {
         settings::Settings::load_strict(&pool)
             .await

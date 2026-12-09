@@ -35,11 +35,9 @@ class PaymentService
             if (!$paymentModel) {
                 throw new ApiException('payment not found');
             }
-            // notify 的 method 来自 URL 路径（调用方控制），必须与 uuid 对应行绑定的网关一致，
-            // 否则可用 A 网关的行驱动 B 网关插件，B 的密钥配置缺失会以空密钥验签被伪造
-            if (($paymentModel->payment ?? null) !== $this->method) {
-                throw new ApiException('payment method mismatch');
-            }
+            // 网关名以 uuid 对应行为准：调用方传入的 method 不可信，覆盖为行内 payment，
+            // 避免 A 网关行驱动 B 网关插件、B 密钥缺失时以空密钥验签被伪造
+            $this->method = $paymentModel->payment;
             $payment = $paymentModel->makeVisible('config')->toArray();
         }
 
@@ -92,7 +90,7 @@ class PaymentService
     public function pay($order)
     {
         // custom notify domain name
-        $notifyUrl = url("/api/v1/guest/payment/notify/{$this->method}/{$this->config['uuid']}");
+        $notifyUrl = url("/api/v1/guest/payment/notify/{$this->config['uuid']}");
         if ($this->config['notify_domain']) {
             $parseUrl = parse_url($notifyUrl);
             $notifyUrl = $this->config['notify_domain'] . $parseUrl['path'];

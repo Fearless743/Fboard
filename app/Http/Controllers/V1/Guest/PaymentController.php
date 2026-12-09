@@ -13,16 +13,16 @@ use App\Services\Plugin\HookManager;
 
 class PaymentController extends Controller
 {
-    public function notify($method, $uuid, Request $request)
+    public function notify($uuid, Request $request)
     {
+        // 网关名从 uuid 对应行反查：URL 只带 uuid，按行内 payment 选插件并载入其配置，
+        // 杜绝用异种行配置驱动目标插件空密钥验签的伪造路径。
+        $paymentBinding = Payment::where('uuid', $uuid)->first();
+        $method = $paymentBinding?->payment;
         HookManager::call('payment.notify.before', [$method, $uuid, $request]);
         try {
-            // method 必须与 uuid 所属支付行的 payment 字段一致：PaymentService 按 uuid
-            // 载入配置、按 method 选插件，两者未绑定时异种行配置会让目标插件以空密钥
-            // 验签，攻击者可自算签名伪造回调入账。
-            $paymentBinding = Payment::where('uuid', $uuid)->first();
-            if (!$paymentBinding || (string) $paymentBinding->payment !== (string) $method) {
-                Log::warning('payment notify: method/uuid mismatch', ['method' => $method]);
+            if (!$paymentBinding) {
+                Log::warning('payment notify: payment not found', ['uuid' => (string) $uuid]);
                 HookManager::call('payment.notify.failed', [$method, $uuid, $request]);
                 return $this->fail([422, 'verify error']);
             }

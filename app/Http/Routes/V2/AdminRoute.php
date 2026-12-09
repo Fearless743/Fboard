@@ -304,6 +304,7 @@ class AdminRoute
                 $router->post('/copy', [PaymentController::class, 'copy']);
                 $router->post('/show', [PaymentController::class, 'show']);
                 $router->post('/sort', [PaymentController::class, 'sort']);
+                $router->post('/resetUuid', [PaymentController::class, 'resetUuid']);
             });
 
             // System

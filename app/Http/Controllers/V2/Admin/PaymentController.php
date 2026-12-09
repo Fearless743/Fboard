@@ -35,12 +35,7 @@ class PaymentController extends Controller
 
         $payments = $query->orderBy('sort', 'ASC')->get()->makeVisible('config');
         foreach ($payments as $k => $v) {
-            $notifyUrl = url("/api/v1/guest/payment/notify/{$v->payment}/{$v->uuid}");
-            if ($v->notify_domain) {
-                $parseUrl = parse_url($notifyUrl);
-                $notifyUrl = $v->notify_domain . $parseUrl['path'];
-            }
-            $payments[$k]['notify_url'] = $notifyUrl;
+            $payments[$k]['notify_url'] = $this->notifyUrlFor($v);
         }
         return $this->success($payments);
     }
@@ -181,6 +176,41 @@ class PaymentController extends Controller
         return $this->success(true);
     }
 
+
+    public function resetUuid(Request $request)
+    {
+        $payment = Payment::find($request->input('id'));
+        if (!$payment) {
+            return $this->fail([400202, '支付方式不存在']);
+        }
+
+        $oldUuid = $payment->uuid;
+        $payment->uuid = Helper::randomChar(16);
+        if (!$payment->save()) {
+            return $this->fail([500, '保存失败']);
+        }
+
+        HookManager::call('admin.payment.resetUuid.after', [
+            'payment' => $payment,
+            'old_uuid' => $oldUuid,
+            'request' => $request,
+        ]);
+
+        return $this->success([
+            'uuid' => $payment->uuid,
+            'notify_url' => $this->notifyUrlFor($payment),
+        ]);
+    }
+
+    private function notifyUrlFor(Payment $payment): string
+    {
+        $notifyUrl = url("/api/v1/guest/payment/notify/{$payment->uuid}");
+        if ($payment->notify_domain) {
+            $parseUrl = parse_url($notifyUrl);
+            $notifyUrl = $payment->notify_domain . $parseUrl['path'];
+        }
+        return $notifyUrl;
+    }
 
     public function sort(Request $request)
     {

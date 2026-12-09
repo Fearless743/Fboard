@@ -25,6 +25,6 @@ class GuestRoute
 
         // 支付网关回调：不得按 IP 限流，否则网关重试/并发通知会触发 "Too Many Attempts."
         // 该端点自身通过签名/uuid 校验，无须 throttle 保护。
-        $router->match(['get', 'post'], '/guest/payment/notify/{method}/{uuid}', [PaymentController::class, 'notify']);
+        $router->match(['get', 'post'], '/guest/payment/notify/{uuid}', [PaymentController::class, 'notify']);
     }
 }

@@ -358,7 +358,10 @@ class ConfigController extends Controller
             $depositMax = array_key_exists('deposit_max_amount', $data)
                 ? (int) $data['deposit_max_amount']
                 : (int) admin_setting('deposit_max_amount', 999999900);
-            if ($depositMin < 1 || $depositMax < $depositMin) {
+            if ($depositMin < 1) {
+                return $this->fail([422, '最低充值金额不能小于1分（已存配置无效）']);
+            }
+            if ($depositMax < $depositMin) {
                 return $this->fail([422, '最低充值金额不能大于最高充值金额']);
             }
         }

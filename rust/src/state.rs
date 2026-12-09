@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use axum::extract::FromRequestParts;
-use axum::extract::State;
 use axum::http::request::Parts;
 use axum::http::StatusCode;
 use sqlx::MySqlPool;
@@ -172,28 +171,6 @@ impl FromRequestParts<SharedState> for AdminUser {
             return Err(ApiError::new(StatusCode::FORBIDDEN, "Unauthorized"));
         }
         Ok(AdminUser(user))
-    }
-}
-
-pub struct MaybeUser(pub Option<UserRow>);
-
-impl FromRequestParts<SharedState> for MaybeUser {
-    type Rejection = std::convert::Infallible;
-
-    async fn from_request_parts(
-        parts: &mut Parts,
-        state: &SharedState,
-    ) -> Result<Self, Self::Rejection> {
-        let header = parts
-            .headers
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok());
-        let token = util::bearer_token(header).or_else(|| query_param(parts.uri.query(), "token"));
-        let user = match token {
-            Some(token) => load_user_by_token(&state.db, &token).await,
-            None => None,
-        };
-        Ok(MaybeUser(user))
     }
 }
 

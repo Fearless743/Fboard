@@ -39,14 +39,16 @@ return new class extends Migration {
             array_shift($ids);
 
             foreach ($ids as $id) {
-                $candidate = $this->suffixed($value, $id);
+                // 改写后的值可能与存量行既有值相撞(如另有行 callback_no 恰为「原值:{id}」):
+                // 始终从原值重新生成、递增 attempt 改变尾缀, 避免超长截断后反复生成同一候选死循环
+                $attempt = 0;
+                $candidate = $this->suffixed($value, $id, $attempt);
 
-                // 改写后的值可能与存量行既有值相撞(如另有行 callback_no 恰为「原值:{id}」), 叠加后缀避让
                 while (DB::table('v2_order')
                     ->where('callback_no', $candidate)
                     ->where('id', '!=', $id)
                     ->exists()) {
-                    $candidate = $this->suffixed($candidate, $id);
+                    $candidate = $this->suffixed($value, $id, ++$attempt);
                 }
 
                 DB::table('v2_order')
@@ -76,11 +78,11 @@ return new class extends Migration {
         }
     }
 
-    private function suffixed(string $value, int|string $id): string
+    private function suffixed(string $value, int|string $id, int $attempt = 0): string
     {
-        $suffix = ':'.$id;
+        $suffix = ':'.$id.($attempt > 0 ? ':'.$attempt : '');
 
-        // mysql 的 callback_no 为 varchar(255), 超长时截去原值头部保住后缀; sqlite 不限长故不截
+        // mysql 的 callback_no 为 varchar(255), 超长时截去原值头部保住完整后缀(含 attempt); sqlite 不限长故不截
         if (DB::getDriverName() === 'mysql' && mb_strlen($value) + mb_strlen($suffix) > 255) {
             $value = mb_substr($value, 0, 255 - mb_strlen($suffix));
         }

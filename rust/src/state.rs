@@ -6,7 +6,7 @@ use axum::http::StatusCode;
 use sqlx::MySqlPool;
 use tokio::sync::RwLock;
 
-use crate::cache::MemoryCache;
+use crate::cache::SharedCache;
 use crate::config::Config;
 use crate::error::ApiError;
 use crate::models::UserRow;
@@ -18,7 +18,7 @@ pub struct AppState {
     pub db: MySqlPool,
     pub cfg: Config,
     pub settings: RwLock<Settings>,
-    pub cache: MemoryCache,
+    pub cache: SharedCache,
     pub plugin: Arc<PluginRegistry>,
     pub ws: Arc<crate::ws::WsRegistry>,
     pub redis: Option<Arc<crate::ws_redis::RedisBridge>>,

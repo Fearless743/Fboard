@@ -89,8 +89,29 @@ class Plugin extends AbstractPlugin implements PaymentInterface
     {
         $sign = $params['sign'] ?? '';
         unset($params['sign'], $params['sign_type']);
+
+        // 密钥未配置时签名后缀为空串，任何人可自行伪造 md5 后缀，必须 fail-closed
+        $key = $this->getConfig('key');
+        if (!is_scalar($key) || (string) $key === '') {
+            return false;
+        }
+
+        // 网关回调参数全部为标量；数组/对象注入（参数类型混淆）一律拒绝
+        foreach ($params as $value) {
+            if (!is_scalar($value)) {
+                return false;
+            }
+        }
+
+        // 回调带 pid 时须与配置一致，防止同密钥其他商户回调串单
+        $expectedPid = $this->getConfig('pid');
+        if (is_scalar($expectedPid) && (string) $expectedPid !== '' && isset($params['pid'])
+            && (string) $params['pid'] !== (string) $expectedPid) {
+            return false;
+        }
+
         ksort($params);
-        $str = stripslashes(urldecode(http_build_query($params))) . $this->getConfig('key');
+        $str = stripslashes(urldecode(http_build_query($params))) . (string) $key;
         $generateSignature = md5($str);
 
         if (!is_string($sign) || !hash_equals($generateSignature, $sign)) {
@@ -103,10 +124,18 @@ class Plugin extends AbstractPlugin implements PaymentInterface
             return false;
         }
 
+        // 交易号缺失/为空时上层无法定位订单，拒绝并保持 fail-closed
+        $outTradeNo = $params['out_trade_no'] ?? null;
+        $callbackNo = $params['trade_no'] ?? null;
+        if (!is_scalar($outTradeNo) || !is_scalar($callbackNo)
+            || (string) $outTradeNo === '' || (string) $callbackNo === '') {
+            return false;
+        }
+
         // 不校验回调金额，也不返回 paid_amount（避免控制器按订单应付拦截）
         return [
-            'trade_no' => $params['out_trade_no'],
-            'callback_no' => $params['trade_no'],
+            'trade_no' => (string) $outTradeNo,
+            'callback_no' => (string) $callbackNo,
         ];
     }
 }

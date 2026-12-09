@@ -186,7 +186,8 @@ class GiftCardCode extends Model
     {
         do {
             $safePrefix = (string) $prefix;
-            $code = $safePrefix . strtoupper(substr(md5(uniqid($safePrefix . mt_rand(), true)), 0, 12));
+            // random_int 生成 48 位十六进制，补零至 12 位，与原 md5 截断的码长/字符域一致
+            $code = $safePrefix . strtoupper(str_pad(dechex(random_int(0, 0xFFFFFFFFFFFF)), 12, '0', STR_PAD_LEFT));
         } while (self::where('code', $code)->exists());
 
         return $code;

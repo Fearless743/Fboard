@@ -50,6 +50,20 @@ impl WsRegistry {
         self.nodes.len() + self.machines.len()
     }
 
+    /// Drop every local sender so all live sockets close (their `rx`
+    /// returns `None`), and clear local + remote connection state.
+    /// Ephemeral op acks are kept, matching normal-disconnect cleanup.
+    pub fn close_all(&self) {
+        self.nodes.clear();
+        self.machines.clear();
+        self.machine_nodes.clear();
+        self.devices.clear();
+        self.remote_nodes.clear();
+        self.remote_machines.clear();
+        self.remote_machine_nodes.clear();
+        self.remote_devices.clear();
+    }
+
     pub fn set_bridge(&self, bridge: Arc<RedisBridge>) {
         let _ = self.bridge.set(bridge);
     }
@@ -370,6 +384,9 @@ async fn connection_node(state: SharedState, socket: WebSocket, node: ServerRow)
     .await;
     push_full_sync(&state, node_id, &node, &tx).await;
 
+    // The maps now hold the only senders, so close_all closes this socket.
+    drop(send);
+    drop(tx);
     run_socket(state.clone(), socket, rx, Some(node_id), None).await;
     state.ws.nodes.remove(&node_id);
     state
@@ -416,6 +433,8 @@ async fn connection_machine(
         push_full_sync(&state, node.id, node, &tx).await;
     }
 
+    // The maps now hold the only senders, so close_all closes this socket.
+    drop(tx);
     run_socket(state.clone(), socket, rx, None, Some(machine_id)).await;
 
     state.ws.machines.remove(&machine_id);
@@ -774,6 +793,46 @@ mod tests {
             last,
             last + timeout + Duration::from_millis(1),
             timeout
+        ));
+    }
+
+    #[test]
+    fn close_all_clears_local_and_remote_connections() {
+        let registry = WsRegistry::default();
+        let (tx1, mut rx1) = mpsc::unbounded_channel::<Value>();
+        let (tx2, mut rx2) = mpsc::unbounded_channel::<Value>();
+        registry.nodes.insert(1, tx1);
+        registry.nodes.insert(2, tx2.clone());
+        registry.machines.insert(9, tx2);
+        registry.machine_nodes.insert(9, vec![1, 2]);
+        registry
+            .devices
+            .insert(1, HashMap::from([(7, vec!["1.2.3.4".to_string()])]));
+        let expiry = util::now() + 180;
+        registry.remote_nodes.insert(3, expiry);
+        registry.remote_machines.insert(10, expiry);
+        registry.remote_machine_nodes.insert(10, vec![3]);
+        registry
+            .remote_devices
+            .insert(3, HashMap::from([(8, vec!["5.6.7.8".to_string()])]));
+        assert_eq!(registry.connection_count(), 3);
+
+        registry.close_all();
+
+        assert_eq!(registry.connection_count(), 0);
+        assert!(registry.connected_node_ids().is_empty());
+        assert!(registry.connected_machine_ids().is_empty());
+        assert!(!registry.is_connected(1));
+        assert!(!registry.machine_connected(9));
+        assert!(registry.machine_node_ids(9).is_empty());
+        assert!(registry.active_devices().is_empty());
+        assert!(matches!(
+            rx1.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
+        assert!(matches!(
+            rx2.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
         ));
     }
 }

@@ -162,7 +162,15 @@ impl SharedCache {
 
     pub async fn from_redis_url(url: &str) -> anyhow::Result<Self> {
         let client = redis::Client::open(url)?;
-        let manager = client.get_connection_manager().await?;
+        // 初始建连限时 10s：redis-rs ConnectionManager 默认重试退避总时长达数分钟，
+        // 不可达 Redis 会让启动挂死（require 路径迟迟到不了 bail），故在此单点限时
+        // 映射为 Err。不要改 Manager 重连配置（低重试次数会影响已建连后的自动重连语义）。
+        let manager = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.get_connection_manager(),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("redis initial connection timed out after 10s"))??;
         Ok(Self::Redis(RedisCache { manager }))
     }
 
@@ -564,12 +572,19 @@ mod tests {
                 .await
                 .unwrap()
         }
-        // 同一序列双后端等价；慢速滴灌下每次 increment 刷新 TTL（滑动窗口）。
-        for expected in [1i64, 2, 3] {
-            assert_eq!(redis.increment(&key, 3600).await, expected);
-            assert_eq!(memory.increment(&key, 3600).await, expected);
-            assert!(pttl(&redis, &key).await > 0, "PTTL must be set after increment");
-        }
+        // 同一序列双后端等价；可区分序列锁定滑动刷新：先短 TTL 建计数，
+        // 再以长 TTL increment，断言 PTTL 被刷新到长 TTL（固定窗口回归在此必挂）。
+        assert_eq!(redis.increment(&key, 5).await, 1);
+        assert_eq!(memory.increment(&key, 5).await, 1);
+        let short_pttl = pttl(&redis, &key).await;
+        assert!(short_pttl > 0 && short_pttl <= 5_000, "short PTTL expected, got {short_pttl}");
+        assert_eq!(redis.increment(&key, 3600).await, 2);
+        assert_eq!(memory.increment(&key, 3600).await, 2);
+        let long_pttl = pttl(&redis, &key).await;
+        assert!(long_pttl > 3_500_000, "PTTL must refresh to 3600s, got {long_pttl}");
+        assert_eq!(redis.increment(&key, 3600).await, 3);
+        assert_eq!(memory.increment(&key, 3600).await, 3);
+        assert!(pttl(&redis, &key).await > 3_500_000);
         assert_eq!(redis.get(&key).await, memory.get(&key).await);
         // ttl<=0：PERSIST 清除既有 TTL（PTTL==-1），值继续递增。
         assert_eq!(redis.increment(&key, 0).await, 4);
@@ -581,5 +596,18 @@ mod tests {
         assert!(pttl(&redis, &key).await > 0);
         redis.forget(&key).await;
         memory.forget(&key).await;
+    }
+
+    #[tokio::test]
+    async fn from_redis_url_unreachable_refused_returns_err_within_limit() {
+        // 连接拒绝地址须在初始建连限时（10s）内返回 Err，不得卡在默认重试退避里数分钟。
+        let start = std::time::Instant::now();
+        let result = SharedCache::from_redis_url("redis://127.0.0.1:1/").await;
+        let elapsed = start.elapsed();
+        assert!(result.is_err(), "unreachable redis must fail construction");
+        assert!(
+            elapsed < std::time::Duration::from_secs(20),
+            "construction must return within limit, took {elapsed:?}"
+        );
     }
 }

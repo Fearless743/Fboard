@@ -9,10 +9,39 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      mariadb:
+        image: mariadb:11
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: fboard_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+          --health-start-period=20s
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Format check
+        run: cargo fmt --manifest-path rust/Cargo.toml --check
+      - name: Clippy
+        run: cargo clippy --manifest-path rust/Cargo.toml -- -D warnings
+      # 选择先 install cargo-audit 而非 rustsec/audit-check action：CI 与本地同一条 cargo audit 命令可复跑
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Audit
+        working-directory: rust
+        run: cargo audit
+      # 预留集成测试库：当前测试代码未读取 FBOARD_TEST_DATABASE_URL（rust/.env.example 已预留同名变量），接入后直接可用；MYSQL_DATABASE 已创建 fboard_test 库
       - name: Test
+        env:
+          FBOARD_TEST_DATABASE_URL: mysql://root:root@127.0.0.1:3306/fboard_test
         run: cargo test --manifest-path rust/Cargo.toml
       - name: Build release
         run: cargo build --release --manifest-path rust/Cargo.toml
@@ -20,7 +49,7 @@ jobs:
   image:
     runs-on: ubuntu-latest
     needs: test
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name=='push' && (github.ref=='refs/heads/main' || github.ref=='refs/heads/rust-rewrite')
     permissions:
       contents: read
       packages: write
@@ -36,8 +65,11 @@ jobs:
         id: meta
         with:
           images: ghcr.io/${{ github.repository }}
+          flavor: |
+            latest=${{ github.ref == 'refs/heads/main' }}
           tags: |
-            type=raw,value=latest
+            type=ref,event=branch
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
             type=sha
       - uses: docker/build-push-action@v6
         with:
@@ -46,3 +78,4 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: GIT_SHA=${{ github.sha }}

@@ -463,7 +463,10 @@ class OrderService
                 $this->order = $order;
 
                 if ((int) $order->status !== Order::STATUS_PENDING) {
-                    return 'already';
+                    // 仅在途/已完成算重复回调；已取消/已折抵订单被回调是异常，须显式失败而非静默 ack。
+                    return in_array((int) $order->status, [Order::STATUS_PROCESSING, Order::STATUS_COMPLETED], true)
+                        ? 'already'
+                        : 'invalid';
                 }
 
                 HookManager::call('order.paid.before', $order);
@@ -482,6 +485,14 @@ class OrderService
             return false;
         }
 
+        if ($claimed === 'invalid') {
+            Log::warning('payment notify: paid() on non-payable order status', [
+                'trade_no' => $this->order->trade_no,
+                'status' => (int) $this->order->status,
+                'callback_no' => $callbackNo,
+            ]);
+            return false;
+        }
         if ($claimed === 'already') {
             return true;
         }

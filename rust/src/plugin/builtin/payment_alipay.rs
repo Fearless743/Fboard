@@ -213,13 +213,11 @@ fn notify(config: &Value, params: &HashMap<String, Value>) -> Option<Value> {
         "trade_no": params.get("out_trade_no")?.as_str()?,
         "callback_no": params.get("trade_no").and_then(|v| v.as_str()).unwrap_or(""),
     });
-    if let Some(amount) = params
+    let amount = params
         .get("total_amount")
         .and_then(|v| v.as_str())
-        .and_then(|v| v.parse::<f64>().ok())
-    {
-        result["paid_amount"] = json!((amount * 100.0).round() as i64);
-    }
+        .and_then(|v| v.parse::<f64>().ok())?;
+    result["paid_amount"] = json!((amount * 100.0).round() as i64);
     Some(result)
 }
 
@@ -320,5 +318,62 @@ mod tests {
         ];
         assert_eq!(sorted_query(&params), "a=1&b=2");
         assert_eq!(encoded_query(&params), "b=2&a=1");
+    }
+
+    fn signed_notify(extra: &[(&str, &str)]) -> (Value, HashMap<String, Value>) {
+        use rsa::pkcs1::EncodeRsaPrivateKey;
+        use rsa::pkcs8::{EncodePublicKey, LineEnding};
+        let mut rng = rand::thread_rng();
+        let private = RsaPrivateKey::new(&mut rng, 1024).unwrap();
+        let public = RsaPublicKey::from(&private);
+        let private_pem = private.to_pkcs1_pem(LineEnding::LF).unwrap().to_string();
+        let public_pem = public.to_public_key_pem(LineEnding::LF).unwrap().to_string();
+        let mut entries: Vec<(String, String)> =
+            extra.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let data = entries
+            .iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect::<Vec<_>>()
+            .join("&");
+        let signature = sign(&data, &private_pem).unwrap();
+        let mut params: HashMap<String, Value> =
+            extra.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
+        params.insert("sign".into(), json!(signature));
+        (json!({"public_key": public_pem}), params)
+    }
+
+    #[test]
+    fn accepts_valid_total_amount() {
+        let (config, params) = signed_notify(&[
+            ("out_trade_no", "T1"),
+            ("trade_no", "C1"),
+            ("trade_status", "TRADE_SUCCESS"),
+            ("total_amount", "12.34"),
+        ]);
+        let result = notify(&config, &params).expect("valid signed notify");
+        assert_eq!(result["trade_no"], json!("T1"));
+        assert_eq!(result["paid_amount"], json!(1234));
+    }
+
+    #[test]
+    fn rejects_missing_total_amount() {
+        let (config, params) = signed_notify(&[
+            ("out_trade_no", "T1"),
+            ("trade_no", "C1"),
+            ("trade_status", "TRADE_SUCCESS"),
+        ]);
+        assert!(notify(&config, &params).is_none());
+    }
+
+    #[test]
+    fn rejects_non_numeric_total_amount() {
+        let (config, params) = signed_notify(&[
+            ("out_trade_no", "T1"),
+            ("trade_no", "C1"),
+            ("trade_status", "TRADE_SUCCESS"),
+            ("total_amount", "abc"),
+        ]);
+        assert!(notify(&config, &params).is_none());
     }
 }

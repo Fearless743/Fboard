@@ -118,16 +118,16 @@ async fn authenticate(
     Ok(NodeAuth { node })
 }
 
-pub(crate) fn touch_node(state: &SharedState, node: &ServerRow) {
+pub(crate) async fn touch_node(state: &SharedState, node: &ServerRow) {
     state.cache.put(
-        format!(
+        &format!(
             "SERVER_{}_LAST_CHECK_AT_{}",
             node.r#type.to_uppercase(),
             node.id
         ),
-        util::now().to_string(),
+        &util::now().to_string(),
         3600,
-    );
+    ).await;
 }
 
 pub async fn handshake(
@@ -172,14 +172,14 @@ pub async fn report(
                 ));
             }
             let key = format!("server_report:{}:{}", node.id, report_id);
-            if state.cache.get(&key).is_some() {
+            if state.cache.get(&key).await.is_some() {
                 return Ok(Json(json!({"data": true, "duplicate": true})).into_response());
             }
-            state.cache.put(key, "1", 3600);
+            state.cache.put(&key, "1", 3600).await;
         }
     }
 
-    touch_node(&state, &node);
+    touch_node(&state, &node).await;
     apply_report(&state, &node, &body_json).await?;
     Ok(Json(json!({"data": true})).into_response())
 }
@@ -189,7 +189,7 @@ pub(crate) async fn apply_report(
     node: &ServerRow,
     body_json: &Value,
 ) -> ApiResult<()> {
-    touch_node(state, node);
+    touch_node(state, node).await;
     if let Some(traffic) = body_json.get("traffic") {
         process_traffic(state, node, traffic).await?;
     }
@@ -205,10 +205,10 @@ pub(crate) async fn apply_report(
     if let Some(metrics) = body_json.get("metrics") {
         if !metrics.is_null() {
             state.cache.put(
-                format!("SERVER_{}_METRICS_{}", node.r#type.to_uppercase(), node.id),
-                metrics.to_string(),
+                &format!("SERVER_{}_METRICS_{}", node.r#type.to_uppercase(), node.id),
+                &metrics.to_string(),
                 3600,
-            );
+            ).await;
         }
     }
     Ok(())
@@ -223,7 +223,7 @@ pub async fn config(
     let node = auth
         .node
         .ok_or_else(|| ApiError::bad_request("node_id is required"))?;
-    touch_node(&state, &node);
+    touch_node(&state, &node).await;
     Ok(Json(build_node_config(&state, &node).await).into_response())
 }
 
@@ -375,7 +375,7 @@ pub async fn users(
     let node = auth
         .node
         .ok_or_else(|| ApiError::bad_request("node_id is required"))?;
-    touch_node(&state, &node);
+    touch_node(&state, &node).await;
     Ok(Json(json!({"users": build_node_users(&state, &node).await?})).into_response())
 }
 
@@ -505,15 +505,15 @@ pub(crate) async fn process_traffic(
     }
 
     state.cache.put(
-        keys::server_online_user(&node.r#type, node.id),
-        entries.len().to_string(),
+        &keys::server_online_user(&node.r#type, node.id),
+        &entries.len().to_string(),
         3600,
-    );
+    ).await;
     state.cache.put(
-        keys::server_last_push(&node.r#type, node.id),
-        util::now().to_string(),
+        &keys::server_last_push(&node.r#type, node.id),
+        &util::now().to_string(),
         3600,
-    );
+    ).await;
 
     let rate = node.current_rate();
     let rate = if rate > 0.0 { rate } else { 1.0 };
@@ -650,10 +650,10 @@ pub(crate) async fn process_online(
         .or_else(|| online.as_array().map(|a| a.len() as i64))
         .unwrap_or(0);
     state.cache.put(
-        keys::server_online_user(&node.r#type, node.id),
-        count.to_string(),
+        &keys::server_online_user(&node.r#type, node.id),
+        &count.to_string(),
         3600,
-    );
+    ).await;
     Ok(())
 }
 
@@ -663,10 +663,10 @@ pub(crate) async fn process_status(
     status: &Value,
 ) -> ApiResult<()> {
     state.cache.put(
-        keys::server_load_status(&node.r#type, node.id),
-        status.to_string(),
+        &keys::server_load_status(&node.r#type, node.id),
+        &status.to_string(),
         3600,
-    );
+    ).await;
     Ok(())
 }
 

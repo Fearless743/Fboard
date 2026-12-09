@@ -16,6 +16,7 @@ use App\Traits\QueryOperators;
 use App\Utils\Helper;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
@@ -278,8 +279,36 @@ class OrderController extends Controller
         if ($order->status !== 0)
             return $this->fail([400, '只能对待支付的订单进行操作']);
 
+        // 操作人：优先请求解析到的用户，兜底 sanctum 守卫（与 Admin/SuperAdmin 中间件的取数口径一致），
+        // 保证直调 controller 的场景也能落操作人 id。
+        $admin = $request->user() ?? Auth::guard('sanctum')->user();
+        $adminId = $admin instanceof User ? (int) $admin->id : 0;
+
+        // 充值单手动置付等价于凭空入账，风险高于套餐单：仅超级管理员可操作，普通管理员调用返回 403。
+        // 超级管理员口径取代码中既有 id=1 判定（UserController 提权防护、ConfigController 敏感配置），
+        // 不采用 super.admin 中间件口径（id=1 或 is_admin=1）：该口径仅为放开插件管理，
+        // 且本路由已在要求 is_admin=1 的 admin 中间件之后，照搬即恒真、收窄无效。
+        $isSuperAdmin = $admin instanceof User
+            && $adminId === 1
+            && (int) ($admin->banned ?? 0) !== 1;
+        if (OrderService::isDepositOrder($order) && !$isSuperAdmin) {
+            return $this->fail([403, '仅超级管理员可手动将充值订单标记为已支付']);
+        }
+
+        // paid_amount 可选以兼容现前端（不传照常置付）；传则须为整数分且等于应付
+        // total_amount+handling_amount，否则 422。
+        $paidAmount = $request->input('paid_amount');
+        if ($paidAmount !== null) {
+            $expectedAmount = (int) $order->total_amount + (int) ($order->handling_amount ?? 0);
+            if (filter_var($paidAmount, FILTER_VALIDATE_INT) === false || (int) $paidAmount !== $expectedAmount) {
+                return $this->fail([422, '实付金额与订单应付金额不一致']);
+            }
+        }
+
         $orderService = new OrderService($order);
-        if (!$orderService->paid('manual_operation')) {
+        // callback_no 落操作人可追溯唯一格式 manual:{管理员id}:{trade_no}；
+        // 同时满足 callback_no 唯一索引（旧写死 manual_operation 第二单起即冲突）。
+        if (!$orderService->paid('manual:' . $adminId . ':' . $order->trade_no)) {
             return $this->fail([500, '更新失败']);
         }
         return $this->success(true);

@@ -26,6 +26,72 @@ CREATE TABLE IF NOT EXISTS `v2_rust_migrations` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 "#;
 
+/// Minimal critical columns per table, verified against `migrations/001_schema.sql`
+/// (`v2_user` L643+, `v2_order` L299+, `v2_server_machine` L447+,
+/// `personal_access_tokens` L31+). Status only reports missing ones.
+const CRITICAL_COLUMNS: &[(&str, &[&str])] = &[
+    (
+        "v2_user",
+        &[
+            "id",
+            "email",
+            "password",
+            "uuid",
+            "token",
+            "group_id",
+            "plan_id",
+            "expired_at",
+            "banned",
+            "is_admin",
+            "created_at",
+            "updated_at",
+        ],
+    ),
+    (
+        "v2_order",
+        &[
+            "id",
+            "user_id",
+            "plan_id",
+            "type",
+            "period",
+            "trade_no",
+            "total_amount",
+            "status",
+            "created_at",
+            "updated_at",
+        ],
+    ),
+    (
+        "v2_server_machine",
+        &[
+            "id",
+            "name",
+            "token",
+            "is_active",
+            "last_seen_at",
+            "load_status",
+            "created_at",
+            "updated_at",
+        ],
+    ),
+    (
+        "personal_access_tokens",
+        &[
+            "id",
+            "tokenable_type",
+            "tokenable_id",
+            "name",
+            "token",
+            "abilities",
+            "last_used_at",
+            "expires_at",
+            "created_at",
+            "updated_at",
+        ],
+    ),
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
     Up,
@@ -49,6 +115,30 @@ impl FromStr for Direction {
 fn checksum(sql: &str) -> String {
     use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(sql.as_bytes()))
+}
+
+/// True when the ledger checksum still matches the current migration SQL.
+fn checksum_status(stored: &str, current: &str) -> bool {
+    stored == current
+}
+
+/// Expected columns absent from `actual`, in expected order (case-insensitive).
+fn missing_columns<'a>(expected: &[&'a str], actual: &[String]) -> Vec<&'a str> {
+    expected
+        .iter()
+        .copied()
+        .filter(|col| !actual.iter().any(|a| a.eq_ignore_ascii_case(col)))
+        .collect()
+}
+
+async fn actual_columns(pool: &MySqlPool, table: &str) -> anyhow::Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.columns \
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?",
+    )
+    .bind(table)
+    .fetch_all(pool)
+    .await?)
 }
 
 async fn ensure_database(database_url: &str) -> anyhow::Result<()> {
@@ -95,20 +185,48 @@ async fn applied(pool: &MySqlPool, version: &str) -> anyhow::Result<bool> {
     Ok(row.is_some())
 }
 
+async fn stored_checksum(pool: &MySqlPool, version: &str) -> anyhow::Result<Option<String>> {
+    let row: Option<String> =
+        sqlx::query_scalar("SELECT checksum FROM v2_rust_migrations WHERE version = ? LIMIT 1")
+            .bind(version)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row)
+}
+
 pub async fn run(pool: &MySqlPool, direction: Direction) -> anyhow::Result<()> {
     sqlx::raw_sql(LEDGER_DDL).execute(pool).await?;
     match direction {
         Direction::Status => {
             for migration in MIGRATIONS {
-                let state = if applied(pool, migration.version).await? {
-                    "applied"
-                } else {
-                    "pending"
+                let state = match stored_checksum(pool, migration.version).await? {
+                    Some(stored) if checksum_status(&stored, &checksum(migration.up)) => "applied",
+                    Some(_) => "DRIFT",
+                    None => "pending",
                 };
                 println!("{}  {}", migration.version, state);
             }
+            // Report-only: missing critical columns never alter the schema here.
+            for (table, expected) in CRITICAL_COLUMNS {
+                let missing = missing_columns(expected, &actual_columns(pool, table).await?);
+                if !missing.is_empty() {
+                    println!("MISSING_COLUMNS {table} {}", missing.join(","));
+                }
+            }
         }
         Direction::Up => {
+            // Drift check for every applied migration before any Up SQL runs.
+            for migration in MIGRATIONS {
+                if let Some(stored) = stored_checksum(pool, migration.version).await? {
+                    let current = checksum(migration.up);
+                    if !checksum_status(&stored, &current) {
+                        anyhow::bail!(
+                            "migration {} checksum drift: stored {stored} != current {current}",
+                            migration.version
+                        );
+                    }
+                }
+            }
             for migration in MIGRATIONS {
                 if applied(pool, migration.version).await? {
                     continue;
@@ -172,6 +290,48 @@ mod tests {
                 .count(),
             MIGRATIONS[0].up.matches("CREATE TABLE").count()
         );
+    }
+
+    #[test]
+    fn checksum_status_detects_drift() {
+        let current = checksum(MIGRATIONS[0].up);
+        assert!(checksum_status(&current, &current));
+        assert!(!checksum_status("deadbeef", &current));
+        assert!(!checksum_status(&current, "deadbeef"));
+        assert!(!checksum_status("", &current));
+    }
+
+    #[test]
+    fn missing_columns_detects_missing_in_expected_order() {
+        let actual: Vec<String> = ["email", "ID", "token"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            missing_columns(&["id", "email", "password", "token", "uuid"], &actual),
+            vec!["password", "uuid"]
+        );
+        assert!(missing_columns(&["id", "email"], &actual).is_empty());
+        assert_eq!(missing_columns(&["id", "email"], &[]), vec!["id", "email"]);
+        assert!(missing_columns(&[], &actual).is_empty());
+    }
+
+    #[test]
+    fn critical_columns_exist_in_schema() {
+        let sql = MIGRATIONS[0].up;
+        for (table, cols) in CRITICAL_COLUMNS {
+            let start = sql
+                .find(&format!("CREATE TABLE IF NOT EXISTS `{table}`"))
+                .unwrap_or_else(|| panic!("{table} not in schema"));
+            let block = &sql[start..];
+            let block = &block[..block.find(") ENGINE").expect("table block end")];
+            for col in *cols {
+                assert!(
+                    block.contains(&format!("`{col}`")),
+                    "{table}.{col} not in schema"
+                );
+            }
+        }
     }
 
     #[test]

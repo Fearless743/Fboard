@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use anyhow::Context;
 use axum::Router;
 use sqlx::mysql::MySqlPoolOptions;
 use tokio::net::TcpListener;
@@ -29,8 +30,8 @@ use state::AppState;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cfg = Config::from_env()?;
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(cfg.log_level.clone()));
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(cfg.log_level.clone()));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
     let args: Vec<String> = std::env::args().collect();
@@ -46,7 +47,9 @@ async fn main() -> anyhow::Result<()> {
             if direction == migrate::Direction::Down
                 && std::env::var("FBOARD_ALLOW_DESTRUCTIVE").as_deref() != Ok("1")
             {
-                anyhow::bail!("migrate down is destructive; set FBOARD_ALLOW_DESTRUCTIVE=1 to confirm");
+                anyhow::bail!(
+                    "migrate down is destructive; set FBOARD_ALLOW_DESTRUCTIVE=1 to confirm"
+                );
             }
             let pool = migrate::connect(&cfg.database_url).await?;
             migrate::run(&pool, direction).await?;
@@ -64,22 +67,46 @@ async fn main() -> anyhow::Result<()> {
 
 async fn serve(cfg: Config) -> anyhow::Result<()> {
     let pool = MySqlPoolOptions::new()
-        .max_connections(20)
-        .acquire_timeout(std::time::Duration::from_secs(10))
+        .max_connections(cfg.db_max_connections)
+        .min_connections(cfg.db_min_connections)
+        .acquire_timeout(std::time::Duration::from_secs(cfg.db_acquire_timeout_secs))
         .connect(&cfg.database_url)
         .await?;
 
-    let loaded = settings::Settings::load(&pool).await;
+    sqlx::query_scalar::<_, i32>("SELECT 1")
+        .fetch_one(&pool)
+        .await
+        .context("database self-check (SELECT 1) failed")?;
+
+    if cfg.auto_migrate {
+        migrate::run(&pool, migrate::Direction::Up)
+            .await
+            .context("auto_migrate failed")?;
+    }
+
+    let loaded = if cfg.env == "production" {
+        settings::Settings::load_strict(&pool)
+            .await
+            .context("failed to load settings in production")?
+    } else {
+        settings::Settings::load(&pool).await
+    };
     let plugin = plugin::PluginRegistry::load(&cfg);
 
     let redis = match cfg.redis_url.clone() {
         Some(url) => match ws_redis::RedisBridge::connect(&url).await {
             Ok(bridge) => Some(bridge),
+            Err(err) if cfg.require_redis => {
+                anyhow::bail!("Redis required but unavailable: {err}");
+            }
             Err(err) => {
                 tracing::warn!(error = %err, "Redis unavailable; using single-instance behaviour");
                 None
             }
         },
+        None if cfg.require_redis => {
+            anyhow::bail!("Redis required but REDIS_URL is not configured");
+        }
         None => None,
     };
 
@@ -98,23 +125,31 @@ async fn serve(cfg: Config) -> anyhow::Result<()> {
         state.ws.set_bridge(bridge.clone());
         tokio::spawn(bridge.run(state.clone()));
         tracing::info!("Redis coordination enabled");
+        tracing::warn!(
+            "Redis configured, but login rate-limit / email verification and other in-memory caches are not shared across instances"
+        );
     }
 
     let router: Router = routes::build(state.clone());
 
     // Traffic reset scheduler (monthly / first-day / yearly plans).
-    tokio::spawn(traffic::scheduler(state.clone()));
+    let traffic_handle = tokio::spawn(traffic::scheduler(state.clone()));
     // Expiry / traffic reminder mails (opt-in via remind_mail_enable).
-    tokio::spawn(remind::scheduler(state.clone()));
+    let remind_handle = tokio::spawn(remind::scheduler(state.clone()));
 
     let listener = TcpListener::bind(&cfg.listen).await?;
     tracing::info!("Fboard Rust core listening on {}", cfg.listen);
-    axum::serve(
+    let result = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown_signal())
-    .await?;
+    .await;
+    traffic_handle.abort();
+    remind_handle.abort();
+    let _ = traffic_handle.await;
+    let _ = remind_handle.await;
+    result?;
     Ok(())
 }
 

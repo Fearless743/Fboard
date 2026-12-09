@@ -57,6 +57,8 @@ redis = { version = "0.27", features = ["tokio-comp", "connection-manager", "tok
 serde_yaml = "0.9"
 
 [profile.release]
+# overflow-checks：release 默认关闭整数溢出检查，金额等整数溢出会静默回绕；开启后响亮 panic 而非错误入账（debug 本就开启）。
+overflow-checks = true
 lto = "thin"
 strip = true
 codegen-units = 1

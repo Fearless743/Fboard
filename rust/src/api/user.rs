@@ -1686,8 +1686,14 @@ mod tests {
             deposit_bonus_value(json!([]), json!(["30:3"])),
             json!(["30:3"])
         );
-        assert_eq!(deposit_bonus_value(json!(5), json!(["30:3"])), json!(["30:3"]));
-        assert_eq!(deposit_bonus_value(json!(["1:1"]), json!(null)), json!(["1:1"]));
+        assert_eq!(
+            deposit_bonus_value(json!(5), json!(["30:3"])),
+            json!(["30:3"])
+        );
+        assert_eq!(
+            deposit_bonus_value(json!(["1:1"]), json!(null)),
+            json!(["1:1"])
+        );
         assert_eq!(deposit_bonus_value(json!([]), json!(null)), json!(null));
     }
 
@@ -1703,10 +1709,7 @@ mod tests {
     #[test]
     fn deposit_bonus_tiers_skips_malformed() {
         // 无冒号 / 非数值 / 负值 / 非字符串
-        assert!(deposit_bonus_tiers(&json!([
-            "no_colon", "1:abc", "-5:10", "5:-2", 42
-        ]))
-        .is_empty());
+        assert!(deposit_bonus_tiers(&json!(["no_colon", "1:abc", "-5:10", "5:-2", 42])).is_empty());
         // 非数组输入
         assert!(deposit_bonus_tiers(&json!(5)).is_empty());
     }

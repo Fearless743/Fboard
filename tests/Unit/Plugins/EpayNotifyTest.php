@@ -6,7 +6,8 @@ use Plugin\Epay\Plugin;
 use Tests\TestCase;
 
 /**
- * 易支付回调：签名合法 + TRADE_SUCCESS 即视为成功，不校验回调金额。
+ * 易支付回调：签名合法 + TRADE_SUCCESS + money 为数值时，
+ * 返回 paid_amount（money 元 ×100 四舍五入为整数分），供控制器与订单应付比对。
  */
 class EpayNotifyTest extends TestCase
 {
@@ -30,7 +31,7 @@ class EpayNotifyTest extends TestCase
         return md5($str);
     }
 
-    public function test_notify_accepts_valid_signature_and_returns_trade_numbers(): void
+    public function test_notify_accepts_valid_signature_and_returns_paid_amount(): void
     {
         $plugin = $this->makePlugin();
         $params = [
@@ -50,11 +51,10 @@ class EpayNotifyTest extends TestCase
         $this->assertIsArray($result);
         $this->assertSame('ORDER-100', $result['trade_no']);
         $this->assertSame('gw-1', $result['callback_no']);
-        // 不再返回 paid_amount，避免 PaymentController 做金额比对
-        $this->assertArrayNotHasKey('paid_amount', $result);
+        $this->assertSame(10000, $result['paid_amount']);
     }
 
-    public function test_notify_ignores_underpayment_amount(): void
+    public function test_notify_returns_paid_amount_for_underpayment(): void
     {
         $plugin = $this->makePlugin();
         $params = [
@@ -63,7 +63,7 @@ class EpayNotifyTest extends TestCase
             'out_trade_no' => 'ORDER-101',
             'type' => 'alipay',
             'name' => 'ORDER-101',
-            'money' => '0.01', // 少付也不再拒绝
+            'money' => '0.01', // 签名覆盖的实付金额原样换算，由控制器比对订单应付后拒绝
             'trade_status' => 'TRADE_SUCCESS',
         ];
         $params['sign'] = $this->sign($params, 'test-secret');
@@ -73,9 +73,10 @@ class EpayNotifyTest extends TestCase
 
         $this->assertIsArray($result);
         $this->assertSame('ORDER-101', $result['trade_no']);
+        $this->assertSame(1, $result['paid_amount']);
     }
 
-    public function test_notify_accepts_missing_money(): void
+    public function test_notify_rejects_missing_money(): void
     {
         $plugin = $this->makePlugin();
         $params = [
@@ -87,7 +88,93 @@ class EpayNotifyTest extends TestCase
         $params['sign'] = $this->sign($params, 'test-secret');
         $params['sign_type'] = 'MD5';
 
-        $this->assertIsArray($plugin->notify($params));
+        $this->assertFalse($plugin->notify($params));
+    }
+
+    public function test_notify_rejects_non_numeric_money(): void
+    {
+        $plugin = $this->makePlugin();
+        $params = [
+            'pid' => '1000',
+            'trade_no' => 'gw-6',
+            'out_trade_no' => 'ORDER-105',
+            'money' => 'not-a-number',
+            'trade_status' => 'TRADE_SUCCESS',
+        ];
+        $params['sign'] = $this->sign($params, 'test-secret');
+        $params['sign_type'] = 'MD5';
+
+        $this->assertFalse($plugin->notify($params));
+    }
+
+    public function test_notify_returns_paid_amount_rounded_to_cents(): void
+    {
+        $plugin = $this->makePlugin();
+        // 10.006 元 ×100 = 1000.6 分四舍五入为 1001；10.004 元为 1000.4 分四舍五入为 1000
+        foreach ([['10.006', 1001], ['10.004', 1000]] as $index => [$money, $expectedCents]) {
+            $params = [
+                'pid' => '1000',
+                'trade_no' => 'gw-round-' . $index,
+                'out_trade_no' => 'ORDER-11' . $index,
+                'money' => $money,
+                'trade_status' => 'TRADE_SUCCESS',
+            ];
+            $params['sign'] = $this->sign($params, 'test-secret');
+            $params['sign_type'] = 'MD5';
+
+            $result = $plugin->notify($params);
+
+            $this->assertIsArray($result);
+            $this->assertSame($expectedCents, $result['paid_amount']);
+        }
+    }
+
+    public function test_notify_rejects_empty_key(): void
+    {
+        $plugin = $this->makePlugin('');
+        $params = [
+            'pid' => '1000',
+            'trade_no' => 'gw-7',
+            'out_trade_no' => 'ORDER-106',
+            'money' => '100.00',
+            'trade_status' => 'TRADE_SUCCESS',
+        ];
+        $params['sign'] = $this->sign($params, '');
+        $params['sign_type'] = 'MD5';
+
+        $this->assertFalse($plugin->notify($params));
+    }
+
+    public function test_notify_rejects_mismatched_pid(): void
+    {
+        $plugin = $this->makePlugin();
+        $params = [
+            'pid' => '9999',
+            'trade_no' => 'gw-8',
+            'out_trade_no' => 'ORDER-107',
+            'money' => '100.00',
+            'trade_status' => 'TRADE_SUCCESS',
+        ];
+        $params['sign'] = $this->sign($params, 'test-secret');
+        $params['sign_type'] = 'MD5';
+
+        $this->assertFalse($plugin->notify($params));
+    }
+
+    public function test_notify_rejects_non_scalar_params(): void
+    {
+        $plugin = $this->makePlugin();
+        $params = [
+            'pid' => '1000',
+            'trade_no' => 'gw-9',
+            'out_trade_no' => 'ORDER-108',
+            'money' => ['100.00'],
+            'trade_status' => 'TRADE_SUCCESS',
+        ];
+        $params['sign'] = $this->sign($params, 'test-secret');
+        $params['sign_type'] = 'MD5';
+
+        $this->assertFalse($plugin->notify($params));
     }
 
     public function test_notify_rejects_invalid_signature(): void

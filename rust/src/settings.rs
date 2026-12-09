@@ -13,30 +13,29 @@ pub struct Settings {
 
 impl Settings {
     pub async fn load(pool: &MySqlPool) -> Self {
+        let rows = match sqlx::query_as("SELECT name, value FROM v2_settings")
+            .fetch_all(pool)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(err) => {
+                tracing::error!(error = %err, "settings load failed; falling back to defaults");
+                Vec::new()
+            }
+        };
+        Self {
+            values: parse_settings_rows(rows),
+        }
+    }
+
+    pub async fn load_strict(pool: &MySqlPool) -> anyhow::Result<Self> {
         let rows: Vec<(String, Option<String>)> =
             sqlx::query_as("SELECT name, value FROM v2_settings")
                 .fetch_all(pool)
-                .await
-                .unwrap_or_default();
-
-        let mut values = HashMap::new();
-        if let Value::Object(map) = defaults() {
-            for (k, v) in map {
-                values.insert(k, v);
-            }
-        }
-        for (name, raw) in rows {
-            let name = name.to_lowercase();
-            let value = match raw {
-                Some(raw) => match serde_json::from_str::<Value>(&raw) {
-                    Ok(v) => v,
-                    Err(_) => Value::String(raw),
-                },
-                None => Value::Null,
-            };
-            values.insert(name, value);
-        }
-        Self { values }
+                .await?;
+        Ok(Self {
+            values: parse_settings_rows(rows),
+        })
     }
 
     pub fn get(&self, key: &str) -> Option<&Value> {
@@ -154,12 +153,14 @@ impl Settings {
                     .fetch_optional(pool)
                     .await?;
             if let Some((id,)) = existing {
-                sqlx::query("UPDATE v2_settings SET value = ?, updated_at = FROM_UNIXTIME(?) WHERE id = ?")
-                    .bind(stored)
-                    .bind(ts)
-                    .bind(id)
-                    .execute(pool)
-                    .await?;
+                sqlx::query(
+                    "UPDATE v2_settings SET value = ?, updated_at = FROM_UNIXTIME(?) WHERE id = ?",
+                )
+                .bind(stored)
+                .bind(ts)
+                .bind(id)
+                .execute(pool)
+                .await?;
             } else {
                 sqlx::query(
                     "INSERT INTO v2_settings (name, value, created_at, updated_at) VALUES (?, ?, FROM_UNIXTIME(?), FROM_UNIXTIME(?))",
@@ -174,6 +175,30 @@ impl Settings {
         }
         Ok(())
     }
+}
+
+/// Pure row parsing shared by `load` and `load_strict`: defaults overlaid
+/// with DB rows, keys lowercased, JSON values decoded with plain-string
+/// fallback, SQL NULL preserved as `Value::Null`.
+fn parse_settings_rows(rows: Vec<(String, Option<String>)>) -> HashMap<String, Value> {
+    let mut values = HashMap::new();
+    if let Value::Object(map) = defaults() {
+        for (k, v) in map {
+            values.insert(k, v);
+        }
+    }
+    for (name, raw) in rows {
+        let name = name.to_lowercase();
+        let value = match raw {
+            Some(raw) => match serde_json::from_str::<Value>(&raw) {
+                Ok(v) => v,
+                Err(_) => Value::String(raw),
+            },
+            None => Value::Null,
+        };
+        values.insert(name, value);
+    }
+    values
 }
 
 fn crc32b(input: &str) -> String {
@@ -240,4 +265,86 @@ pub fn defaults() -> Value {
         "withdraw_close_enable": 0,
         "commission_distribution_enable": 0
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings(rows: Vec<(String, Option<String>)>) -> Settings {
+        Settings {
+            values: parse_settings_rows(rows),
+        }
+    }
+
+    #[test]
+    fn empty_rows_keep_defaults() {
+        let s = settings(vec![]);
+        assert_eq!(s.str("app_name", ""), "Fboard");
+        assert_eq!(s.i64("password_limit_count", 0), 5);
+    }
+
+    #[test]
+    fn json_values_are_decoded() {
+        let s = settings(vec![
+            ("email_verify".into(), Some("1".into())),
+            ("custom_obj".into(), Some(r#"{"a":1}"#.into())),
+            ("custom_arr".into(), Some("[1,2]".into())),
+            ("custom_bool".into(), Some("true".into())),
+            ("custom_str".into(), Some(r#""quoted""#.into())),
+        ]);
+        assert_eq!(s.value("email_verify"), json!(1));
+        assert_eq!(s.value("custom_obj"), json!({"a": 1}));
+        assert_eq!(s.value("custom_arr"), json!([1, 2]));
+        assert_eq!(s.value("custom_bool"), json!(true));
+        assert_eq!(s.str("custom_str", ""), "quoted");
+    }
+
+    #[test]
+    fn plain_string_falls_back_to_string_value() {
+        let s = settings(vec![("app_name".into(), Some("My Panel".into()))]);
+        assert_eq!(s.value("app_name"), json!("My Panel"));
+        assert_eq!(s.str("app_name", ""), "My Panel");
+    }
+
+    #[test]
+    fn null_semantics() {
+        let s = settings(vec![
+            ("logo".into(), None),
+            ("custom_null".into(), Some("null".into())),
+        ]);
+        assert_eq!(s.value("logo"), Value::Null);
+        assert_eq!(s.str("logo", "fallback"), "fallback");
+        assert_eq!(s.value("custom_null"), Value::Null);
+    }
+
+    #[test]
+    fn keys_are_normalized_to_lowercase() {
+        let s = settings(vec![
+            ("APP_NAME".into(), Some(r#""Upper""#.into())),
+            ("Secure_Path".into(), Some(r#""Admin""#.into())),
+        ]);
+        assert_eq!(s.str("app_name", ""), "Upper");
+        assert_eq!(s.str("APP_NAME", ""), "Upper");
+        assert_eq!(s.secure_path("whatever"), "Admin");
+        assert!(!s.as_map().contains_key("APP_NAME"));
+    }
+
+    #[test]
+    fn rows_override_defaults() {
+        let s = settings(vec![("subscribe_path".into(), Some(r#""sub""#.into()))]);
+        assert_eq!(s.subscribe_path(), "sub");
+    }
+
+    #[tokio::test]
+    async fn load_strict_errors_when_db_unreachable() {
+        let pool = sqlx::mysql::MySqlPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .connect_lazy("mysql://user:pass@127.0.0.1:1/fboard")
+            .expect("lazy pool");
+        assert!(Settings::load_strict(&pool).await.is_err());
+        // load() keeps the compatible fallback: defaults only.
+        let s = Settings::load(&pool).await;
+        assert_eq!(s.str("app_name", ""), "Fboard");
+    }
 }

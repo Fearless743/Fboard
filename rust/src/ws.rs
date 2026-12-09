@@ -384,8 +384,8 @@ async fn connection_node(state: SharedState, socket: WebSocket, node: ServerRow)
     .await;
     push_full_sync(&state, node_id, &node, &tx).await;
 
-    // The maps now hold the only senders, so close_all closes this socket.
-    drop(send);
+    // Drop our sender; only the map clones remain, so close_all (clearing
+    // the maps) drops the last sender and closes this socket.
     drop(tx);
     run_socket(state.clone(), socket, rx, Some(node_id), None).await;
     state.ws.nodes.remove(&node_id);
@@ -393,7 +393,10 @@ async fn connection_node(state: SharedState, socket: WebSocket, node: ServerRow)
         .ws
         .publish(json!({"kind": "node_offline", "id": node_id}));
     state.ws.remove_node_devices(node_id);
-    state.cache.put(&format!("node_ws_alive:{node_id}"), "0", 60).await;
+    state
+        .cache
+        .put(&format!("node_ws_alive:{node_id}"), "0", 60)
+        .await;
 }
 
 async fn connection_machine(
@@ -413,7 +416,10 @@ async fn connection_machine(
     state.ws.machine_nodes.insert(machine_id, node_ids.clone());
     for id in &node_ids {
         state.ws.nodes.insert(*id, tx.clone());
-        state.cache.put(&format!("node_ws_alive:{id}"), "1", 86400).await;
+        state
+            .cache
+            .put(&format!("node_ws_alive:{id}"), "1", 86400)
+            .await;
     }
     let settings = state.settings().await;
     let _ = tx.send(json!({
@@ -446,7 +452,10 @@ async fn connection_machine(
         state.ws.nodes.remove(&id);
         state.ws.publish(json!({"kind": "node_offline", "id": id}));
         state.ws.remove_node_devices(id);
-        state.cache.put(&format!("node_ws_alive:{id}"), "0", 60).await;
+        state
+            .cache
+            .put(&format!("node_ws_alive:{id}"), "0", 60)
+            .await;
     }
 }
 
@@ -570,7 +579,10 @@ async fn handle_event(
     match event.as_str() {
         "pong" => {
             if let Some(id) = resolved_node {
-                state.cache.put(&format!("node_ws_alive:{id}"), "1", 86400).await;
+                state
+                    .cache
+                    .put(&format!("node_ws_alive:{id}"), "1", 86400)
+                    .await;
             }
         }
         "node.status" => {

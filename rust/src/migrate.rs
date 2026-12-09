@@ -148,9 +148,8 @@ async fn ensure_database(database_url: &str) -> anyhow::Result<()> {
         return Ok(());
     }
     let server_url = database_url
-        .rsplitn(2, '/')
-        .nth(1)
-        .map(|prefix| format!("{prefix}/"))
+        .rsplit_once('/')
+        .map(|(prefix, _)| format!("{prefix}/"))
         .unwrap_or_else(|| database_url.to_string());
     let mut conn = match sqlx::MySqlConnection::connect(&server_url).await {
         Ok(conn) => conn,

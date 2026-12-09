@@ -21,7 +21,11 @@ pub async fn users_fetch(
     AdminUser(_admin): AdminUser,
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
-    let current = body.get("current").and_then(|v| v.as_i64()).unwrap_or(1).max(1);
+    let current = body
+        .get("current")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(1)
+        .max(1);
     let page_size = body
         .get("pageSize")
         .and_then(|v| v.as_i64())
@@ -36,8 +40,17 @@ pub async fn users_fetch(
             let field = filter.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let value = filter.get("value").cloned().unwrap_or(Value::Null);
             let allowed = [
-                "id", "email", "plan_id", "group_id", "banned", "is_admin", "is_staff",
-                "invite_user_id", "telegram_id", "commission_rate", "discount",
+                "id",
+                "email",
+                "plan_id",
+                "group_id",
+                "banned",
+                "is_admin",
+                "is_staff",
+                "invite_user_id",
+                "telegram_id",
+                "commission_rate",
+                "discount",
             ];
             if !allowed.contains(&field) {
                 continue;
@@ -50,10 +63,7 @@ pub async fn users_fetch(
             let op = if logic == "or" { "OR" } else { "AND" };
             // Admin filters use either a plain value or {operator, value}.
             let (operator, value) = if let Some(obj) = value.as_object() {
-                let operator = obj
-                    .get("operator")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("=");
+                let operator = obj.get("operator").and_then(|v| v.as_str()).unwrap_or("=");
                 let value = obj.get("value").cloned().unwrap_or(Value::Null);
                 (operator.to_string(), value)
             } else {
@@ -73,7 +83,9 @@ pub async fn users_fetch(
                     .as_str()
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| value.to_string());
-                if sql_op == "LIKE" || (field == "email" && !text.chars().all(|c| c.is_ascii_digit())) {
+                if sql_op == "LIKE"
+                    || (field == "email" && !text.chars().all(|c| c.is_ascii_digit()))
+                {
                     sql.push_str(&format!(" {op} {field} LIKE ?"));
                     binds.push(json!(util::like_pattern(&text)));
                 } else {
@@ -138,24 +150,30 @@ pub async fn users_fetch(
 
 async fn user_admin_json(state: &SharedState, user: &UserRow) -> ApiResult<Value> {
     let plan: Option<(i64, String)> = match user.plan_id {
-        Some(id) => sqlx::query_as("SELECT id, name FROM v2_plan WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&state.db)
-            .await?,
+        Some(id) => {
+            sqlx::query_as("SELECT id, name FROM v2_plan WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&state.db)
+                .await?
+        }
         None => None,
     };
     let group: Option<(i64, String)> = match user.group_id {
-        Some(id) => sqlx::query_as("SELECT id, name FROM v2_server_group WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&state.db)
-            .await?,
+        Some(id) => {
+            sqlx::query_as("SELECT id, name FROM v2_server_group WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&state.db)
+                .await?
+        }
         None => None,
     };
     let invite: Option<(i64, String)> = match user.invite_user_id {
-        Some(id) => sqlx::query_as("SELECT id, email FROM v2_user WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&state.db)
-            .await?,
+        Some(id) => {
+            sqlx::query_as("SELECT id, email FROM v2_user WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&state.db)
+                .await?
+        }
         None => None,
     };
     let mut data = user.public_json();
@@ -204,7 +222,10 @@ pub async fn user_info_by_id(
     AdminUser(_admin): AdminUser,
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult<Response> {
-    let id = query.get("id").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+    let id = query
+        .get("id")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
     let user: Option<UserRow> = sqlx::query_as("SELECT * FROM v2_user WHERE id = ?")
         .bind(id)
         .fetch_optional(&state.db)
@@ -248,10 +269,11 @@ pub async fn user_update(
     let mut values: Vec<Value> = Vec::new();
 
     if let Some(email) = str_field(&body, "email") {
-        let exists: Option<(i64,)> = sqlx::query_as("SELECT id FROM v2_user WHERE email = ? LIMIT 1")
-            .bind(&email)
-            .fetch_optional(&state.db)
-            .await?;
+        let exists: Option<(i64,)> =
+            sqlx::query_as("SELECT id FROM v2_user WHERE email = ? LIMIT 1")
+                .bind(&email)
+                .fetch_optional(&state.db)
+                .await?;
         if let Some((other,)) = exists {
             if other != id {
                 return Err(ApiError::bad_request("邮箱已被使用"));
@@ -299,7 +321,13 @@ pub async fn user_update(
         sets.push("commission_balance = ?".into());
         values.push(json!(util::yuan_to_cents(value)));
     }
-    for field in ["banned", "is_admin", "is_staff", "remind_expire", "remind_traffic"] {
+    for field in [
+        "banned",
+        "is_admin",
+        "is_staff",
+        "remind_expire",
+        "remind_traffic",
+    ] {
         if let Some(value) = body.get(field) {
             sets.push(format!("{field} = ?"));
             values.push(json!(crate::api::admin::json_bool(value) as i64));
@@ -408,7 +436,8 @@ pub async fn user_ban(
     AdminUser(_admin): AdminUser,
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
-    let banned = crate::api::admin::json_bool(body.get("banned").unwrap_or(&Value::Bool(true))) as i64;
+    let banned =
+        crate::api::admin::json_bool(body.get("banned").unwrap_or(&Value::Bool(true))) as i64;
     let mut ids: Vec<i64> = Vec::new();
     if let Some(id) = body.get("id").and_then(|v| v.as_i64()) {
         ids.push(id);
@@ -464,10 +493,12 @@ pub async fn user_destroy(
     if id == 1 || id == admin.id {
         return Err(ApiError::bad_request("不能删除超级管理员"));
     }
-    sqlx::query("DELETE FROM personal_access_tokens WHERE tokenable_id = ? AND tokenable_type LIKE '%User'")
-        .bind(id)
-        .execute(&state.db)
-        .await?;
+    sqlx::query(
+        "DELETE FROM personal_access_tokens WHERE tokenable_id = ? AND tokenable_type LIKE '%User'",
+    )
+    .bind(id)
+    .execute(&state.db)
+    .await?;
     sqlx::query("DELETE FROM v2_user WHERE id = ?")
         .bind(id)
         .execute(&state.db)
@@ -488,12 +519,16 @@ pub async fn user_invite_list(
     AdminUser(_admin): AdminUser,
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult<Response> {
-    let id = query.get("id").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
-    let rows: Vec<(i64, String, i64)> =
-        sqlx::query_as("SELECT id, email, created_at FROM v2_user WHERE invite_user_id = ? ORDER BY id DESC")
-            .bind(id)
-            .fetch_all(&state.db)
-            .await?;
+    let id = query
+        .get("id")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    let rows: Vec<(i64, String, i64)> = sqlx::query_as(
+        "SELECT id, email, created_at FROM v2_user WHERE invite_user_id = ? ORDER BY id DESC",
+    )
+    .bind(id)
+    .fetch_all(&state.db)
+    .await?;
     Ok(ok(Value::Array(
         rows.into_iter()
             .map(|(id, email, created)| json!({"id": id, "email": email, "created_at": created}))
@@ -506,9 +541,20 @@ pub async fn user_login_logs(
     AdminUser(_admin): AdminUser,
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult<Response> {
-    let user_id = query.get("user_id").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
-    let current = query.get("current").and_then(|v| v.parse::<i64>().ok()).unwrap_or(1).max(1);
-    let page_size = query.get("pageSize").and_then(|v| v.parse::<i64>().ok()).unwrap_or(20).max(1);
+    let user_id = query
+        .get("user_id")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    let current = query
+        .get("current")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let page_size = query
+        .get("pageSize")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(20)
+        .max(1);
     let total: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM v2_user_login_log WHERE user_id = ?")
         .bind(user_id)
         .fetch_one(&state.db)
@@ -537,7 +583,9 @@ pub async fn user_dump_csv(
     let rows: Vec<UserRow> = sqlx::query_as("SELECT * FROM v2_user ORDER BY id ASC")
         .fetch_all(&state.db)
         .await?;
-    let mut csv = String::from("\u{feff}email,balance,commission_balance,transfer_enable,u,d,expired_at,token,plan_id\n");
+    let mut csv = String::from(
+        "\u{feff}email,balance,commission_balance,transfer_enable,u,d,expired_at,token,plan_id\n",
+    );
     for user in rows {
         csv.push_str(&format!(
             "{},{},{},{},{},{},{},{},{}\n",
@@ -552,7 +600,12 @@ pub async fn user_dump_csv(
             user.plan_id.unwrap_or(0)
         ));
     }
-    Ok((axum::http::StatusCode::OK, [("content-type", "text/csv; charset=utf-8")], csv).into_response())
+    Ok((
+        axum::http::StatusCode::OK,
+        [("content-type", "text/csv; charset=utf-8")],
+        csv,
+    )
+        .into_response())
 }
 
 // Bound helpers for dynamic SQL.
@@ -593,8 +646,16 @@ pub async fn orders_fetch(
     AdminUser(_admin): AdminUser,
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult<Response> {
-    let current = query.get("current").and_then(|v| v.parse::<i64>().ok()).unwrap_or(1).max(1);
-    let page_size = query.get("pageSize").and_then(|v| v.parse::<i64>().ok()).unwrap_or(10).max(1);
+    let current = query
+        .get("current")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let page_size = query
+        .get("pageSize")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(10)
+        .max(1);
     let mut sql = String::from("SELECT * FROM v2_order WHERE 1 = 1");
     let mut binds: Vec<Value> = Vec::new();
     for (key, value) in &query {
@@ -648,10 +709,12 @@ async fn order_admin_json(state: &SharedState, order: &OrderRow) -> ApiResult<Va
         .fetch_optional(&state.db)
         .await?;
     let payment: Option<(i64, String)> = match order.payment_id {
-        Some(id) => sqlx::query_as("SELECT id, name FROM v2_payment WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&state.db)
-            .await?,
+        Some(id) => {
+            sqlx::query_as("SELECT id, name FROM v2_payment WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&state.db)
+                .await?
+        }
         None => None,
     };
     Ok(json!({
@@ -714,7 +777,14 @@ pub async fn order_update(
     let order = order.ok_or_else(|| ApiError::not_found("订单不存在"))?;
     let mut sets = Vec::new();
     let mut values: Vec<Value> = Vec::new();
-    for field in ["total_amount", "handling_amount", "discount_amount", "status", "commission_status", "commission_balance"] {
+    for field in [
+        "total_amount",
+        "handling_amount",
+        "discount_amount",
+        "status",
+        "commission_status",
+        "commission_balance",
+    ] {
         if let Some(value) = body.get(field).and_then(|v| v.as_i64()) {
             sets.push(format!("{field} = ?"));
             values.push(json!(value));
@@ -743,7 +813,8 @@ pub async fn order_paid(
     AdminUser(_admin): AdminUser,
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
-    let trade_no = str_field(&body, "trade_no").ok_or_else(|| ApiError::bad_request("订单不存在"))?;
+    let trade_no =
+        str_field(&body, "trade_no").ok_or_else(|| ApiError::bad_request("订单不存在"))?;
     let callback = str_field(&body, "callback_no").unwrap_or_else(|| trade_no.clone());
     let ok_paid = crate::api::order::mark_order_paid(&state, &trade_no, &callback).await?;
     Ok(ok(json!(ok_paid)))
@@ -754,12 +825,15 @@ pub async fn order_cancel(
     AdminUser(_admin): AdminUser,
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
-    let trade_no = str_field(&body, "trade_no").ok_or_else(|| ApiError::bad_request("订单不存在"))?;
-    sqlx::query("UPDATE v2_order SET status = 2, updated_at = ? WHERE trade_no = ? AND status IN (0,1)")
-        .bind(util::now())
-        .bind(trade_no)
-        .execute(&state.db)
-        .await?;
+    let trade_no =
+        str_field(&body, "trade_no").ok_or_else(|| ApiError::bad_request("订单不存在"))?;
+    sqlx::query(
+        "UPDATE v2_order SET status = 2, updated_at = ? WHERE trade_no = ? AND status IN (0,1)",
+    )
+    .bind(util::now())
+    .bind(trade_no)
+    .execute(&state.db)
+    .await?;
     Ok(ok(json!(true)))
 }
 
@@ -873,12 +947,11 @@ pub async fn order_assign(
     let Some(plan) = plan else {
         return Err(ApiError::not_found("该订阅不存在"));
     };
-    let existing: (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM v2_order WHERE user_id = ? AND status IN (0,1)",
-    )
-    .bind(user_id)
-    .fetch_one(&state.db)
-    .await?;
+    let existing: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM v2_order WHERE user_id = ? AND status IN (0,1)")
+            .bind(user_id)
+            .fetch_one(&state.db)
+            .await?;
     if existing.0 > 0 {
         return Err(ApiError::bad_request("该用户还有待支付的订单，无法分配"));
     }
@@ -895,13 +968,7 @@ pub async fn order_assign(
         "reset_price" => "reset_traffic",
         other => other,
     };
-    let order_type = if period == "reset_traffic" {
-        4
-    } else if plan.id != 0 {
-        1
-    } else {
-        1
-    };
+    let order_type = if period == "reset_traffic" { 4 } else { 1 };
     let trade_no = util::generate_order_no();
     let now = util::now();
     sqlx::query(
@@ -944,27 +1011,27 @@ pub async fn order_bulk_commission(
             .fetch_optional(&state.db)
             .await?
         {
-            if let Some(invite_user_id) = invite_user_id {
-                if commission_balance > 0 {
-                    sqlx::query("UPDATE v2_user SET commission_balance = commission_balance + ?, updated_at = ? WHERE id = ?")
-                        .bind(commission_balance)
-                        .bind(util::now())
-                        .bind(invite_user_id)
-                        .execute(&state.db)
-                        .await?;
-                    let now = util::now();
-                    let _ = sqlx::query(
-                        "INSERT INTO v2_commission_log (invite_user_id, user_id, trade_no, order_amount, get_amount, created_at, updated_at) VALUES (?, 0, ?, ?, ?, ?, ?)",
-                    )
-                    .bind(invite_user_id)
-                    .bind(trade_no)
-                    .bind(order_amount)
+            if let Some(invite_user_id) =
+                invite_user_id.filter(|_| commission_balance > 0)
+            {
+                sqlx::query("UPDATE v2_user SET commission_balance = commission_balance + ?, updated_at = ? WHERE id = ?")
                     .bind(commission_balance)
-                    .bind(now)
-                    .bind(now)
+                    .bind(util::now())
+                    .bind(invite_user_id)
                     .execute(&state.db)
-                    .await;
-                }
+                    .await?;
+                let now = util::now();
+                let _ = sqlx::query(
+                    "INSERT INTO v2_commission_log (invite_user_id, user_id, trade_no, order_amount, get_amount, created_at, updated_at) VALUES (?, 0, ?, ?, ?, ?, ?)",
+                )
+                .bind(invite_user_id)
+                .bind(trade_no)
+                .bind(order_amount)
+                .bind(commission_balance)
+                .bind(now)
+                .bind(now)
+                .execute(&state.db)
+                .await;
             }
         }
     }
@@ -993,18 +1060,25 @@ pub async fn payments_fetch(
     AdminUser(_admin): AdminUser,
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult<Response> {
-    let current = query.get("current").and_then(|v| v.parse::<i64>().ok()).unwrap_or(1).max(1);
-    let page_size = query.get("pageSize").and_then(|v| v.parse::<i64>().ok()).unwrap_or(10).max(1);
+    let current = query
+        .get("current")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let page_size = query
+        .get("pageSize")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(10)
+        .max(1);
     let total: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM v2_payment")
         .fetch_one(&state.db)
         .await?;
-    let rows: Vec<PaymentRow> = sqlx::query_as(
-        "SELECT * FROM v2_payment ORDER BY sort ASC, id ASC LIMIT ? OFFSET ?",
-    )
-    .bind(page_size)
-    .bind((current - 1) * page_size)
-    .fetch_all(&state.db)
-    .await?;
+    let rows: Vec<PaymentRow> =
+        sqlx::query_as("SELECT * FROM v2_payment ORDER BY sort ASC, id ASC LIMIT ? OFFSET ?")
+            .bind(page_size)
+            .bind((current - 1) * page_size)
+            .fetch_all(&state.db)
+            .await?;
     let settings = state.settings().await;
     let app_url = if settings.str("app_url", "").is_empty() {
         state.cfg.app_url.clone()
@@ -1029,7 +1103,10 @@ pub async fn payments_fetch(
     Ok(paginate(data, total.0, current, page_size))
 }
 
-pub async fn payment_methods(State(state): State<SharedState>, _admin: AdminUser) -> ApiResult<Response> {
+pub async fn payment_methods(
+    State(state): State<SharedState>,
+    _admin: AdminUser,
+) -> ApiResult<Response> {
     Ok(ok(state.plugin.payment_methods().await))
 }
 
@@ -1064,7 +1141,8 @@ pub async fn payment_save(
     let icon = str_field(&body, "icon");
     let config = body.get("config").cloned().unwrap_or_else(|| json!({}));
     let notify_domain = str_field(&body, "notify_domain");
-    let enable = crate::api::admin::json_bool(body.get("enable").unwrap_or(&Value::Bool(false))) as i64;
+    let enable =
+        crate::api::admin::json_bool(body.get("enable").unwrap_or(&Value::Bool(false))) as i64;
     let sort = body.get("sort").and_then(|v| v.as_i64()).unwrap_or(0);
     let fixed = body.get("handling_fee_fixed").and_then(|v| v.as_i64());
     let percent = body.get("handling_fee_percent").and_then(|v| v.as_f64());
@@ -1131,7 +1209,9 @@ pub async fn payment_copy(
         .bind(id)
         .fetch_optional(&state.db)
         .await?;
-    let Some(p) = row else { return Err(ApiError::not_found("支付方式不存在")) };
+    let Some(p) = row else {
+        return Err(ApiError::not_found("支付方式不存在"));
+    };
     let now = util::now();
     sqlx::query(
         "INSERT INTO v2_payment (uuid, payment, name, icon, config, notify_domain, handling_fee_fixed, handling_fee_percent, enable, sort, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",

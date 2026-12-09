@@ -110,10 +110,29 @@ async fn serve(cfg: Config) -> anyhow::Result<()> {
         None => None,
     };
 
+    // Shared cache backend: build the Redis backend only when the bridge
+    // connected (implies cfg.redis_url, incl. the REDIS_HOST-derived URL).
+    // require_redis failure is fatal; otherwise fall back to memory.
+    // No redis_url / bridge down keeps single-instance memory behaviour.
+    let cache = match (&redis, &cfg.redis_url) {
+        (Some(_), Some(url)) => match cache::SharedCache::from_redis_url(url).await {
+            Ok(cache) => cache,
+            Err(err) if cfg.require_redis => {
+                anyhow::bail!("Redis required but cache backend unavailable: {err}");
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Redis cache unavailable; falling back to in-memory cache");
+                cache::SharedCache::memory()
+            }
+        },
+        _ => cache::SharedCache::memory(),
+    };
+    let cache_is_redis = matches!(&cache, cache::SharedCache::Redis(_));
+
     let state = Arc::new(AppState {
         db: pool.clone(),
         settings: tokio::sync::RwLock::new(loaded),
-        cache: cache::MemoryCache::default(),
+        cache,
         plugin: plugin.clone(),
         ws: std::sync::Arc::new(ws::WsRegistry::default()),
         redis: redis.clone(),
@@ -125,9 +144,13 @@ async fn serve(cfg: Config) -> anyhow::Result<()> {
         state.ws.set_bridge(bridge.clone());
         tokio::spawn(bridge.run(state.clone()));
         tracing::info!("Redis coordination enabled");
-        tracing::warn!(
-            "Redis configured, but login rate-limit / email verification and other in-memory caches are not shared across instances"
-        );
+        if cache_is_redis {
+            tracing::info!("cache backend: redis (shared across instances)");
+        } else {
+            tracing::warn!(
+                "Redis configured, but login rate-limit / email verification and other in-memory caches are not shared across instances"
+            );
+        }
     }
 
     let router: Router = routes::build(state.clone());

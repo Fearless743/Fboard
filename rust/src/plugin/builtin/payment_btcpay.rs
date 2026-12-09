@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
@@ -59,11 +57,7 @@ async fn create_invoice(config: &Value, order: &Value) -> anyhow::Result<Value> 
     Ok(json!({"type": 1, "data": link}))
 }
 
-async fn verify_notify(
-    config: &Value,
-    raw_body: &str,
-    headers: &Value,
-) -> anyhow::Result<Value> {
+async fn verify_notify(config: &Value, raw_body: &str, headers: &Value) -> anyhow::Result<Value> {
     let key = config_str(config, "btcpay_webhook_key");
     if key.is_empty() {
         anyhow::bail!("BTCPay WEBHOOK KEY 未配置");
@@ -177,6 +171,9 @@ mod tests {
         let body = "{\"invoiceId\":\"abc\"}";
         let signature = format!("sha256={}", hmac_sha256_hex(key, body.as_bytes()));
         let headers = json!({"btcpay-sig": signature});
-        assert_eq!(super::header(&headers, "btcpay-sig"), format!("sha256={}", hmac_sha256_hex(key, body.as_bytes())));
+        assert_eq!(
+            super::header(&headers, "btcpay-sig"),
+            format!("sha256={}", hmac_sha256_hex(key, body.as_bytes()))
+        );
     }
 }

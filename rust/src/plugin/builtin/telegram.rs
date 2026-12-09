@@ -121,7 +121,7 @@ fn extract_token(url: &str) -> Option<String> {
                 return Some(token);
             }
         }
-        let last = parsed.path_segments()?.filter(|s| !s.is_empty()).last()?;
+        let last = parsed.path_segments()?.rfind(|s| !s.is_empty())?;
         return Some(last.to_string());
     }
     let no_query = trimmed.split('?').next().unwrap_or(trimmed);
@@ -172,7 +172,10 @@ async fn handle_bind(ctx: &PluginContext<'_>, chat_id: i64, text: &str) -> bool 
     true
 }
 
-async fn bound_user(ctx: &PluginContext<'_>, chat_id: i64) -> Option<(i64, String, i64, i64, i64, Option<i64>)> {
+async fn bound_user(
+    ctx: &PluginContext<'_>,
+    chat_id: i64,
+) -> Option<(i64, String, i64, i64, i64, Option<i64>)> {
     sqlx::query_as(
         "SELECT id, email, u, d, transfer_enable, expired_at FROM v2_user WHERE telegram_id = ? LIMIT 1",
     )
@@ -275,17 +278,17 @@ async fn handle_message(ctx: &PluginContext<'_>, message: &Value) -> bool {
 
     match command.as_str() {
         "/start" => {
-            let title = cfg_string(ctx, "start_welcome_title", "🎉 欢迎使用 Fboard Telegram Bot！");
+            let title = cfg_string(
+                ctx,
+                "start_welcome_title",
+                "🎉 欢迎使用 Fboard Telegram Bot！",
+            );
             let description = cfg_string(
                 ctx,
                 "start_bot_description",
                 "🤖 我是您的专属助手，可以帮助您：\n• 绑定您的 Fboard 账号\n• 查看流量使用情况\n• 获取最新订阅链接\n• 管理账号绑定状态",
             );
-            let footer = cfg_string(
-                ctx,
-                "start_footer",
-                "💡 提示：所有命令都需要在私聊中使用",
-            );
+            let footer = cfg_string(ctx, "start_footer", "💡 提示：所有命令都需要在私聊中使用");
             let bound = bound_user(ctx, chat_id).await;
             let mut body = format!("{title}\n\n{description}\n\n");
             if let Some((_, email, _, _, _, _)) = bound {
@@ -371,19 +374,22 @@ async fn handle_message(ctx: &PluginContext<'_>, message: &Value) -> bool {
                 send_message(ctx, chat_id, "请先绑定账号").await;
                 return true;
             };
-            let updated = sqlx::query(
-                "UPDATE v2_user SET telegram_id = NULL, updated_at = ? WHERE id = ?",
-            )
-            .bind(util::now())
-            .bind(user_id)
-            .execute(ctx.db)
-            .await
-            .map(|r| r.rows_affected() > 0)
-            .unwrap_or(false);
+            let updated =
+                sqlx::query("UPDATE v2_user SET telegram_id = NULL, updated_at = ? WHERE id = ?")
+                    .bind(util::now())
+                    .bind(user_id)
+                    .execute(ctx.db)
+                    .await
+                    .map(|r| r.rows_affected() > 0)
+                    .unwrap_or(false);
             send_message(
                 ctx,
                 chat_id,
-                if updated { "解绑成功" } else { "解绑失败" },
+                if updated {
+                    "解绑成功"
+                } else {
+                    "解绑失败"
+                },
             )
             .await;
             true
@@ -426,10 +432,7 @@ impl NativePlugin for TelegramPlugin {
     ) -> anyhow::Result<Value> {
         match method {
             "telegram.webhook" => {
-                let update = params
-                    .get("update")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
+                let update = params.get("update").cloned().unwrap_or_else(|| json!({}));
                 if let Some(message) = update.get("message") {
                     let handled = handle_message(ctx, message).await;
                     Ok(json!({"handled": handled}))
@@ -463,7 +466,8 @@ impl NativePlugin for TelegramPlugin {
                 let Some(chat_id) = chat_id else {
                     return Ok(json!({"sent": false}));
                 };
-                let text = format!("📮 工单提醒 #{ticket_id}\n\n📝 主题: {subject}\n💬 内容: {message}");
+                let text =
+                    format!("📮 工单提醒 #{ticket_id}\n\n📝 主题: {subject}\n💬 内容: {message}");
                 let sent = send_message(ctx, chat_id, &text).await;
                 Ok(json!({"sent": sent}))
             }
@@ -471,10 +475,7 @@ impl NativePlugin for TelegramPlugin {
                 if !cfg_bool(ctx, "enable_payment_notify", true) {
                     return Ok(json!({"sent": false}));
                 }
-                let order_id = params
-                    .get("order_id")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
+                let order_id = params.get("order_id").and_then(|v| v.as_i64()).unwrap_or(0);
                 let row = sqlx::query(
                     "SELECT o.trade_no, o.total_amount, u.telegram_id FROM v2_order o                      JOIN v2_user u ON u.id = o.user_id WHERE o.id = ? LIMIT 1",
                 )

@@ -87,10 +87,12 @@ return new class extends Migration
         $minRow = DB::table(self::TABLE)->where('name', self::MIN_KEY)->first();
         $maxRow = DB::table(self::TABLE)->where('name', self::MAX_KEY)->first();
 
-        $min = $minRow !== null ? $this->normalizeAmount($minRow->value ?? null, self::MIN_DEFAULT) : null;
-        $max = $maxRow !== null ? $this->normalizeAmount($maxRow->value ?? null, self::MAX_DEFAULT) : null;
+        // 缺失行以运行时默认值替补参与有效 min/max 计算：单行存量同样可能倒挂
+        //（仅 max=50 时有效 min=100>50；仅 min=2147483647 时有效 max=999999900<min）
+        $min = $minRow !== null ? $this->normalizeAmount($minRow->value ?? null, self::MIN_DEFAULT) : self::MIN_DEFAULT;
+        $max = $maxRow !== null ? $this->normalizeAmount($maxRow->value ?? null, self::MAX_DEFAULT) : self::MAX_DEFAULT;
 
-        if ($min !== null && $max !== null && $max < $min) {
+        if ($max < $min) {
             $max = $min;
         }
 
@@ -105,6 +107,15 @@ return new class extends Migration
             DB::table(self::TABLE)->where('name', self::MAX_KEY)->update([
                 'value' => (string) $max,
                 'updated_at' => now()->toDateTimeString(),
+            ]);
+        } elseif ($maxRow === null && $max !== self::MAX_DEFAULT) {
+            // 有效 max 抬升自缺失侧的 min：插入 max 行固化，否则运行时默认 max 仍 < min
+            $now = now()->toDateTimeString();
+            DB::table(self::TABLE)->insert([
+                'name' => self::MAX_KEY,
+                'value' => (string) $max,
+                'created_at' => $now,
+                'updated_at' => $now,
             ]);
         }
     }

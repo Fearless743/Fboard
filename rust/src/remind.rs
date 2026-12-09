@@ -88,7 +88,7 @@ pub async fn run_once(state: &SharedState) -> anyhow::Result<(usize, usize)> {
             if let Some(expired_at) = user.expired_at {
                 let within_day = expired_at > now && expired_at - 86400 < now;
                 let flag = format!("LAST_SEND_EMAIL_REMIND_EXPIRE_{}", user.id);
-                if within_day && state.cache.get(&flag).is_none() {
+                if within_day && state.cache.get(&flag).await.is_none() {
                     let lock_key = format!("remind:expire:{}", user.id);
                     let state_for_task = state.clone();
                     let settings_for_task = settings.clone();
@@ -97,7 +97,7 @@ pub async fn run_once(state: &SharedState) -> anyhow::Result<(usize, usize)> {
                     let subject = format!("{app_name} 服务即将到期");
                     let sent = state
                         .run_exclusive(&lock_key, 300, || async move {
-                            if state_for_task.cache.get(&flag).is_some() {
+                            if state_for_task.cache.get(&flag).await.is_some() {
                                 return false;
                             }
                             match crate::mail::send_template(
@@ -111,7 +111,7 @@ pub async fn run_once(state: &SharedState) -> anyhow::Result<(usize, usize)> {
                             .await
                             {
                                 Ok(()) => {
-                                    state_for_task.cache.put(flag, "1", 24 * 3600);
+                                    state_for_task.cache.put(&flag, "1", 24 * 3600).await;
                                     true
                                 }
                                 Err(err) => {
@@ -134,7 +134,7 @@ pub async fn run_once(state: &SharedState) -> anyhow::Result<(usize, usize)> {
             if used > 0 {
                 let ratio = used as f64 / user.transfer_enable as f64;
                 let flag = format!("LAST_SEND_EMAIL_REMIND_TRAFFIC_{}", user.id);
-                if (0.8..1.0).contains(&ratio) && state.cache.get(&flag).is_none() {
+                if (0.8..1.0).contains(&ratio) && state.cache.get(&flag).await.is_none() {
                     let lock_key = format!("remind:traffic:{}", user.id);
                     let state_for_task = state.clone();
                     let settings_for_task = settings.clone();
@@ -143,7 +143,7 @@ pub async fn run_once(state: &SharedState) -> anyhow::Result<(usize, usize)> {
                     let subject = format!("{app_name} 流量使用已达到 80%");
                     let sent = state
                         .run_exclusive(&lock_key, 300, || async move {
-                            if state_for_task.cache.get(&flag).is_some() {
+                            if state_for_task.cache.get(&flag).await.is_some() {
                                 return false;
                             }
                             match crate::mail::send_template(
@@ -157,7 +157,7 @@ pub async fn run_once(state: &SharedState) -> anyhow::Result<(usize, usize)> {
                             .await
                             {
                                 Ok(()) => {
-                                    state_for_task.cache.put(flag, "1", 24 * 3600);
+                                    state_for_task.cache.put(&flag, "1", 24 * 3600).await;
                                     true
                                 }
                                 Err(err) => {

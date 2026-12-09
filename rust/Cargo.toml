@@ -14,7 +14,7 @@ path = "src/main.rs"
 axum = { version = "0.8", features = ["macros", "multipart", "ws"] }
 tokio = { version = "1", features = ["full"] }
 tower = "0.5"
-tower-http = { version = "0.6", features = ["cors", "trace", "fs", "compression-gzip", "limit"] }
+tower-http = { version = "0.6", features = ["cors", "trace", "fs", "compression-gzip", "timeout", "catch-panic", "set-header", "request-id"] }
 sqlx = { version = "0.8", default-features = false, features = [
   "runtime-tokio-rustls",
   "mysql",
@@ -55,3 +55,11 @@ libc = "0.2"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 redis = { version = "0.27", features = ["tokio-comp", "connection-manager"] }
 serde_yaml = "0.9"
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1
+opt-level = 3
+# unwind 显式保留：panic = "abort" 会使 CatchPanicLayer 无法捕获 panic 转为 500。
+panic = "unwind"

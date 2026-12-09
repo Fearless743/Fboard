@@ -340,4 +340,76 @@ mod tests {
         assert_eq!("status".parse::<Direction>().unwrap(), Direction::Status);
         assert!("sideways".parse::<Direction>().is_err());
     }
+
+    /// Live-DB integration test: skipped (passes trivially) when
+    /// `FBOARD_TEST_DATABASE_URL` is unset/empty — e.g. local dev without
+    /// MySQL. CI (rust.yml) provisions MariaDB and sets the variable, so
+    /// this then really runs: `run(Up)` twice must be idempotent, the
+    /// ledger must hold no DRIFT, and every table in the schema must exist.
+    #[tokio::test]
+    async fn live_migrate_is_idempotent() {
+        let Ok(url) = std::env::var("FBOARD_TEST_DATABASE_URL") else {
+            return;
+        };
+        let url = url.trim();
+        if url.is_empty() {
+            return;
+        }
+        let pool = connect(url).await.expect("connect test database");
+
+        run(&pool, Direction::Up).await.expect("first migrate up");
+        run(&pool, Direction::Up)
+            .await
+            .expect("second migrate up must be idempotent");
+
+        // Ledger: every version applied with a checksum matching current SQL.
+        for migration in MIGRATIONS {
+            let stored = stored_checksum(&pool, migration.version)
+                .await
+                .expect("read ledger checksum")
+                .unwrap_or_else(|| panic!("{} missing from ledger", migration.version));
+            assert!(
+                checksum_status(&stored, &checksum(migration.up)),
+                "DRIFT: {} stored {stored} != current {}",
+                migration.version,
+                checksum(migration.up)
+            );
+        }
+
+        // Every table declared in the migration SQL must exist afterwards.
+        // (actual_columns is empty for a missing table; real tables always
+        // have columns.) Covers v2_user / v2_order / v2_server_machine etc.
+        let mut tables = Vec::new();
+        for migration in MIGRATIONS {
+            let mut rest = migration.up;
+            while let Some(pos) = rest.find("CREATE TABLE IF NOT EXISTS `") {
+                let after = &rest[pos + "CREATE TABLE IF NOT EXISTS `".len()..];
+                let end = after.find('`').expect("closing backtick");
+                tables.push(after[..end].to_string());
+                rest = &after[end..];
+            }
+        }
+        assert!(!tables.is_empty(), "no tables parsed from schema");
+        for table in &tables {
+            let cols = actual_columns(&pool, table)
+                .await
+                .unwrap_or_else(|e| panic!("list columns of {table}: {e}"));
+            assert!(!cols.is_empty(), "table {table} missing after migrate up");
+        }
+
+        // Critical columns on the key tables must all be present.
+        for (table, expected) in CRITICAL_COLUMNS {
+            let actual = actual_columns(&pool, table)
+                .await
+                .unwrap_or_else(|e| panic!("list columns of {table}: {e}"));
+            let missing = missing_columns(expected, &actual);
+            assert!(
+                missing.is_empty(),
+                "{table} missing critical columns: {}",
+                missing.join(",")
+            );
+        }
+
+        pool.close().await;
+    }
 }

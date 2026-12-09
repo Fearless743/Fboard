@@ -2,8 +2,10 @@
 
 namespace Plugin\Epay;
 
-use App\Services\Plugin\AbstractPlugin;
 use App\Contracts\PaymentInterface;
+use App\Exceptions\ApiException;
+use App\Services\Plugin\AbstractPlugin;
+use Illuminate\Support\Facades\Http;
 
 class Plugin extends AbstractPlugin implements PaymentInterface
 {
@@ -46,17 +48,17 @@ class Plugin extends AbstractPlugin implements PaymentInterface
             'type' => [
                 'label' => '支付类型',
                 'type' => 'string',
-                'description' => '支付类型，如: alipay, wxpay, qqpay 等，可自定义'
+                'description' => 'mapi.php 下单必填，如: alipay, wxpay, qqpay 等；留空可能被网关拒绝'
             ],
-            'submit_method' => [
-                'label' => '提交方式',
+            'pay_mode' => [
+                'label' => '支付方式',
                 'type' => 'select',
-                'default' => 'get',
+                'default' => 'redirect',
                 'options' => [
-                    ['value' => 'get', 'label' => 'GET（默认，参数显示在 URL）'],
-                    ['value' => 'post', 'label' => 'POST（参数不暴露在 URL）'],
+                    ['value' => 'redirect', 'label' => '跳转（默认，取 payurl 跳转）'],
+                    ['value' => 'qrcode', 'label' => '二维码（取 qrcode 扫码）'],
                 ],
-                'description' => '提交到易支付网关的方式；默认 GET，网关要求 POST 时可切换。'
+                'description' => '统一调用网关 mapi.php 下单：跳转取响应 payurl，二维码取响应 qrcode（字段缺失时互为兜底）。'
             ],
         ];
     }
@@ -76,33 +78,44 @@ class Plugin extends AbstractPlugin implements PaymentInterface
             $params['type'] = $paymentType;
         }
 
+        // mapi.php 文档要求 clientip 必填（下单用户 IP），有值才带入并参与签名
+        $clientIp = $order['client_ip'] ?? null;
+        if (is_string($clientIp) && $clientIp !== '') {
+            $params['clientip'] = $clientIp;
+        }
+
         ksort($params);
         $str = stripslashes(urldecode(http_build_query($params))) . $this->getConfig('key');
         $params['sign'] = md5($str);
         $params['sign_type'] = 'MD5';
 
-        // submit.php 同时兼容 GET/POST，默认 GET；
-        // 需要避免订单参数与签名暴露在 URL 中时可在支付设置中切换为 POST。
-        $action = rtrim($this->getConfig('url'), '/') . '/submit.php';
-        $submitMethod = strtolower((string) $this->getConfig('submit_method', 'get'));
+        $base = rtrim((string) $this->getConfig('url'), '/');
 
-        if ($submitMethod !== 'post') {
-            return [
-                'type' => 1,
-                'data' => $action . '?' . http_build_query($params)
-            ];
+        // 统一走 mapi.php 下单：文档约定 payurl/qrcode/urlscheme 只返回其一，
+        // 跳转模式优先 payurl，二维码模式优先 qrcode，缺失时按其余字段兜底并匹配返回 type，
+        // 保证网关只回一种字段时也能完成支付。旧 submit_method/未知 pay_mode 回落跳转。
+        try {
+            $resp = Http::asForm()->timeout(15)->post($base . '/mapi.php', $params)->json();
+        } catch (\Throwable) {
+            throw new ApiException('创建支付订单失败，请稍后再试');
+        }
+        if (!is_array($resp) || (isset($resp['code']) && (int) $resp['code'] !== 1)) {
+            $msg = is_array($resp) && isset($resp['msg']) && is_string($resp['msg']) && $resp['msg'] !== ''
+                ? $resp['msg'] : '创建支付订单失败';
+            throw new ApiException($msg);
         }
 
-        $form = sprintf('<form action="%s" method="post">', e($action));
-        foreach ($params as $key => $value) {
-            $form .= sprintf('<input type="hidden" name="%s" value="%s">', e($key), e($value));
+        $isQrcode = strtolower((string) $this->getConfig('pay_mode', 'redirect')) === 'qrcode';
+        $fields = $isQrcode
+            ? [['qrcode', 0], ['payurl', 1], ['urlscheme', 1]]
+            : [['payurl', 1], ['urlscheme', 1], ['qrcode', 0]];
+        foreach ($fields as [$field, $type]) {
+            if (isset($resp[$field]) && is_string($resp[$field]) && $resp[$field] !== '') {
+                return ['type' => $type, 'data' => $resp[$field]];
+            }
         }
-        $form .= '<script>document.forms[0].submit()</script></form>';
 
-        return [
-            'type' => 2,
-            'data' => $form
-        ];
+        throw new ApiException('网关未返回支付链接或二维码');
     }
 
     public function notify($params): array|bool

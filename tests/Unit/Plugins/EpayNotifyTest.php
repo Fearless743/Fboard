@@ -209,9 +209,15 @@ class EpayNotifyTest extends TestCase
         $this->assertFalse($plugin->notify($params));
     }
 
-    public function test_pay_returns_auto_submitting_post_form(): void
+    public function test_pay_defaults_to_mapi_payurl_redirect(): void
     {
-        $plugin = $this->makePlugin('test-secret', ['submit_method' => 'post']);
+        \Illuminate\Support\Facades\Http::fake([
+            'pay.example.com/mapi.php' => \Illuminate\Support\Facades\Http::response([
+                'code' => 1,
+                'payurl' => 'https://pay.example.com/pay/GW-200',
+            ]),
+        ]);
+        $plugin = $this->makePlugin('test-secret');
         $result = $plugin->pay([
             'trade_no' => 'ORDER-200',
             'total_amount' => 123400,
@@ -219,14 +225,7 @@ class EpayNotifyTest extends TestCase
             'return_url' => 'https://panel.test/#/order/ORDER-200',
         ]);
 
-        $this->assertSame(2, $result['type']);
-        $this->assertStringStartsWith('<form action="https://pay.example.com/submit.php" method="post">', $result['data']);
-        $this->assertStringContainsString('name="money"', $result['data']);
-        $this->assertStringContainsString('value="1234"', $result['data']);
-        $this->assertStringContainsString('name="out_trade_no"', $result['data']);
-        $this->assertStringContainsString('value="ORDER-200"', $result['data']);
-        $this->assertStringContainsString('name="sign_type"', $result['data']);
-        $this->assertStringContainsString('value="MD5"', $result['data']);
-        $this->assertStringContainsString('document.forms[0].submit()', $result['data']);
+        $this->assertSame(1, $result['type']);
+        $this->assertSame('https://pay.example.com/pay/GW-200', $result['data']);
     }
 }

@@ -102,6 +102,7 @@ class PaymentService
             'trade_no' => $order['trade_no'],
             'total_amount' => $order['total_amount'],
             'user_id' => $order['user_id'],
+            'client_ip' => $order['client_ip'] ?? null,
             'stripe_token' => $order['stripe_token']
         ]);
     }

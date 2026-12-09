@@ -39,10 +39,13 @@ pub struct UserRow {
     pub reset_count: i64,
     pub device_limit: Option<i64>,
     pub online_count: Option<i64>,
+    #[allow(dead_code)]
     pub last_online_at: Option<chrono::DateTime<chrono::Utc>>,
     pub remarks: Option<String>,
     pub created_at: i64,
+    #[allow(dead_code)]
     pub updated_at: i64,
+    #[allow(dead_code)]
     pub usque_device_private: Option<String>,
     pub usque_device_public: Option<String>,
 }

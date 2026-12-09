@@ -39,6 +39,7 @@ impl ApiError {
         Self::new(StatusCode::NOT_FOUND, message)
     }
 
+    #[allow(dead_code)]
     pub fn conflict(message: impl Into<String>) -> Self {
         Self::new(StatusCode::CONFLICT, message)
     }
@@ -51,6 +52,7 @@ impl ApiError {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, message)
     }
 
+    #[allow(dead_code)]
     pub fn with_data(mut self, data: Value) -> Self {
         self.data = Some(data);
         self
@@ -92,11 +94,13 @@ impl IntoResponse for ApiError {
 }
 
 /// Helper conversions used in handlers.
+#[allow(dead_code)]
 pub trait ApiContext<T> {
     fn api(self) -> ApiResult<T>;
     fn api_msg(self, message: &str) -> ApiResult<T>;
 }
 
+#[allow(dead_code)]
 impl<T> ApiContext<T> for Result<T, sqlx::Error> {
     fn api(self) -> ApiResult<T> {
         self.map_err(ApiError::from)

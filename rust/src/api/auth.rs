@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use axum::extract::{ConnectInfo, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -38,11 +39,12 @@ fn user_agent(headers: &HeaderMap) -> String {
         .to_string()
 }
 
+static EMAIL_RE: OnceLock<regex::Regex> = OnceLock::new();
+
 fn valid_email(email: &str) -> bool {
-    static RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
-        regex::Regex::new(r"^[^@\s]+@[^@\s]+\.[^@\s]+$").unwrap()
-    });
-    RE.is_match(email)
+    EMAIL_RE
+        .get_or_init(|| regex::Regex::new(r"^[^@\s]+@[^@\s]+\.[^@\s]+$").unwrap())
+        .is_match(email)
 }
 
 pub async fn register(
@@ -136,7 +138,7 @@ pub async fn register(
         .fetch_optional(&state.db)
         .await?;
         match row {
-            Some((id, user_id, status)) if status == 0 => {
+            Some((id, user_id, 0)) => {
                 if !settings.bool("invite_never_expire", false) {
                     sqlx::query("UPDATE v2_invite_code SET status = 1, updated_at = ? WHERE id = ?")
                         .bind(util::now())

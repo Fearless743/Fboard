@@ -1,12 +1,18 @@
-use axum::extract::{Path, State};
-use axum::http::Uri;
-use axum::http::StatusCode;
+use std::time::Duration;
+
+use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::Router;
 use serde_json::json;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::catch_panic::CatchPanicLayer;
+use tower_http::compression::CompressionLayer;
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
+use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
 use tower_http::services::ServeDir;
+use tower_http::set_header::SetResponseHeaderLayer;
+use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 
 use crate::api::{admin, admin_content, admin_user, auth, guest, order, server, subscribe, user};
@@ -21,6 +27,7 @@ pub fn build(state: SharedState) -> Router {
     let mut app = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .route("/version", get(version))
         .route("/metrics", get(metrics))
         // ---- passport (v1 + v2 are aliases) ----
         .route("/api/v1/passport/auth/register", post(auth::register))
@@ -108,7 +115,10 @@ pub fn build(state: SharedState) -> Router {
         .route("/api/v1/user/invite/save", get(user::invite_save))
         .route("/api/v1/user/invite/details", get(user::invite_details))
         .route("/api/v1/user/knowledge/fetch", get(user::knowledge))
-        .route("/api/v1/user/knowledge/getCategory", get(user::knowledge_categories))
+        .route(
+            "/api/v1/user/knowledge/getCategory",
+            get(user::knowledge_categories),
+        )
         .route("/api/v1/user/comm/config", get(user::comm_config))
         .route(
             "/api/v1/user/comm/getStripePublicKey",
@@ -117,10 +127,19 @@ pub fn build(state: SharedState) -> Router {
         .route("/api/v1/user/stat/getTrafficLog", get(user::traffic_log))
         .route("/api/v1/user/gift-card/types", get(user::gift_card_types))
         .route("/api/v1/user/gift-card/check", post(user::gift_card_check))
-        .route("/api/v1/user/gift-card/redeem", post(user::gift_card_redeem))
-        .route("/api/v1/user/gift-card/history", get(user::gift_card_history))
+        .route(
+            "/api/v1/user/gift-card/redeem",
+            post(user::gift_card_redeem),
+        )
+        .route(
+            "/api/v1/user/gift-card/history",
+            get(user::gift_card_history),
+        )
         .route("/api/v1/user/gift-card/detail", get(user::gift_card_detail))
-        .route("/api/v1/user/telegram/getBotInfo", get(user::telegram_bot_info))
+        .route(
+            "/api/v1/user/telegram/getBotInfo",
+            get(user::telegram_bot_info),
+        )
         .route("/api/v1/user/ticket/fetch", get(user::ticket_fetch))
         .route("/api/v1/user/ticket/save", post(user::ticket_save))
         .route("/api/v1/user/ticket/reply", post(user::ticket_reply))
@@ -189,7 +208,6 @@ pub fn build(state: SharedState) -> Router {
         .route("/api/v1/server/TrojanTidalab/config", get(server::config))
         .route("/api/v1/server/TrojanTidalab/user", get(server::users))
         .route("/api/v1/server/TrojanTidalab/submit", post(server::push))
-        .route("/ws", get(crate::ws::ws_handler))
         .route("/api/v2/server/handshake", any(server::handshake))
         .route("/api/v2/server/report", post(server::report))
         .route("/api/v2/server/config", get(server::config))
@@ -212,13 +230,69 @@ pub fn build(state: SharedState) -> Router {
         .route("/locales/{*path}", get(admin_locale))
         .route("/plugins/{code}/{*path}", get(plugin_static))
         .fallback(spa_index)
-        .layer(
-            CorsLayer::new()
-                .allow_origin(Any)
-                .allow_methods(Any)
-                .allow_headers(Any),
-        )
-        .layer(TraceLayer::new_for_http())
+        // TimeoutLayer 只覆盖当前已注册路由；/ws 在其后 merge，故豁免 30s 超时
+        //（WebSocket 为长连接，整体超时会中断握手后的长连接）。
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(30),
+        ))
+        .merge(Router::new().route("/ws", get(crate::ws::ws_handler)))
+        .layer(DefaultBodyLimit::max(state.cfg.body_limit_bytes))
+        .layer(CompressionLayer::new())
+        .layer(CatchPanicLayer::custom(handle_panic))
+        .layer(SetResponseHeaderLayer::overriding(
+            HeaderName::from_static("content-security-policy"),
+            HeaderValue::from_static(
+                "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self' wss: https:; frame-ancestors 'none'; base-uri 'self'",
+            ),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            HeaderName::from_static("x-content-type-options"),
+            HeaderValue::from_static("nosniff"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            HeaderName::from_static("referrer-policy"),
+            HeaderValue::from_static("strict-origin-when-cross-origin"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            HeaderName::from_static("permissions-policy"),
+            HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            HeaderName::from_static("x-frame-options"),
+            HeaderValue::from_static("DENY"),
+        ))
+        .layer(TraceLayer::new_for_http());
+
+    // CORS 仅在显式配置 origins 时启用；为空时不加任何 CORS 层（禁止 Allow-Origin: *）。
+    if !state.cfg.cors_origins.is_empty() {
+        let origins: Vec<HeaderValue> = state
+            .cfg
+            .cors_origins
+            .iter()
+            .filter(|origin| origin.trim() != "*")
+            .filter_map(|origin| origin.trim().parse::<HeaderValue>().ok())
+            .collect();
+        if !origins.is_empty() {
+            app = app.layer(
+                CorsLayer::new()
+                    .allow_origin(AllowOrigin::list(origins))
+                    .allow_methods([
+                        Method::GET,
+                        Method::POST,
+                        Method::PUT,
+                        Method::DELETE,
+                        Method::OPTIONS,
+                    ])
+                    .allow_headers(Any)
+                    .max_age(Duration::from_secs(3600)),
+            );
+        }
+    }
+
+    let mut app = app
+        .layer(PropagateRequestIdLayer::x_request_id())
+        .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
         .with_state(state.clone());
 
     // Serve built admin assets under /assets/admin as well.
@@ -244,18 +318,9 @@ fn admin_router() -> Router<SharedState> {
         .route("/config/testSendMail", post(admin::config_test_mail))
         .route("/mail/template/list", get(admin::mail_templates))
         .route("/mail/template/get", get(admin::mail_templates))
-        .route(
-            "/mail/template/save",
-            post(admin::mail_template_save),
-        )
-        .route(
-            "/mail/template/reset",
-            post(admin::mail_template_reset),
-        )
-        .route(
-            "/mail/template/test",
-            post(admin::mail_template_test),
-        )
+        .route("/mail/template/save", post(admin::mail_template_save))
+        .route("/mail/template/reset", post(admin::mail_template_reset))
+        .route("/mail/template/test", post(admin::mail_template_test))
         // plans
         .route("/plan/fetch", get(admin::plan_fetch))
         .route("/plan/save", post(admin::plan_save))
@@ -308,8 +373,14 @@ fn admin_router() -> Router<SharedState> {
             "/server/manage/batchDelete",
             post(admin::server_batch_delete),
         )
-        .route("/server/manage/batchUpdate", post(admin::server_batch_update))
-        .route("/server/manage/batchReplace", post(admin::server_batch_replace))
+        .route(
+            "/server/manage/batchUpdate",
+            post(admin::server_batch_update),
+        )
+        .route(
+            "/server/manage/batchReplace",
+            post(admin::server_batch_replace),
+        )
         .route(
             "/server/manage/resetTraffic",
             post(admin::server_reset_traffic),
@@ -325,7 +396,10 @@ fn admin_router() -> Router<SharedState> {
             "/server/manage/get-virtual-nodes/{id}",
             get(admin::server_get_virtual_nodes),
         )
-        .route("/server/manage/save-virtual-nodes/{id}", post(admin::server_save_virtual_nodes))
+        .route(
+            "/server/manage/save-virtual-nodes/{id}",
+            post(admin::server_save_virtual_nodes),
+        )
         .route(
             "/server/manage/get-children/{id}",
             get(admin::server_children),
@@ -388,7 +462,10 @@ fn admin_router() -> Router<SharedState> {
         .route("/server/machine/stop", post(admin::machine_stop))
         .route("/server/machine/start", post(admin::machine_start))
         .route("/server/machine/reload", post(admin::machine_reload))
-        .route("/server/machine/batchUpgrade", post(admin::machine_batch_upgrade))
+        .route(
+            "/server/machine/batchUpgrade",
+            post(admin::machine_batch_upgrade),
+        )
         .route("/server/machine/ops-ack", get(admin::machine_ops_ack))
         // users
         .route("/user/fetch", post(admin_user::users_fetch))
@@ -508,7 +585,10 @@ fn admin_router() -> Router<SharedState> {
             "/gift-card/toggle-code",
             post(admin_content::gift_code_toggle),
         )
-        .route("/gift-card/export-codes", get(admin_content::gift_codes_export))
+        .route(
+            "/gift-card/export-codes",
+            get(admin_content::gift_codes_export),
+        )
         .route(
             "/gift-card/update-code",
             post(admin_content::gift_code_toggle),
@@ -561,7 +641,10 @@ fn admin_router() -> Router<SharedState> {
         // plugins
         .route("/plugin/types", get(admin_content::plugin_types))
         .route("/plugin/getPlugins", get(admin_content::plugins_list))
-        .route("/plugin/upload", post(admin_content::plugin_upload))
+        .route(
+            "/plugin/upload",
+            post(admin_content::plugin_upload).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
         .route("/plugin/delete", post(admin_content::plugin_delete))
         .route("/plugin/install", post(admin_content::plugin_install))
         .route("/plugin/uninstall", post(admin_content::plugin_uninstall))
@@ -596,7 +679,6 @@ fn admin_router() -> Router<SharedState> {
             post(admin_content::traffic_reset_user),
         )
 }
-
 
 async fn settings_js(State(state): State<SharedState>) -> Response {
     let settings = state.settings().await;
@@ -634,10 +716,7 @@ async fn settings_local_js() -> Response {
         .into_response()
 }
 
-async fn public_image(
-    State(state): State<SharedState>,
-    Path(path): Path<String>,
-) -> Response {
+async fn public_image(State(state): State<SharedState>, Path(path): Path<String>) -> Response {
     if path.contains("..") {
         return (StatusCode::NOT_FOUND, "Not Found").into_response();
     }
@@ -669,20 +748,12 @@ async fn public_image(
     }
     if path == "favicon.svg" {
         const FAVICON: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\"><rect width=\"64\" height=\"64\" rx=\"14\" fill=\"#18181b\"/><path d=\"M18 44V20h12a8 8 0 0 1 0 16h-6v8zm6-14h6a2 2 0 0 0 0-4h-6z\" fill=\"#fff\"/></svg>";
-        return (
-            StatusCode::OK,
-            [("content-type", "image/svg+xml")],
-            FAVICON,
-        )
-            .into_response();
+        return (StatusCode::OK, [("content-type", "image/svg+xml")], FAVICON).into_response();
     }
     (StatusCode::NOT_FOUND, "Not Found").into_response()
 }
 
-async fn admin_locale(
-    State(state): State<SharedState>,
-    Path(path): Path<String>,
-) -> Response {
+async fn admin_locale(State(state): State<SharedState>, Path(path): Path<String>) -> Response {
     if path.contains("..") || !path.ends_with(".js") {
         return (StatusCode::NOT_FOUND, "Not Found").into_response();
     }
@@ -767,9 +838,9 @@ async fn plugin_static(
         return (StatusCode::NOT_FOUND, "Not Found").into_response();
     }
     let allowed = [
-        ".html", ".htm", ".css", ".js", ".mjs", ".jsx", ".ts", ".json", ".xml", ".svg",
-        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".avif", ".woff",
-        ".woff2", ".ttf", ".eot", ".otf", ".wasm", ".pdf", ".txt", ".md", ".map",
+        ".html", ".htm", ".css", ".js", ".mjs", ".jsx", ".ts", ".json", ".xml", ".svg", ".png",
+        ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".avif", ".woff", ".woff2", ".ttf",
+        ".eot", ".otf", ".wasm", ".pdf", ".txt", ".md", ".map",
     ];
     let lower = path.to_lowercase();
     if !allowed.iter().any(|ext| lower.ends_with(ext)) {
@@ -816,29 +887,94 @@ fn mime_for(path: &std::path::Path) -> &'static str {
     }
 }
 
-
 async fn healthz() -> Response {
     (StatusCode::OK, "ok\n").into_response()
 }
 
+async fn version() -> axum::Json<serde_json::Value> {
+    axum::Json(json!({
+        "name": "fboard",
+        "version": env!("CARGO_PKG_VERSION"),
+        "git_sha": option_env!("FBOARD_GIT_SHA").unwrap_or("unknown"),
+    }))
+}
+
+fn handle_panic(_err: Box<dyn std::any::Any + Send + 'static>) -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        axum::Json(json!({
+            "status": "fail",
+            "message": "服务器内部错误",
+            "data": null,
+            "error": null,
+        })),
+    )
+        .into_response()
+}
+
 async fn readyz(State(state): State<SharedState>) -> Response {
-    let db_ok = sqlx::query("SELECT 1").execute(&state.db).await.is_ok();
+    let db_ok = matches!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            sqlx::query("SELECT 1").execute(&state.db),
+        )
+        .await,
+        Ok(Ok(_))
+    );
     if db_ok {
         (StatusCode::OK, "ready\n").into_response()
     } else {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "database unavailable\n",
-        )
-            .into_response()
+        (StatusCode::SERVICE_UNAVAILABLE, "database unavailable\n").into_response()
     }
 }
 
-async fn metrics(State(state): State<SharedState>) -> Response {
+const MACHINE_RECENT_WINDOW_SECS: i64 = 300;
+
+/// 纯函数：窗口内（含边界）算新近；未来时间戳（时钟偏差）算新近；从未上报算陈旧。
+fn is_machine_recent(last_seen_at: Option<i64>, now_ts: i64) -> bool {
+    last_seen_at.is_some_and(|ts| now_ts.saturating_sub(ts) <= MACHINE_RECENT_WINDOW_SECS)
+}
+
+fn classify_machines(last_seen: &[Option<i64>], now_ts: i64) -> (i64, i64) {
+    let recent = last_seen
+        .iter()
+        .filter(|ts| is_machine_recent(**ts, now_ts))
+        .count() as i64;
+    (recent, last_seen.len() as i64 - recent)
+}
+
+async fn metrics(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    match &state.cfg.metrics_token {
+        Some(token) => {
+            let bearer_ok = headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.strip_prefix("Bearer "))
+                .is_some_and(|candidate| candidate == token);
+            let header_ok = headers
+                .get("x-metrics-token")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|candidate| candidate == token);
+            if !bearer_ok && !header_ok {
+                return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+            }
+        }
+        // 警告：未配置 metrics_token 时 /metrics 无鉴权公开暴露，生产环境应配置 token
+        // 并仅通过内网/反向代理限制访问。
+        None => {}
+    }
     let users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM v2_user")
         .fetch_one(&state.db)
         .await
         .unwrap_or(0);
+    let now_ts = crate::util::now();
+    // DB 失败回退空表 → 两项计数均为 0，不影响其他指标输出。
+    let machine_seen: Vec<Option<i64>> =
+        sqlx::query_scalar("SELECT CAST(last_seen_at AS SIGNED) FROM v2_server_machine")
+            .fetch_all(&state.db)
+            .await
+            .unwrap_or_default();
+    let (machines_recent, machines_stale) = classify_machines(&machine_seen, now_ts);
     let body = format!(
         "fboard_up 1\n\
 fboard_uptime_seconds {}\n\
@@ -846,17 +982,63 @@ fboard_database_up {}\n\
 fboard_users_total {}\n\
 fboard_plugins_total {}\n\
 fboard_ws_connections {}\n\
+fboard_machines_recent_total {}\n\
+fboard_machines_stale_total {}\n\
 fboard_redis_enabled {}\n",
-        crate::util::now() - state.started_at,
-        if sqlx::query("SELECT 1").execute(&state.db).await.is_ok() { 1 } else { 0 },
+        now_ts - state.started_at,
+        if sqlx::query("SELECT 1").execute(&state.db).await.is_ok() {
+            1
+        } else {
+            0
+        },
         users,
         state.plugin.all().len(),
         state.ws.connection_count(),
+        machines_recent,
+        machines_stale,
         if state.redis.is_some() { 1 } else { 0 },
     );
     (
-        [(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4")],
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4",
+        )],
         body,
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{classify_machines, is_machine_recent};
+
+    const NOW: i64 = 1_700_000_000;
+
+    #[test]
+    fn machine_recent_at_exact_window_boundary() {
+        assert!(is_machine_recent(Some(NOW - 300), NOW));
+        assert!(is_machine_recent(Some(NOW), NOW));
+    }
+
+    #[test]
+    fn machine_stale_just_beyond_window() {
+        assert!(!is_machine_recent(Some(NOW - 301), NOW));
+    }
+
+    #[test]
+    fn machine_future_last_seen_is_recent() {
+        assert!(is_machine_recent(Some(NOW + 60), NOW));
+    }
+
+    #[test]
+    fn machine_never_seen_is_stale() {
+        assert!(!is_machine_recent(None, NOW));
+    }
+
+    #[test]
+    fn classify_machines_counts_recent_and_stale() {
+        let seen = [Some(NOW), Some(NOW - 300), Some(NOW - 301), None];
+        assert_eq!(classify_machines(&seen, NOW), (2, 2));
+        assert_eq!(classify_machines(&[], NOW), (0, 0));
+    }
 }

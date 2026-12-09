@@ -708,6 +708,39 @@ pub async fn cancel(
     Ok(ok(json!(true)))
 }
 
+/// Pure decision for a payment callback against a locked order row.
+/// Duplicate detection only applies to PENDING orders with a non-empty
+/// `callback_no` (empty values stay compatible with Lua plugins).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallbackDecision {
+    ProceedPending,
+    RetryOpen,
+    AlreadyDone,
+    RejectCancelled,
+    RejectDuplicate,
+    RejectUnknown,
+}
+
+fn callback_decision(
+    status: i64,
+    has_callback_no: bool,
+    callback_exists_on_other: bool,
+) -> CallbackDecision {
+    match status {
+        STATUS_PENDING => {
+            if has_callback_no && callback_exists_on_other {
+                CallbackDecision::RejectDuplicate
+            } else {
+                CallbackDecision::ProceedPending
+            }
+        }
+        STATUS_PROCESSING => CallbackDecision::RetryOpen,
+        STATUS_CANCELLED => CallbackDecision::RejectCancelled,
+        STATUS_COMPLETED | STATUS_DISCOUNTED => CallbackDecision::AlreadyDone,
+        _ => CallbackDecision::RejectUnknown,
+    }
+}
+
 /// Mark an order as paid and open it. Idempotent: already-paid orders return true.
 pub async fn mark_order_paid(
     state: &SharedState,
@@ -724,35 +757,90 @@ pub async fn mark_order_paid(
         tracing::warn!(trade_no, "payment notify: order not found");
         return Ok(false);
     };
-    if order.status != STATUS_PENDING {
-        tx.commit().await?;
-        return Ok(true);
+    let has_callback_no = !callback_no.is_empty();
+    if !has_callback_no {
+        tracing::warn!(trade_no, "payment notify: empty callback_no");
     }
-    sqlx::query(
-        "UPDATE v2_order SET status = 1, paid_at = ?, callback_no = ?, updated_at = ? WHERE id = ?",
-    )
-    .bind(util::now())
-    .bind(callback_no)
-    .bind(util::now())
-    .bind(order.id)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-
-    open_order(state, order.id).await?;
-    {
-        let state = state.clone();
-        let order_id = order.id;
-        tokio::spawn(async move {
-            crate::plugin::notify_telegram(
-                &state,
-                "telegram.payment_notify",
-                json!({"order_id": order_id}),
+    // Cross-order duplicate check inside the row-locked tx (PENDING only).
+    let callback_exists_on_other = if order.status == STATUS_PENDING && has_callback_no {
+        let exists: Option<(i32,)> =
+            sqlx::query_as("SELECT 1 FROM v2_order WHERE callback_no = ? AND id <> ? LIMIT 1")
+                .bind(callback_no)
+                .bind(order.id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        exists.is_some()
+    } else {
+        false
+    };
+    match callback_decision(order.status, has_callback_no, callback_exists_on_other) {
+        CallbackDecision::RejectCancelled => {
+            tracing::warn!(
+                trade_no,
+                callback_no,
+                status = order.status,
+                "payment notify: order cancelled, rejecting callback"
+            );
+            tx.commit().await?;
+            Ok(false)
+        }
+        CallbackDecision::RejectDuplicate => {
+            tracing::warn!(
+                trade_no,
+                callback_no,
+                "payment notify: callback_no already used by another order"
+            );
+            tx.commit().await?;
+            Ok(false)
+        }
+        CallbackDecision::RejectUnknown => {
+            tracing::warn!(
+                trade_no,
+                callback_no,
+                status = order.status,
+                "payment notify: unknown order status"
+            );
+            tx.commit().await?;
+            Ok(false)
+        }
+        CallbackDecision::AlreadyDone => {
+            tx.commit().await?;
+            Ok(true)
+        }
+        CallbackDecision::RetryOpen => {
+            let order_id = order.id;
+            tx.commit().await?;
+            open_order(state, order_id).await?;
+            Ok(true)
+        }
+        CallbackDecision::ProceedPending => {
+            sqlx::query(
+                "UPDATE v2_order SET status = 1, paid_at = ?, callback_no = ?, updated_at = ? WHERE id = ?",
             )
-            .await;
-        });
+            .bind(util::now())
+            .bind(callback_no)
+            .bind(util::now())
+            .bind(order.id)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+
+            open_order(state, order.id).await?;
+            {
+                let state = state.clone();
+                let order_id = order.id;
+                tokio::spawn(async move {
+                    crate::plugin::notify_telegram(
+                        &state,
+                        "telegram.payment_notify",
+                        json!({"order_id": order_id}),
+                    )
+                    .await;
+                });
+            }
+            Ok(true)
+        }
     }
-    Ok(true)
 }
 
 async fn open_order(state: &SharedState, order_id: i64) -> ApiResult<()> {
@@ -1017,4 +1105,124 @@ pub async fn available_servers_preview(
     AuthUser(user): AuthUser,
 ) -> ApiResult<Response> {
     Ok(ok(Value::Array(build_servers(&state, &user).await?)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn callback_decision_full_matrix() {
+        // (status, has_callback_no, exists_on_other, expected) — all 5*2*2 combos.
+        let cases: [(i64, bool, bool, CallbackDecision); 20] = [
+            (
+                STATUS_PENDING,
+                true,
+                true,
+                CallbackDecision::RejectDuplicate,
+            ),
+            (
+                STATUS_PENDING,
+                true,
+                false,
+                CallbackDecision::ProceedPending,
+            ),
+            (
+                STATUS_PENDING,
+                false,
+                true,
+                CallbackDecision::ProceedPending,
+            ),
+            (
+                STATUS_PENDING,
+                false,
+                false,
+                CallbackDecision::ProceedPending,
+            ),
+            (STATUS_PROCESSING, true, true, CallbackDecision::RetryOpen),
+            (STATUS_PROCESSING, true, false, CallbackDecision::RetryOpen),
+            (STATUS_PROCESSING, false, true, CallbackDecision::RetryOpen),
+            (STATUS_PROCESSING, false, false, CallbackDecision::RetryOpen),
+            (
+                STATUS_CANCELLED,
+                true,
+                true,
+                CallbackDecision::RejectCancelled,
+            ),
+            (
+                STATUS_CANCELLED,
+                true,
+                false,
+                CallbackDecision::RejectCancelled,
+            ),
+            (
+                STATUS_CANCELLED,
+                false,
+                true,
+                CallbackDecision::RejectCancelled,
+            ),
+            (
+                STATUS_CANCELLED,
+                false,
+                false,
+                CallbackDecision::RejectCancelled,
+            ),
+            (STATUS_COMPLETED, true, true, CallbackDecision::AlreadyDone),
+            (STATUS_COMPLETED, true, false, CallbackDecision::AlreadyDone),
+            (STATUS_COMPLETED, false, true, CallbackDecision::AlreadyDone),
+            (
+                STATUS_COMPLETED,
+                false,
+                false,
+                CallbackDecision::AlreadyDone,
+            ),
+            (STATUS_DISCOUNTED, true, true, CallbackDecision::AlreadyDone),
+            (
+                STATUS_DISCOUNTED,
+                true,
+                false,
+                CallbackDecision::AlreadyDone,
+            ),
+            (
+                STATUS_DISCOUNTED,
+                false,
+                true,
+                CallbackDecision::AlreadyDone,
+            ),
+            (
+                STATUS_DISCOUNTED,
+                false,
+                false,
+                CallbackDecision::AlreadyDone,
+            ),
+        ];
+        for (status, has, dup, expected) in cases {
+            assert_eq!(
+                callback_decision(status, has, dup),
+                expected,
+                "status={status} has_callback_no={has} exists_on_other={dup}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_callback_no_never_rejected_as_duplicate() {
+        assert_eq!(
+            callback_decision(STATUS_PENDING, false, true),
+            CallbackDecision::ProceedPending
+        );
+    }
+
+    #[test]
+    fn unknown_status_rejected() {
+        for has in [true, false] {
+            for dup in [true, false] {
+                assert_eq!(
+                    callback_decision(99, has, dup),
+                    CallbackDecision::RejectUnknown,
+                    "has={has} dup={dup}"
+                );
+            }
+        }
+    }
 }

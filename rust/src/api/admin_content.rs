@@ -1797,6 +1797,9 @@ pub async fn stat_ranking(
         .and_then(|v| v.parse().ok())
         .unwrap_or(now + 1);
     let ty = query.get("type").cloned().unwrap_or_else(|| "user".into());
+    // current window [start,end); previous window = [start-L, start) where L = end-start
+    let len = (end - start).max(0);
+    let prev_start = start - len;
     let rows: Vec<(i64, String, i64)> = if ty == "node" {
         sqlx::query_as(
             "SELECT s.server_id, COALESCE(sv.name, ''), CAST(COALESCE(SUM(s.u + s.d),0) AS SIGNED) FROM v2_stat_server s LEFT JOIN v2_server sv ON sv.id = s.server_id WHERE s.record_at >= ? AND s.record_at < ? GROUP BY s.server_id ORDER BY 3 DESC LIMIT 20",
@@ -1814,13 +1817,39 @@ pub async fn stat_ranking(
         .fetch_all(&state.db)
         .await?
     };
+    // same two aggregate SQLs re-run against the previous window, keyed by id
+    let mut prev: HashMap<i64, i64> = HashMap::new();
+    if len > 0 {
+        let prev_rows: Vec<(i64, i64)> = if ty == "node" {
+            sqlx::query_as(
+                "SELECT s.server_id, CAST(COALESCE(SUM(s.u + s.d),0) AS SIGNED) FROM v2_stat_server s WHERE s.record_at >= ? AND s.record_at < ? GROUP BY s.server_id",
+            )
+            .bind(prev_start)
+            .bind(start)
+            .fetch_all(&state.db)
+            .await?
+        } else {
+            sqlx::query_as(
+                "SELECT s.user_id, CAST(COALESCE(SUM(s.u + s.d),0) AS SIGNED) FROM v2_stat_user s WHERE s.record_at >= ? AND s.record_at < ? GROUP BY s.user_id",
+            )
+            .bind(prev_start)
+            .bind(start)
+            .fetch_all(&state.db)
+            .await?
+        };
+        for (id, value) in prev_rows {
+            prev.insert(id, value);
+        }
+    }
     let data: Vec<Value> = rows
         .into_iter()
         .map(|(id, name, value)| {
+            let pvalue = prev.get(&id).copied().unwrap_or(0);
             json!({
                 "id": id.to_string(), "name": name,
                 "value": util::traffic_convert(value as f64),
-                "previousValue": "0 B", "change": 0,
+                "previousValue": util::traffic_convert(pvalue as f64),
+                "change": pct_change(value, pvalue),
                 "timestamp": chrono::DateTime::from_timestamp(end, 0)
                     .map(|d| d.format("%Y-%m-%d").to_string())
                     .unwrap_or_default(),
@@ -1828,6 +1857,15 @@ pub async fn stat_ranking(
         })
         .collect();
     Ok(ok(json!({"data": data})))
+}
+
+/// Percentage change with one decimal, 0 when previous period has no traffic.
+fn pct_change(current: i64, previous: i64) -> f64 {
+    if previous > 0 {
+        ((current - previous) as f64 / previous as f64 * 1000.0).round() / 10.0
+    } else {
+        0.0
+    }
 }
 
 async fn server_rank(state: &SharedState, start: i64, end: i64) -> ApiResult<Value> {
@@ -3179,5 +3217,40 @@ mod system_queue_tests {
         // 缺失键（X07 尚未写入）→ false 安全降级；不可解析同样 false
         assert!(!schedule_fresh(&None));
         assert!(!schedule_fresh(&Some("not-a-number".to_string())));
+    }
+}
+
+#[cfg(test)]
+mod stat_ranking_tests {
+    use super::pct_change;
+
+    #[test]
+    fn pct_change_rises() {
+        assert_eq!(pct_change(150, 100), 50.0);
+    }
+
+    #[test]
+    fn pct_change_falls() {
+        assert_eq!(pct_change(50, 100), -50.0);
+    }
+
+    #[test]
+    fn pct_change_previous_zero_is_zero() {
+        assert_eq!(pct_change(100, 0), 0.0);
+    }
+
+    #[test]
+    fn pct_change_equal_is_zero() {
+        assert_eq!(pct_change(100, 100), 0.0);
+    }
+
+    #[test]
+    fn pct_change_rounds_to_one_decimal() {
+        // 100 -> 33 = -67% -> -67.0
+        assert_eq!(pct_change(33, 100), -67.0);
+        // 10 -> 33 = 230% -> 230.0
+        assert_eq!(pct_change(33, 10), 230.0);
+        // 7 -> 2 = -71.428...% -> -71.4（舍入一例）
+        assert_eq!(pct_change(2, 7), -71.4);
     }
 }

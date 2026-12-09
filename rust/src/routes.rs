@@ -18,6 +18,12 @@ use tower_http::trace::TraceLayer;
 use crate::api::{admin, admin_content, admin_user, auth, guest, order, server, subscribe, user};
 use crate::state::SharedState;
 
+/// 生产环境判定：与 `Config::from_env` 对 `FBOARD_ENV` 的归一口径一致（trim + 小写），
+/// 且与 `validate_production` 的 eq_ignore_ascii_case 对齐。
+fn is_production_env(env: &str) -> bool {
+    env.trim().eq_ignore_ascii_case("production")
+}
+
 pub fn build(state: SharedState) -> Router {
     let secure_path = state.secure_path();
     let subscribe_path = state.subscribe_path();
@@ -271,6 +277,14 @@ pub fn build(state: SharedState) -> Router {
             HeaderValue::from_static("DENY"),
         ))
         .layer(TraceLayer::new_for_http());
+
+    // HSTS 仅生产环境输出：build 时按 state.cfg.env 定格（与 W18 的 FBOARD_ENV 口径一致）。
+    if is_production_env(&state.cfg.env) {
+        app = app.layer(SetResponseHeaderLayer::overriding(
+            HeaderName::from_static("strict-transport-security"),
+            HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+        ));
+    }
 
     // CORS 仅在显式配置 origins 时启用；为空时不加任何 CORS 层（禁止 Allow-Origin: *）。
     if !state.cfg.cors_origins.is_empty() {
@@ -1000,6 +1014,15 @@ fn classify_machines(last_seen: &[Option<i64>], now_ts: i64) -> (i64, i64) {
     (recent, last_seen.len() as i64 - recent)
 }
 
+/// 常量时间字节比较：长度不同预置 diff，异长也走完 max(len) 循环，不短路泄露长度外信息。
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff: u8 = u8::from(a.len() != b.len());
+    for i in 0..a.len().max(b.len()) {
+        diff |= a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0);
+    }
+    diff == 0
+}
+
 async fn metrics(State(state): State<SharedState>, headers: HeaderMap) -> Response {
     // 警告：未配置 metrics_token 时 /metrics 无鉴权公开暴露，生产环境应配置 token
     // 并仅通过内网/反向代理限制访问。
@@ -1008,11 +1031,11 @@ async fn metrics(State(state): State<SharedState>, headers: HeaderMap) -> Respon
             .get(axum::http::header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.strip_prefix("Bearer "))
-            .is_some_and(|candidate| candidate == token);
+            .is_some_and(|candidate| ct_eq(candidate.as_bytes(), token.as_bytes()));
         let header_ok = headers
             .get("x-metrics-token")
             .and_then(|value| value.to_str().ok())
-            .is_some_and(|candidate| candidate == token);
+            .is_some_and(|candidate| ct_eq(candidate.as_bytes(), token.as_bytes()));
         if !bearer_ok && !header_ok {
             return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
         }
@@ -1064,7 +1087,7 @@ fboard_redis_enabled {}\n",
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_machines, is_machine_recent};
+    use super::{classify_machines, ct_eq, is_machine_recent, is_production_env};
 
     const NOW: i64 = 1_700_000_000;
 
@@ -1147,5 +1170,38 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn ct_eq_equal_and_empty() {
+        assert!(ct_eq(b"secret-token", b"secret-token"));
+        assert!(ct_eq(b"", b""));
+        assert!(ct_eq(b"x", b"x"));
+    }
+
+    #[test]
+    fn ct_eq_unequal_same_length() {
+        assert!(!ct_eq(b"secret-token", b"secret-tokeX"));
+        assert!(!ct_eq(b"a", b"b"));
+    }
+
+    #[test]
+    fn ct_eq_different_lengths() {
+        assert!(!ct_eq(b"secret", b"secret-token"));
+        assert!(!ct_eq(b"secret-token", b"secret"));
+        assert!(!ct_eq(b"", b"x"));
+        assert!(!ct_eq(b"x", b""));
+        // 前缀相等但长度不同也必须 false
+        assert!(!ct_eq(b"abc", b"abcd"));
+    }
+
+    #[test]
+    fn production_env_only_matches_production() {
+        assert!(is_production_env("production"));
+        assert!(is_production_env("Production"));
+        assert!(is_production_env(" PRODUCTION "));
+        assert!(!is_production_env("development"));
+        assert!(!is_production_env("prod"));
+        assert!(!is_production_env(""));
     }
 }

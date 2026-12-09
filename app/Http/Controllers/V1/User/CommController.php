@@ -12,6 +12,18 @@ class CommController extends Controller
 {
     public function config()
     {
+        // 充值上下限单位为分，按 BalanceDepositController::create 的钳制口径下发，避免展示与校验不一致
+        $depositMinAmount = max(1, (int) admin_setting('deposit_min_amount', 100));
+        $depositMaxAmount = max($depositMinAmount, (int) admin_setting('deposit_max_amount', 999999900));
+        // 赠送阶梯为「门槛元:赠送元」字符串数组（元口径），空/非数组时回退历史拼写 key，与 OrderService::calculateDepositBonus 一致
+        $depositBonus = admin_setting('deposit_bonus', []);
+        if (!is_array($depositBonus) || empty($depositBonus)) {
+            $depositBonus = admin_setting('deposit_bounus', []);
+        }
+        if (!is_array($depositBonus)) {
+            $depositBonus = [];
+        }
+
         $data = [
             'is_telegram' => (int)admin_setting('telegram_bot_enable', 0),
             'telegram_discuss_link' => admin_setting('telegram_discuss_link'),
@@ -25,9 +37,9 @@ class CommController extends Controller
             'commission_distribution_l2' => admin_setting('commission_distribution_l2'),
             'commission_distribution_l3' => admin_setting('commission_distribution_l3'),
             'deposit_enable' => (int) admin_setting('deposit_enable', 1),
-            'deposit_min_amount' => (int) admin_setting('deposit_min_amount', 100),
-            'deposit_max_amount' => (int) admin_setting('deposit_max_amount', 999999900),
-            'deposit_bonus' => admin_setting('deposit_bonus', admin_setting('deposit_bounus', [])),
+            'deposit_min_amount' => $depositMinAmount,
+            'deposit_max_amount' => $depositMaxAmount,
+            'deposit_bonus' => $depositBonus,
         ];
         return $this->success($data);
     }

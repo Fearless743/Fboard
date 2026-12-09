@@ -1,6 +1,5 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use base64::Engine;
 use rand::distributions::Alphanumeric;
 use rand::Rng;
 use sha2::{Digest, Sha256};
@@ -12,13 +11,6 @@ pub fn now() -> i64 {
         .unwrap_or(0)
 }
 
-pub fn now_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
-
 pub fn random_chars(len: usize) -> String {
     rand::thread_rng()
         .sample_iter(&Alphanumeric)
@@ -27,7 +19,7 @@ pub fn random_chars(len: usize) -> String {
         .collect()
 }
 
-pub fn random_hex(len: usize) -> String {
+fn random_hex(len: usize) -> String {
     let mut rng = rand::thread_rng();
     let mut out = String::with_capacity(len);
     for _ in 0..len {
@@ -63,14 +55,6 @@ pub fn sha256_hex(input: &str) -> String {
 
 pub fn md5_hex(input: &str) -> String {
     format!("{:x}", md5::compute(input.as_bytes()))
-}
-
-pub fn base64_std(data: &str) -> String {
-    base64::engine::general_purpose::STANDARD.encode(data.as_bytes())
-}
-
-pub fn base64_url_safe(data: &str) -> String {
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data.as_bytes())
 }
 
 /// Verify a password against the formats supported by the legacy panel.
@@ -185,18 +169,6 @@ pub fn current_rate(rate: f64, enabled: bool, ranges: &serde_json::Value) -> f64
         }
     }
     rate
-}
-
-pub fn json_from_str<T: serde::de::DeserializeOwned + Default>(value: Option<&str>) -> T {
-    value
-        .and_then(|v| serde_json::from_str(v).ok())
-        .unwrap_or_default()
-}
-
-pub fn json_value(value: Option<&str>) -> serde_json::Value {
-    value
-        .and_then(|v| serde_json::from_str(v).ok())
-        .unwrap_or(serde_json::Value::Null)
 }
 
 /// SQL LIKE pattern escaping.

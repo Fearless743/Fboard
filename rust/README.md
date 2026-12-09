@@ -208,17 +208,11 @@ docker compose -f rust/docker-compose.example.yml run --rm fboard migrate
 
 ### 1. 前置：备份与维护窗
 
-先做一份可回滚的库备份（回滚点），并在低峰维护窗内停掉旧面板写入（停旧服务或打开维护页），等在途支付回调落库后再切流。外部库直连与 compose 内库二选一执行：
+先从旧的外部 Laravel 库做一份可回滚备份（回滚点），并在低峰维护窗内停掉旧面板写入（停旧服务或打开维护页），等在途支付回调落库后再切流。注意这一步只能导旧外部库——compose 自带 MariaDB 此时还是空库，导它没有回滚价值（其日常备份见第 7 节，上线后再做）：
 
 ```bash
-# 外部 MariaDB（宿主机能直连 3306 时）
+# 旧外部 MariaDB（宿主机能直连 3306 时）；两种拓扑都由此文件导入/恢复
 mysqldump -h 127.0.0.1 -P 3306 -u fboard -p --single-transaction --routines --triggers fboard \
-  > "fboard-pre-rust-$(date +%Y%m%d%H%M%S).sql"
-
-# compose 自带 MariaDB（未发布 3306 端口，只能进容器 dumps）
-docker compose -f rust/docker-compose.example.yml up -d mariadb
-docker compose -f rust/docker-compose.example.yml exec -T mariadb \
-  mysqldump -u root -p"$MARIADB_ROOT_PASSWORD" --single-transaction --routines --triggers fboard \
   > "fboard-pre-rust-$(date +%Y%m%d%H%M%S).sql"
 ```
 
@@ -247,13 +241,14 @@ cp rust/.env.example rust/.env   # 然后按第 2 节填必填项
 # compose 示例把 DB_HOST 写死为自带 mariadb 服务、DB_DATABASE 写死为 fboard：
 # 先把示例复制为自己的 compose 文件，删掉 mariadb 服务及 fboard 的 depends_on，
 # 并把 DB_HOST/DB_PORT/DB_DATABASE 改成现有库地址后，再用该文件启动：
-cp rust/docker-compose.example.yml docker-compose.yml   # 改 DB_HOST 等后用 -f docker-compose.yml
-docker compose -f docker-compose.yml config   # 先校验必填变量
-docker compose -f docker-compose.yml up -d --build
+cp rust/docker-compose.example.yml rust/docker-compose.yml   # 改 DB_HOST 等后用 -f rust/docker-compose.yml
+docker compose -f rust/docker-compose.yml config   # 先校验必填变量
+docker compose -f rust/docker-compose.yml up -d --build
 
 # 路径 A2：compose 自带 MariaDB——先导入旧库 dump，再启动（空库直接 up 不会有旧数据）
+set -a && . ./rust/.env && set +a   # 让下面 exec 的 $MARIADB_ROOT_PASSWORD 有值
 docker compose -f rust/docker-compose.example.yml config
-docker compose -f rust/docker-compose.example.yml up -d mariadb
+docker compose -f rust/docker-compose.example.yml up -d --wait mariadb
 docker compose -f rust/docker-compose.example.yml exec -T mariadb \
   mysql -u root -p"$MARIADB_ROOT_PASSWORD" fboard < fboard-pre-rust-YYYYMMDDHHMMSS.sql
 docker compose -f rust/docker-compose.example.yml up -d --build
@@ -326,15 +321,21 @@ server {
 docker tag <旧Laravel镜像>:<标签> <旧Laravel镜像>:pre-rust-$(date +%Y%m%d%H%M%S)
 ```
 
-此后 Rust 升级场景的回滚另行处理：先构建新镜像，成功后再把上一版本 Rust 镜像留标（如 `docker tag fboard-rs:local fboard-rs:pre-upgrade-$(date +%Y%m%d%H%M%S)`），不要在首次部署、镜像尚不存在时对新镜像打“旧镜像”标签。
+此后 Rust 升级场景的回滚另行处理，且必须在构建**前**留标：构建沿用 `fboard-rs:local` 标签会覆盖旧镜像，先构建再留标已来不及。构建前先对当前 `fboard-rs:local` 打 `pre-upgrade-<时间戳>` 标签再构建；或给新镜像用新标签构建验证，验证通过后再更新 `:local`。不要在首次部署、镜像尚不存在时对新镜像打“旧镜像”标签：
 
-回滚步骤：停 Rust 核心 → 用备份恢复数据库（切流后 Rust 期间的新写入会丢失，先导出确认）→ 反代 upstream 指回旧面板 → 验证旧面板可用。恢复命令按拓扑二选一（外部库直连 / compose 内库）：
+```bash
+docker tag fboard-rs:local fboard-rs:pre-upgrade-$(date +%Y%m%d%H%M%S)   # 构建前，必须在新镜像覆盖 :local 之前执行
+docker compose -f rust/docker-compose.example.yml build fboard          # 之后再构建，:local 更新为新版本
+```
+
+回滚步骤：停 Rust 核心 → 用备份恢复数据库（切流后 Rust 期间的新写入会丢失，先导出确认）→ 反代 upstream 指回旧面板 → 验证旧面板可用。恢复命令按拓扑二选一（外部库直连 / compose 内库）；路径 A1 的自定义 compose 把下面所有 `-f rust/docker-compose.example.yml` 替换为 `-f rust/docker-compose.yml`：
 
 ```bash
 docker compose -f rust/docker-compose.example.yml stop fboard
 # 外部 MariaDB：
 mysql -h 127.0.0.1 -P 3306 -u root -p fboard < fboard-pre-rust-YYYYMMDDHHMMSS.sql
 # compose 自带 MariaDB：
+set -a && . ./rust/.env && set +a
 docker compose -f rust/docker-compose.example.yml exec -T mariadb \
   mysql -u root -p"$MARIADB_ROOT_PASSWORD" fboard < fboard-pre-rust-YYYYMMDDHHMMSS.sql
 ```
@@ -352,7 +353,16 @@ curl -fsS http://127.0.0.1:7001/version
 curl -fsS http://127.0.0.1:7001/metrics -H "Authorization: Bearer $FBOARD_METRICS_TOKEN"
 ```
 
-日志级别由 `FBOARD_LOG` 控制（默认 `info`）。进程响应 SIGTERM/Ctrl-C 优雅停机（排空在途请求），用 compose 时执行 `docker compose -f rust/docker-compose.example.yml stop` 即可。备份建议：至少每日一份全量（第 1 节命令）+ 每次升级/迁移前一份，保留最近 7 份以上并定期验证可恢复。
+日志级别由 `FBOARD_LOG` 控制（默认 `info`）。进程响应 SIGTERM/Ctrl-C 优雅停机（排空在途请求），用 compose 时执行 `docker compose -f rust/docker-compose.example.yml stop` 即可（路径 A1 改用 `-f rust/docker-compose.yml`）。
+
+备份建议：至少每日一份全量 + 每次升级/迁移前一份，保留最近 7 份以上并定期验证可恢复。外部库用第 1 节的 `mysqldump` 命令；上线后 compose 自带 MariaDB 的日常备份（未发布 3306 端口，只能进容器导出）为：
+
+```bash
+set -a && . ./rust/.env && set +a
+docker compose -f rust/docker-compose.example.yml exec -T mariadb \
+  mysqldump -u root -p"$MARIADB_ROOT_PASSWORD" --single-transaction --routines --triggers fboard \
+  > "fboard-backup-$(date +%Y%m%d%H%M%S).sql"
+```
 
 ### 8. 已知限制清单
 

@@ -93,7 +93,11 @@ const CRITICAL_COLUMNS: &[(&str, &[&str])] = &[
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PreflightReport { pub drift: Vec<String>, pub pending: Vec<String>, pub missing_columns: Vec<String> }
+pub struct PreflightReport {
+    pub drift: Vec<String>,
+    pub pending: Vec<String>,
+    pub missing_columns: Vec<String>,
+}
 
 impl PreflightReport {
     pub fn is_clean(&self) -> bool {
@@ -112,7 +116,10 @@ impl PreflightReport {
             parts.push(format!("pending: {}", self.pending.join(",")));
         }
         if !self.missing_columns.is_empty() {
-            parts.push(format!("missing_columns: {}", self.missing_columns.join(",")));
+            parts.push(format!(
+                "missing_columns: {}",
+                self.missing_columns.join(",")
+            ));
         }
         parts.join("; ")
     }
@@ -160,7 +167,10 @@ fn missing_columns<'a>(expected: &[&'a str], actual: &[String]) -> Vec<&'a str> 
 /// Classify expected (version, current checksum) against stored ledger rows:
 /// (drift, pending) versions, in expected order. Empty `stored` (incl. the
 /// ledger table being absent) means every version is pending.
-fn classify_ledger(expected: &[(&str, &str)], stored: &[(&str, &str)]) -> (Vec<String>, Vec<String>) {
+fn classify_ledger(
+    expected: &[(&str, &str)],
+    stored: &[(&str, &str)],
+) -> (Vec<String>, Vec<String>) {
     let mut drift = Vec::new();
     let mut pending = Vec::new();
     for (version, current) in expected {
@@ -271,7 +281,10 @@ async fn ledger_classification(pool: &MySqlPool) -> anyhow::Result<(Vec<String>,
         .map(|m| (m.version, checksum(m.up)))
         .collect();
     let expected_refs: Vec<(&str, &str)> = expected.iter().map(|(v, c)| (*v, c.as_str())).collect();
-    let stored_refs: Vec<(&str, &str)> = stored.iter().map(|(v, c)| (v.as_str(), c.as_str())).collect();
+    let stored_refs: Vec<(&str, &str)> = stored
+        .iter()
+        .map(|(v, c)| (v.as_str(), c.as_str()))
+        .collect();
     Ok(classify_ledger(&expected_refs, &stored_refs))
 }
 
@@ -282,7 +295,10 @@ pub async fn migration_state(pool: &MySqlPool) -> anyhow::Result<PreflightReport
     let mut missing = Vec::new();
     for (table, expected) in CRITICAL_COLUMNS {
         let actual = actual_columns(pool, table).await?;
-        missing.extend(format_missing_columns(table, &missing_columns(expected, &actual)));
+        missing.extend(format_missing_columns(
+            table,
+            &missing_columns(expected, &actual),
+        ));
     }
     Ok(PreflightReport {
         drift,
@@ -449,7 +465,11 @@ mod tests {
     #[test]
     fn classify_ledger_splits_applied_drift_pending() {
         let expected = vec![("001_schema", "aaa"), ("002_x", "bbb"), ("003_y", "ccc")];
-        let stored = vec![("001_schema", "aaa"), ("002_x", "deadbeef"), ("999_unknown", "zzz")];
+        let stored = vec![
+            ("001_schema", "aaa"),
+            ("002_x", "deadbeef"),
+            ("999_unknown", "zzz"),
+        ];
         let (drift, pending) = classify_ledger(&expected, &stored);
         assert_eq!(drift, vec!["002_x"]);
         assert_eq!(pending, vec!["003_y"]);
@@ -494,7 +514,11 @@ mod tests {
             },
         ] {
             assert!(!report.is_clean());
-            assert!(report.summary().starts_with("not clean"), "{}", report.summary());
+            assert!(
+                report.summary().starts_with("not clean"),
+                "{}",
+                report.summary()
+            );
         }
     }
 

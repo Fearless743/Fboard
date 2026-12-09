@@ -132,10 +132,17 @@ class Plugin extends AbstractPlugin implements PaymentInterface
             return false;
         }
 
-        // 不校验回调金额，也不返回 paid_amount（避免控制器按订单应付拦截）
+        // money 为元且在签名覆盖范围内；缺失/非数值/负数时 fail-closed，
+        // 合法时换算为分（整数）返回 paid_amount，供控制器与订单应付比对
+        $money = $params['money'] ?? null;
+        if (!is_numeric($money) || (float) $money < 0 || !is_finite((float) $money)) {
+            return false;
+        }
+
         return [
             'trade_no' => (string) $outTradeNo,
             'callback_no' => (string) $callbackNo,
+            'paid_amount' => (int) round(((float) $money) * 100),
         ];
     }
 }

@@ -15,6 +15,8 @@
 # 管理后台 SPA 可选：先构建 Fboard admin 生成 public/assets/admin 再构建本镜像。
 
 FROM docker.io/library/rust:1-bookworm AS builder
+ARG GIT_SHA=unknown
+ENV FBOARD_GIT_SHA=$GIT_SHA
 WORKDIR /app
 
 COPY rust/Cargo.toml rust/Cargo.lock ./rust/

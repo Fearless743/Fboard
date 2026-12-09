@@ -159,6 +159,12 @@ class OrderService
                 if ($credit <= 0) {
                     throw new \RuntimeException('充值金额无效');
                 }
+                // users.balance 为 INT(int32)，入账前以锁后行余额预检上限：
+                // 超限直接抛错回滚（fail-closed，不截断、不部分入账），订单留 PROCESSING 待人工处理，
+                // 而非在非严格模式下静默截断丢钱或写成负数溢出值。
+                if ((int) $this->user->balance + $credit > 2147483647) {
+                    throw new \RuntimeException('充值入账余额超出上限');
+                }
                 $this->user->balance = (int) $this->user->balance + $credit;
             } else {
                 $plan = Plan::find($order->plan_id);
@@ -473,6 +479,20 @@ class OrderService
                         : 'invalid';
                 }
 
+                // 跨订单查重只拒新写入：放在 status 幂等分支之后，已 PROCESSING/COMPLETED 的
+                // 同单重放走 'already' 提前返回不受影响，历史存量重复 callback_no 的订单
+                // 同样不回溯失败；只有 PENDING 首次领取（即将新写 callback_no）时才查他单占用。
+                // 历史重复值（如旧 manual_operation）由 R14 迁移去重、R10 起手动写入
+                // manual:{admin_id}:{trade_no} 天然唯一；本检查对任何非空值无差别生效，
+                // 并发双写另由 callback_no 唯一索引兜底。
+                if ($callbackNo !== '' && Order::query()
+                    ->where('callback_no', $callbackNo)
+                    ->whereKeyNot($order->id)
+                    ->lockForUpdate()
+                    ->exists()) {
+                    return 'duplicate';
+                }
+
                 HookManager::call('order.paid.before', $order);
 
                 $order->status = Order::STATUS_PROCESSING;
@@ -493,6 +513,14 @@ class OrderService
             Log::warning('payment notify: paid() on non-payable order status', [
                 'trade_no' => $this->order->trade_no,
                 'status' => (int) $this->order->status,
+                'callback_no' => $callbackNo,
+            ]);
+            return false;
+        }
+        if ($claimed === 'duplicate') {
+            Log::warning('payment notify: duplicate callback_no bound to another order', [
+                'trade_no' => $this->order->trade_no,
+                'order_id' => $this->order->id,
                 'callback_no' => $callbackNo,
             ]);
             return false;

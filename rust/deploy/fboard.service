@@ -1,0 +1,49 @@
+# Fboard 裸机部署（systemd 生产单元，与 docker-compose 路径并列）
+#
+# 部署步骤概要：
+#   1. 建系统用户与目录：
+#        useradd --system --create-home --home-dir /opt/fboard fboard
+#        mkdir -p /opt/fboard/plugins /opt/fboard/storage/app
+#   2. 放二进制：cargo build --release 后将 rust/target/release/fboard
+#      拷到 /opt/fboard/fboard 并 chmod +x
+#   3. 放静态资源：仓库根 resources/ 与 public/ 拷到 /opt/fboard/ 下
+#      （结构 /opt/fboard/resources、/opt/fboard/public/assets/admin）
+#   4. 装 env：cp rust/.env.example /opt/fboard/rust/.env 后填真实值
+#      （DB_PASSWORD / APP_KEY / REDIS_PASSWORD 等，见模板内注释）
+#   5. 首次建表：先以同二进制跑 migrate（见下方 ExecStart 注释），再启服务
+#   6. 安装单元并启停：
+#        cp rust/deploy/fboard.service /etc/systemd/system/
+#        systemctl daemon-reload
+#        systemctl enable --now fboard
+
+[Unit]
+Description=Fboard Rust Panel
+# 数据库/Redis 单元名随发行版不同（如 mariadb.service vs mysql.service、
+# redis.service vs redis-server.service），按实际安装的单元名改名
+After=network-online.target mariadb.service redis.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=fboard
+# 进程内相对路径 plugins/resources/storage 以此为根，不可改错
+WorkingDirectory=/opt/fboard
+EnvironmentFile=-/opt/fboard/rust/.env
+# 首次部署先以同二进制跑迁移建表：/opt/fboard/fboard migrate，再启动 serve
+ExecStart=/opt/fboard/fboard serve
+Restart=on-failure
+RestartSec=5
+# 呼应优雅停机：main 以 SIGTERM 触发 graceful shutdown，给收尾留足时间
+TimeoutStopSec=30
+LimitNOFILE=65535
+
+# 安全加固
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+# 与 Dockerfile/compose 的可写目录对应：plugins 与 storage 卷
+ReadWritePaths=/opt/fboard/plugins /opt/fboard/storage/app
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

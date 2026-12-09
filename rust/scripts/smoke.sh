@@ -25,6 +25,33 @@ curl -fsS "$BASE/healthz" >/dev/null
 say "readyz"
 curl -fsS "$BASE/readyz" >/dev/null
 
+say "security headers"
+# routes.rs registers SetResponseHeaderLayer (CSP / X-Content-Type-Options /
+# X-Frame-Options) over all routes incl. /healthz; missing any header fails.
+HEADERS=$(curl -fsS -D - -o /dev/null "$BASE/healthz")
+for hdr in content-security-policy x-content-type-options x-frame-options; do
+  if ! printf '%s\n' "$HEADERS" | grep -qi "^$hdr:"; then
+    echo "FAIL: missing security header: $hdr" >&2
+    exit 1
+  fi
+done
+
+say "413 body-limit probe"
+# No credentials needed: routes.rs DefaultBodyLimit::max(state.cfg.body_limit_bytes)
+# (default 2MiB, FBOARD_BODY_LIMIT_BYTES in config.rs) rejects oversized bodies
+# in the middleware stack before the login handler runs.
+BODY_LIMIT="${FBOARD_BODY_LIMIT_BYTES:-2097152}"
+TMP_BODY=$(mktemp)
+trap 'rm -f "$TMP_BODY"' EXIT
+BODY_LIMIT="$BODY_LIMIT" python3 -c 'import json,os,sys; lim=int(os.environ["BODY_LIMIT"]); sys.stdout.write(json.dumps({"email":"probe@example.com","password":"probe","pad":"x"*(lim+1024)}))' > "$TMP_BODY"
+CODE=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$BASE/api/v1/passport/auth/login" \
+  -H 'Content-Type: application/json' \
+  --data-binary @"$TMP_BODY")
+if [ "$CODE" != "413" ]; then
+  echo "FAIL: oversized login body expected 413, got $CODE" >&2
+  exit 1
+fi
+
 say "version"
 curl -fsS "$BASE/version" | FBOARD_EXPECT_GIT_SHA="${FBOARD_EXPECT_GIT_SHA:-}" python3 -c 'import sys,os,json; d=json.load(sys.stdin); assert "version" in d, "missing version field"; assert "git_sha" in d, "missing git_sha field"; exp=os.environ.get("FBOARD_EXPECT_GIT_SHA",""); assert not exp or d["git_sha"]==exp, "git_sha mismatch: got %r want %r" % (d["git_sha"], exp); print(d["version"])'
 
@@ -90,7 +117,12 @@ for path in \
   "/api/v2/admin/plugin/getPlugins" \
   "/api/v2/admin/stat/getStats"; do
   printf '%-52s ' "$path"
-  curl -fsS "$BASE$path" -H "Authorization: $AUTH" >/dev/null && echo OK || echo FAIL
+  if curl -fsS "$BASE$path" -H "Authorization: $AUTH" >/dev/null; then
+    echo OK
+  else
+    echo "FAIL $path" >&2
+    exit 1
+  fi
 done
 
 say "done"

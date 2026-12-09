@@ -116,17 +116,15 @@ fn verify_notify(config: &Value, params: &HashMap<String, Value>) -> Option<Valu
             return None;
         }
     }
+    let amount: i64 = params
+        .get("total_amount")
+        .and_then(|v| v.as_str())
+        .and_then(|v| v.parse::<i64>().ok())?;
     let mut result = json!({
         "trade_no": params.get("out_trade_no")?.as_str()?,
         "callback_no": params.get("trade_no").and_then(|v| v.as_str()).unwrap_or(""),
+        "paid_amount": amount,
     });
-    if let Some(amount) = params
-        .get("total_amount")
-        .and_then(|v| v.as_str())
-        .and_then(|v| v.parse::<i64>().ok())
-    {
-        result["paid_amount"] = json!(amount);
-    }
     Some(result)
 }
 
@@ -202,6 +200,44 @@ mod tests {
         assert_eq!(result["trade_no"], "T1");
         assert_eq!(result["paid_amount"], 1000);
         params.insert("sign".into(), json!("bad"));
+        assert!(verify_notify(&config, &params).is_none());
+    }
+
+    fn signed_params(pairs: &[(&str, &str)]) -> HashMap<String, Value> {
+        let mut params: HashMap<String, Value> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), json!(v)))
+            .collect();
+        let mut entries: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let sign = crate::util::md5_hex(&format!("{}{}", form_query(&entries), "secret"));
+        params.insert("sign".into(), json!(sign));
+        params
+    }
+
+    #[test]
+    fn rejects_missing_total_amount() {
+        let config = json!({"mgate_app_secret": "secret"});
+        let params = signed_params(&[
+            ("out_trade_no", "T1"),
+            ("trade_no", "C1"),
+            ("status", "paid"),
+        ]);
+        assert!(verify_notify(&config, &params).is_none());
+    }
+
+    #[test]
+    fn rejects_non_numeric_total_amount() {
+        let config = json!({"mgate_app_secret": "secret"});
+        let params = signed_params(&[
+            ("out_trade_no", "T1"),
+            ("trade_no", "C1"),
+            ("total_amount", "abc"),
+            ("status", "paid"),
+        ]);
         assert!(verify_notify(&config, &params).is_none());
     }
 }

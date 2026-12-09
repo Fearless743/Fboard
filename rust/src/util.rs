@@ -7,8 +7,7 @@ use sha2::{Digest, Sha256};
 pub fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 pub fn random_chars(len: usize) -> String {
@@ -20,10 +19,11 @@ pub fn random_chars(len: usize) -> String {
 }
 
 fn random_hex(len: usize) -> String {
+    use std::fmt::Write as _;
     let mut rng = rand::thread_rng();
     let mut out = String::with_capacity(len);
     for _ in 0..len {
-        out.push_str(&format!("{:x}", rng.gen_range(0..16u8)));
+        let _ = write!(out, "{:x}", rng.gen_range(0..16u8));
     }
     out
 }
@@ -70,7 +70,7 @@ pub fn verify_password(algo: Option<&str>, salt: Option<&str>, password: &str, h
 
 pub fn hash_password(password: &str) -> String {
     // bcrypt default cost matches PHP's PASSWORD_DEFAULT (10).
-    bcrypt::hash(password, 10).unwrap_or_else(|_| String::new())
+    bcrypt::hash(password, 10).unwrap_or_default()
 }
 
 /// Human readable traffic, matching `Helper::trafficConvert`.
@@ -159,10 +159,7 @@ pub fn current_rate(rate: f64, enabled: bool, ranges: &serde_json::Value) -> f64
         for range in arr {
             let start = range.get("start").and_then(|v| v.as_str()).unwrap_or("");
             let end = range.get("end").and_then(|v| v.as_str()).unwrap_or("");
-            if !start.is_empty()
-                && !end.is_empty()
-                && now >= start.to_string()
-                && now <= end.to_string()
+            if !start.is_empty() && !end.is_empty() && now.as_str() >= start && now.as_str() <= end
             {
                 return range.get("rate").and_then(|v| v.as_f64()).unwrap_or(rate);
             }
@@ -198,7 +195,12 @@ mod tests {
 
     #[test]
     fn legacy_password_formats() {
-        assert!(verify_password(Some("md5"), None, "secret", &md5_hex("secret")));
+        assert!(verify_password(
+            Some("md5"),
+            None,
+            "secret",
+            &md5_hex("secret")
+        ));
         assert!(verify_password(
             Some("md5salt"),
             Some("pepper"),

@@ -30,32 +30,16 @@ return new class extends Migration
     }
 
     /**
-     * 局限：up 已删除旧键行，并覆盖/钳制了 min/max 的原始非法值，脏数据本身已丢失，无法真正还原。
-     * 这里仅回滚「旧键值复制到 deposit_bonus」一种情形：旧键缺失时把现行 deposit_bonus
-     * 搬回旧键并删除新键。若 up 时两键本就并存（新键为准删旧键），down 同样会搬回新键值，
-     * 不能还原旧键原值，该场景请依赖备份而非 down。min/max 的归一与钳制结果保留不动。
+     * 不可逆（刻意 no-op）：up 已删除旧键行，并覆盖/钳制了 min/max 的原始非法值，脏数据本身已丢失。
+     * deposit_bonus 的来源（up 由旧键复制生成 vs up 前本就存在的合法新键存量）在数据中无任何标记，
+     * down 无法证明来源；无标记时搬移或删除新键可能销毁合法的既有配置，故不做任何搬移。
+     * 需要回滚到迁移前状态时请从备份恢复 v2_settings 相关行，或按备份手工重建旧键。
      */
     public function down(): void
     {
         if (!Schema::hasTable(self::TABLE)) {
             return;
         }
-
-        $new = DB::table(self::TABLE)->where('name', self::NEW_KEY)->first();
-        $oldExists = DB::table(self::TABLE)->where('name', self::OLD_KEY)->exists();
-
-        if ($new !== null && !$oldExists) {
-            $now = now()->toDateTimeString();
-            DB::table(self::TABLE)->insert([
-                'name' => self::OLD_KEY,
-                'value' => $new->value,
-                'created_at' => $now,
-                'updated_at' => $now,
-            ]);
-            DB::table(self::TABLE)->where('name', self::NEW_KEY)->delete();
-        }
-
-        $this->flushSettingCache();
     }
 
     private function normalizeDepositBonus(): void

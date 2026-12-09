@@ -12,6 +12,71 @@ use crate::response::{ok, paginate, str_field};
 use crate::state::{AdminUser, SharedState};
 use crate::util;
 
+// sqlx 查询的行元组别名（消除 clippy::type_complexity，字段顺序与 SELECT 列序一一对应）。
+type NoticeRow = (
+    i64,
+    Option<i64>,
+    String,
+    String,
+    i64,
+    Option<String>,
+    Option<String>,
+    i64,
+    i64,
+);
+type TicketRow = (i64, i64, String, i64, i64, i64, Option<i64>, i64, i64);
+type TicketMessageRow = (i64, i64, String, i64, Option<i64>, Option<i64>, i64);
+type CouponRow = (
+    i64,
+    String,
+    String,
+    i64,
+    i64,
+    i64,
+    Option<i64>,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    i64,
+    i64,
+    i64,
+    i64,
+);
+type KnowledgeRow = (
+    i64,
+    String,
+    String,
+    String,
+    String,
+    Option<i64>,
+    i64,
+    i64,
+    i64,
+);
+type WithdrawalRow = (
+    i64,
+    i64,
+    String,
+    String,
+    i64,
+    i64,
+    Option<String>,
+    Option<i64>,
+    i64,
+    i64,
+);
+type AuditLogRow = (
+    i64,
+    i64,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    i64,
+);
+type TrafficResetLogRow = (i64, i64, String, i64, i64, i64, i64, String);
+
 // ---------------------------------------------------------------------------
 // Notices
 // ---------------------------------------------------------------------------
@@ -34,7 +99,7 @@ pub async fn notices_fetch(
     let total: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM v2_notice")
         .fetch_one(&state.db)
         .await?;
-    let rows: Vec<(i64, Option<i64>, String, String, i64, Option<String>, Option<String>, i64, i64)> =
+    let rows: Vec<NoticeRow> =
         sqlx::query_as(
             "SELECT id, sort, title, content, `show`, img_url, tags, created_at, updated_at FROM v2_notice ORDER BY sort ASC, id DESC LIMIT ? OFFSET ?",
         )
@@ -66,7 +131,7 @@ pub async fn notice_detail(
         .get("id")
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(0);
-    let row: Option<(i64, Option<i64>, String, String, i64, Option<String>, Option<String>, i64, i64)> =
+    let row: Option<NoticeRow> =
         sqlx::query_as(
             "SELECT id, sort, title, content, `show`, img_url, tags, created_at, updated_at FROM v2_notice WHERE id = ?",
         )
@@ -186,7 +251,7 @@ pub async fn tickets_fetch(
 ) -> ApiResult<Response> {
     if let Some(id) = query.get("id") {
         let id: i64 = id.trim_start_matches("ticket_").parse().unwrap_or(0);
-        let ticket: Option<(i64, i64, String, i64, i64, i64, Option<i64>, i64, i64)> = sqlx::query_as(
+        let ticket: Option<TicketRow> = sqlx::query_as(
             "SELECT id, user_id, subject, level, status, reply_status, last_reply_user_id, created_at, updated_at FROM v2_ticket WHERE id = ?",
         )
         .bind(id)
@@ -197,7 +262,7 @@ pub async fn tickets_fetch(
         else {
             return Err(ApiError::not_found("工单不存在"));
         };
-        let messages: Vec<(i64, i64, String, i64, Option<i64>, Option<i64>, i64)> = sqlx::query_as(
+        let messages: Vec<TicketMessageRow> = sqlx::query_as(
             "SELECT id, user_id, message, is_bot, recalled_at, edited_at, created_at FROM v2_ticket_message WHERE ticket_id = ? ORDER BY id ASC",
         )
         .bind(id)
@@ -244,7 +309,7 @@ pub async fn tickets_fetch(
                 .await?
         }
     };
-    let rows: Vec<(i64, i64, String, i64, i64, i64, Option<i64>, i64, i64)> = match status {
+    let rows: Vec<TicketRow> = match status {
         Some(status) => sqlx::query_as(
             "SELECT id, user_id, subject, level, status, reply_status, last_reply_user_id, created_at, updated_at FROM v2_ticket WHERE status = ? ORDER BY updated_at DESC LIMIT ? OFFSET ?",
         )
@@ -405,25 +470,7 @@ pub async fn coupons_fetch(
         .unwrap_or(10)
         .max(1);
     let search = query.get("search").cloned().unwrap_or_default();
-    let (total, rows): (
-        i64,
-        Vec<(
-            i64,
-            String,
-            String,
-            i64,
-            i64,
-            i64,
-            Option<i64>,
-            Option<i64>,
-            Option<String>,
-            Option<String>,
-            i64,
-            i64,
-            i64,
-            i64,
-        )>,
-    ) = if search.is_empty() {
+    let (total, rows): (i64, Vec<CouponRow>) = if search.is_empty() {
         let total: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM v2_coupon")
             .fetch_one(&state.db)
             .await?;
@@ -631,7 +678,7 @@ pub async fn knowledge_fetch(
     let total: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM v2_knowledge")
         .fetch_one(&state.db)
         .await?;
-    let rows: Vec<(i64, String, String, String, String, Option<i64>, i64, i64, i64)> = sqlx::query_as(
+    let rows: Vec<KnowledgeRow> = sqlx::query_as(
         "SELECT id, language, category, title, body, sort, `show`, created_at, updated_at FROM v2_knowledge ORDER BY sort ASC, id DESC LIMIT ? OFFSET ?",
     )
     .bind(page_size)
@@ -1061,6 +1108,7 @@ pub async fn gift_code_toggle(
     Ok(ok(json!(true)))
 }
 
+#[allow(dead_code)] // 路由未接线前保留，routes.rs 仍指向 gift_code_toggle
 pub async fn gift_code_update(
     State(state): State<SharedState>,
     AdminUser(_admin): AdminUser,
@@ -1110,6 +1158,7 @@ pub async fn gift_code_update(
     Ok(ok(json!(true)))
 }
 
+#[allow(dead_code)] // 路由未接线前保留，routes.rs 仍指向 gift_code_toggle
 pub async fn gift_code_delete(
     State(state): State<SharedState>,
     AdminUser(_admin): AdminUser,
@@ -1330,7 +1379,7 @@ pub async fn withdrawals_fetch(
                 .await?
         }
     };
-    let rows: Vec<(i64, i64, String, String, i64, i64, Option<String>, Option<i64>, i64, i64)> = match status {
+    let rows: Vec<WithdrawalRow> = match status {
         Some(status) => sqlx::query_as(
             "SELECT id, user_id, withdraw_method, withdraw_account, amount, status, remark, operator_id, created_at, updated_at FROM v2_withdrawal WHERE status = ? ORDER BY id DESC LIMIT ? OFFSET ?",
         )
@@ -1854,6 +1903,7 @@ pub async fn stat_last_rank(
     Ok(ok(server_rank(&state, start_of_day(now), now + 1).await?))
 }
 
+#[allow(dead_code)] // 路由未接线前保留，routes.rs 仍指向 stat_last_rank
 pub async fn stat_yesterday_rank(
     State(state): State<SharedState>,
     AdminUser(_admin): AdminUser,
@@ -2014,7 +2064,7 @@ pub async fn system_audit_log(
         .fetch_one(&state.db)
         .await
         .unwrap_or((0,));
-    let rows: Vec<(i64, i64, String, String, String, Option<String>, Option<String>, i64)> =
+    let rows: Vec<AuditLogRow> =
         sqlx::query_as(
             "SELECT id, admin_id, action, method, uri, request_data, ip, created_at FROM v2_admin_audit_log ORDER BY id DESC LIMIT ? OFFSET ?",
         )
@@ -2057,7 +2107,7 @@ pub async fn traffic_reset_logs(
         .fetch_one(&state.db)
         .await
         .unwrap_or((0,));
-    let rows: Vec<(i64, i64, String, i64, i64, i64, i64, String)> = sqlx::query_as(
+    let rows: Vec<TrafficResetLogRow> = sqlx::query_as(
         "SELECT CAST(id AS SIGNED), user_id, reset_type, CAST(UNIX_TIMESTAMP(reset_time) AS SIGNED), old_upload, old_download, old_total, trigger_source FROM v2_traffic_reset_logs ORDER BY id DESC LIMIT ? OFFSET ?",
     )
     .bind(page_size)
@@ -2557,7 +2607,7 @@ fn existing_ancestor_within(dest: &Path, dest_canon: &Path, target: &Path) -> bo
     }
 }
 
-fn extract_zip(path: &PathBuf, dest: &PathBuf) -> anyhow::Result<()> {
+fn extract_zip(path: &Path, dest: &Path) -> anyhow::Result<()> {
     extract_zip_with_limits(path, dest, EXTRACT_ENTRY_MAX_BYTES, EXTRACT_TOTAL_MAX_BYTES)
 }
 

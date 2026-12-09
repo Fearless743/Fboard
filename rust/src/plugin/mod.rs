@@ -154,12 +154,24 @@ impl PluginRegistry {
                 }
             })
             .collect();
-        *self.lua.write().unwrap() = loaded;
+        *self.lua.write().unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "PluginRegistry lua RwLock poisoned; recovering");
+            e.into_inner()
+        }) = loaded;
     }
 
     pub fn all(&self) -> Vec<Arc<dyn NativePlugin>> {
         let mut out = self.builtin.clone();
-        out.extend(self.lua.read().unwrap().iter().cloned());
+        out.extend(
+            self.lua
+                .read()
+                .unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "PluginRegistry lua RwLock poisoned; recovering");
+                    e.into_inner()
+                })
+                .iter()
+                .cloned(),
+        );
         out
     }
 
@@ -663,7 +675,9 @@ pub async fn notify_telegram(state: &crate::state::SharedState, method: &str, pa
 
 #[cfg(test)]
 mod tests {
-    use super::output_code;
+    use std::sync::{Arc, RwLock};
+
+    use super::{output_code, PluginRegistry};
 
     #[test]
     fn selects_output_by_client() {
@@ -679,5 +693,24 @@ mod tests {
         assert_eq!(output_code("shadowrocket/2.2"), "shadowrocket");
         assert_eq!(output_code("shadowsocks/1.0"), "shadowsocks");
         assert_eq!(output_code("v2rayng/1.0"), "general");
+    }
+
+    #[test]
+    fn recovers_from_poisoned_lua_lock() {
+        let registry = Arc::new(PluginRegistry {
+            builtin: Vec::new(),
+            lua: RwLock::new(Vec::new()),
+            dirs: Vec::new(),
+        });
+        let poisoner = Arc::clone(&registry);
+        let handle = std::thread::spawn(move || {
+            let _guard = poisoner.lua.write().unwrap_or_else(|e| e.into_inner());
+            panic!("poison lua RwLock for test");
+        });
+        assert!(handle.join().is_err());
+
+        assert!(registry.all().is_empty());
+        registry.reload();
+        assert!(registry.all().is_empty());
     }
 }

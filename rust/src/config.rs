@@ -732,9 +732,10 @@ mod tests {
     fn build_database_url_ssl_mode_parses_with_sqlx() {
         use sqlx::mysql::{MySqlConnectOptions, MySqlSslMode};
         use std::str::FromStr;
+        type SslModeCheck = fn(MySqlSslMode) -> bool;
         // Every legal FBOARD_DB_SSL_MODE must survive sqlx 0.8 URL parsing
         // and land on the matching MySqlSslMode (guards the dialect mapping).
-        let cases: &[(&str, fn(MySqlSslMode) -> bool)] = &[
+        let cases: &[(&str, SslModeCheck)] = &[
             // disable 不拼参 -> sqlx 缺省 Preferred（旧行为不变）
             ("disable", |m| matches!(m, MySqlSslMode::Preferred)),
             ("prefer", |m| matches!(m, MySqlSslMode::Preferred)),

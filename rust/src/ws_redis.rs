@@ -11,6 +11,13 @@ const CHANNEL: &str = "fboard:ws";
 const CONFIG_CHANNEL: &str = "fboard:config";
 const REMOTE_TTL: i64 = 180;
 
+/// Exponential backoff: attempt 0 → 1s, then 2^attempt seconds, capped at 60s.
+/// Pure and deterministic (no randomness) so tests can assert exact values.
+fn backoff_delay(attempt: u32) -> Duration {
+    let secs = (1u64 << attempt.min(10)).min(60);
+    Duration::from_secs(secs)
+}
+
 /// Optional Redis bridge for multi-instance WebSocket fan-out. When Redis is
 /// not configured the panel keeps its in-process registry behaviour.
 pub struct RedisBridge {
@@ -112,14 +119,17 @@ impl RedisBridge {
     }
 
     pub async fn run(self: Arc<Self>, state: SharedState) {
+        let mut attempt: u32 = 0;
         loop {
             match self.client.get_async_pubsub().await {
                 Ok(mut pubsub) => {
                     if let Err(err) = pubsub.subscribe((CHANNEL, CONFIG_CHANNEL)).await {
                         tracing::warn!(error = %err, "redis subscribe failed");
-                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        tokio::time::sleep(backoff_delay(attempt)).await;
+                        attempt = (attempt + 1).min(10);
                         continue;
                     }
+                    attempt = 0;
                     tracing::info!("redis WebSocket bridge subscribed");
                     let mut messages = pubsub.on_message();
                     while let Some(message) = messages.next().await {
@@ -139,7 +149,8 @@ impl RedisBridge {
                     tracing::warn!(error = %err, "redis pubsub connect failed");
                 }
             }
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            tokio::time::sleep(backoff_delay(attempt)).await;
+            attempt = (attempt + 1).min(10);
         }
     }
 }
@@ -236,5 +247,35 @@ async fn handle(state: &SharedState, payload: Value) {
             state.ws.remote_acks.insert(format!("{id}:{op}"), data);
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_delay_attempt_zero_is_one_second() {
+        assert_eq!(backoff_delay(0), Duration::from_secs(1));
+        assert_eq!(backoff_delay(1), Duration::from_secs(2));
+        assert_eq!(backoff_delay(2), Duration::from_secs(4));
+        assert_eq!(backoff_delay(3), Duration::from_secs(8));
+        assert_eq!(backoff_delay(4), Duration::from_secs(16));
+        assert_eq!(backoff_delay(5), Duration::from_secs(32));
+    }
+
+    #[test]
+    fn backoff_delay_monotonic_non_decreasing_and_capped() {
+        let mut prev = backoff_delay(0);
+        for attempt in 1..=20 {
+            let cur = backoff_delay(attempt);
+            assert!(cur >= prev, "attempt {attempt}: {cur:?} < prev {prev:?}");
+            assert!(cur <= Duration::from_secs(60));
+            prev = cur;
+        }
+        assert_eq!(backoff_delay(6), Duration::from_secs(60));
+        assert_eq!(backoff_delay(10), Duration::from_secs(60));
+        assert_eq!(backoff_delay(100), Duration::from_secs(60));
+        assert_eq!(backoff_delay(u32::MAX), Duration::from_secs(60));
     }
 }

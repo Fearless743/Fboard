@@ -45,33 +45,23 @@ class Order extends Model
 {
     protected $table = 'v2_order';
     protected $dateFormat = 'U';
-    // 白名单 = v2_order 全部列（迁移 2023_03_19 建表 + 2026_05_30 refund_amount→surplus_credit 改名）除自增 id。
-    // 覆盖现行全部批量写键：OrderService::createFromRequest / BalanceDepositController / AgentProgram 的 new Order([...])、
-    // 管理端 OrderController::update 的 commission_status；assign 为逐字段赋值不受影响；tests 全用 forceFill 不受白名单约束。
+    // 白名单收窄为现行合法写键子集：三处 new Order([...]) 并集（OrderService::createFromRequest、
+    // BalanceDepositController、AgentProgram）+ 管理端 OrderController::update 的 commission_status。
+    // 其余列均逐字段直赋值或时间戳自动维护，不依赖 fillable；assign 逐字段赋值、tests forceFill 均不受影响。
     protected $fillable = [
-        'invite_user_id',
         'user_id',
         'plan_id',
-        'coupon_id',
-        'payment_id',
-        'type',
         'period',
         'trade_no',
-        'callback_no',
         'total_amount',
-        'handling_amount',
-        'discount_amount',
-        'surplus_amount',
-        'surplus_credit',
-        'balance_amount',
-        'surplus_order_ids',
         'status',
+        'surplus_amount',
+        'type',
+        'balance_amount',
+        'discount_amount',
+        'surplus_credit',
+        'coupon_id',
         'commission_status',
-        'commission_balance',
-        'actual_commission_balance',
-        'paid_at',
-        'created_at',
-        'updated_at',
     ];
     protected $casts = [
         'created_at' => 'timestamp',

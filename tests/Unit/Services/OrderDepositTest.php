@@ -279,12 +279,13 @@ class OrderDepositTest extends TestCase
             'deposit_max_amount' => 1000,
         ]);
 
-        // 金额介于 max 与 min 之间：配置异常时必须整体拒绝，不得把上限抬高到下限或压低门槛放行
+        // 金额取 min=5000：旧夹取实现有效区间 [5000,5000] 会放行，fail-closed 必须拒绝（3000 在两种实现下都被拒，无区分度）
         $user = $this->makeUser(balance: 0, emailPrefix: 'inv-cfg');
-        $res = $this->postDepositCreate($user, 3000);
+        $res = $this->postDepositCreate($user, 5000);
 
         $res->assertStatus(400);
         $this->assertSame('fail', $res->json('status'));
+        $this->assertStringContainsString('configuration is invalid', (string) $res->json('message'));
         $this->assertSame(0, Order::where('user_id', $user->id)->count());
     }
 

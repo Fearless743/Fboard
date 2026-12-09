@@ -175,14 +175,86 @@ fn resolve_secret(direct: Option<String>, file_var: &str) -> Result<String> {
     Ok(pick_secret(direct, from_file))
 }
 
-fn redis_url_from_parts(host: &str, port: &str, db: &str, password: &str) -> String {
+/// Legal `FBOARD_DB_SSL_MODE` values (sqlx MySQL `ssl-mode` parameter).
+const DB_SSL_MODES: [&str; 5] = ["disable", "prefer", "require", "verify-ca", "verify-full"];
+
+/// Validate/normalize `FBOARD_DB_SSL_MODE`. Unset/empty defaults to
+/// `disable` (unchanged legacy behaviour); any other value outside the
+/// legal set is a startup error. Matching is case-insensitive after trim.
+fn validate_db_ssl_mode(raw: Option<&str>) -> Result<String> {
+    let original = raw.unwrap_or("").trim();
+    let normalized = original.to_ascii_lowercase();
+    if normalized.is_empty() {
+        return Ok("disable".to_string());
+    }
+    if DB_SSL_MODES.contains(&normalized.as_str()) {
+        Ok(normalized)
+    } else {
+        anyhow::bail!(
+            "invalid FBOARD_DB_SSL_MODE `{original}`: expected one of {}",
+            DB_SSL_MODES.join(", ")
+        )
+    }
+}
+
+/// Append `ssl-mode` to a MySQL URL unless it is `disable` (or empty),
+/// which keeps the legacy URL byte-identical. Uses `&` when the URL
+/// already carries a query string.
+fn append_db_ssl_mode_param(url: &str, ssl_mode: &str) -> String {
+    let mode = ssl_mode.trim().to_ascii_lowercase();
+    if mode.is_empty() || mode == "disable" {
+        return url.to_string();
+    }
+    let separator = if url.contains('?') { "&" } else { "?" };
+    format!("{url}{separator}ssl-mode={mode}")
+}
+
+/// Build the self-constructed MySQL URL from parts, splicing in
+/// `ssl-mode` for any non-`disable` mode. A caller-supplied
+/// `FBOARD_DATABASE_URL` does not go through here and stays untouched.
+fn build_database_url(
+    user: &str,
+    password: &str,
+    host: &str,
+    port: &str,
+    database: &str,
+    ssl_mode: &str,
+) -> String {
+    let base = format!(
+        "mysql://{}:{}@{host}:{port}/{database}",
+        urlencoding::encode(user),
+        urlencoding::encode(password)
+    );
+    append_db_ssl_mode_param(&base, ssl_mode)
+}
+
+fn redis_url_from_parts_tls(
+    host: &str,
+    port: &str,
+    db: &str,
+    password: &str,
+    use_tls: bool,
+) -> String {
+    let scheme = if use_tls { "rediss" } else { "redis" };
     if password.is_empty() {
-        format!("redis://{host}:{port}/{db}")
+        format!("{scheme}://{host}:{port}/{db}")
     } else {
         format!(
-            "redis://:{}@{host}:{port}/{db}",
+            "{scheme}://:{}@{host}:{port}/{db}",
             urlencoding::encode(password)
         )
+    }
+}
+
+/// Rewrite `redis://` to `rediss://` when TLS is requested. Already-TLS
+/// and non-Redis URLs pass through unchanged, so this is idempotent.
+fn apply_redis_tls(url: &str, use_tls: bool) -> String {
+    if !use_tls {
+        return url.to_string();
+    }
+    match url.strip_prefix("redis://") {
+        Some(rest) => format!("rediss://{rest}"),
+        None => url.to_string(),
     }
 }
 
@@ -238,16 +310,11 @@ impl Config {
         let database = env::var("DB_DATABASE").context("DB_DATABASE is required")?;
         let user = env_or("DB_USERNAME", "root");
         let password = resolve_secret(env::var("DB_PASSWORD").ok(), "DB_PASSWORD_FILE")?;
+        let db_ssl_mode_raw = env::var("FBOARD_DB_SSL_MODE").ok();
+        let db_ssl_mode = validate_db_ssl_mode(db_ssl_mode_raw.as_deref())?;
 
         let database_url = env::var("FBOARD_DATABASE_URL").unwrap_or_else(|_| {
-            format!(
-                "mysql://{}:{}@{}:{}/{}",
-                urlencoding::encode(&user),
-                urlencoding::encode(&password),
-                host,
-                port,
-                database
-            )
+            build_database_url(&user, &password, &host, &port, &database, &db_ssl_mode)
         });
 
         let listen = env_or(
@@ -269,16 +336,26 @@ impl Config {
 
         let redis_password =
             resolve_secret(env::var("REDIS_PASSWORD").ok(), "REDIS_PASSWORD_FILE")?;
+        let redis_tls = env::var("REDIS_TLS")
+            .map(|value| parse_flag(&value))
+            .unwrap_or(false);
         let redis_url = env::var("REDIS_URL")
             .ok()
             .filter(|value| !value.trim().is_empty())
+            .map(|value| apply_redis_tls(&value, redis_tls))
             .or_else(|| {
                 let host = env::var("REDIS_HOST")
                     .ok()
                     .filter(|value| !value.trim().is_empty())?;
                 let port = env_or("REDIS_PORT", "6379");
                 let db = env_or("REDIS_DB", "0");
-                Some(redis_url_from_parts(&host, &port, &db, &redis_password))
+                Some(redis_url_from_parts_tls(
+                    &host,
+                    &port,
+                    &db,
+                    &redis_password,
+                    redis_tls,
+                ))
             });
 
         let admin_dist = PathBuf::from(env_or("FBOARD_ADMIN_DIST", "public/assets/admin"));
@@ -480,11 +557,11 @@ mod tests {
 
     #[test]
     fn redis_url_encodes_password() {
-        let url = redis_url_from_parts("127.0.0.1", "6379", "0", "p@ss:w/rd?x");
+        let url = redis_url_from_parts_tls("127.0.0.1", "6379", "0", "p@ss:w/rd?x", false);
         assert_eq!(url, "redis://:p%40ss%3Aw%2Frd%3Fx@127.0.0.1:6379/0");
         assert!(!url.contains("p@ss"));
         assert_eq!(
-            redis_url_from_parts("127.0.0.1", "6379", "0", ""),
+            redis_url_from_parts_tls("127.0.0.1", "6379", "0", "", false),
             "redis://127.0.0.1:6379/0"
         );
     }
@@ -579,5 +656,107 @@ mod tests {
         let err =
             read_secret_file("APP_KEY_FILE", path_str).expect_err("missing secret file must fail");
         assert!(format!("{err:?}").contains("APP_KEY_FILE"), "{err:?}");
+    }
+
+    #[test]
+    fn db_ssl_mode_accepts_legal_set_and_defaults_to_disable() {
+        for mode in DB_SSL_MODES {
+            assert_eq!(
+                validate_db_ssl_mode(Some(mode)).expect("legal ssl-mode"),
+                mode
+            );
+        }
+        assert_eq!(validate_db_ssl_mode(None).expect("unset"), "disable");
+        assert_eq!(validate_db_ssl_mode(Some("")).expect("empty"), "disable");
+        assert_eq!(validate_db_ssl_mode(Some("  ")).expect("blank"), "disable");
+        assert_eq!(
+            validate_db_ssl_mode(Some(" REQUIRE ")).expect("case/trim"),
+            "require"
+        );
+        assert_eq!(
+            validate_db_ssl_mode(Some("Verify-Full")).expect("mixed case"),
+            "verify-full"
+        );
+    }
+
+    #[test]
+    fn db_ssl_mode_rejects_illegal_values() {
+        for mode in ["bogus", "required", "verify", "ssl", "1", "verify_ca"] {
+            let err = validate_db_ssl_mode(Some(mode)).expect_err("illegal ssl-mode must fail");
+            let message = format!("{err:?}");
+            assert!(message.contains("FBOARD_DB_SSL_MODE"), "{message}");
+            assert!(message.contains(mode), "{message}");
+        }
+    }
+
+    #[test]
+    fn build_database_url_appends_ssl_mode_only_when_not_disable() {
+        let legacy = build_database_url("root", "p@ss", "127.0.0.1", "3306", "fboard", "disable");
+        assert_eq!(legacy, "mysql://root:p%40ss@127.0.0.1:3306/fboard");
+        assert_eq!(
+            build_database_url("root", "p@ss", "127.0.0.1", "3306", "fboard", "require"),
+            "mysql://root:p%40ss@127.0.0.1:3306/fboard?ssl-mode=require"
+        );
+        assert_eq!(
+            build_database_url("root", "", "db.local", "3307", "app", "verify-full"),
+            "mysql://root:@db.local:3307/app?ssl-mode=verify-full"
+        );
+        assert_eq!(
+            build_database_url("root", "", "db.local", "3307", "app", ""),
+            "mysql://root:@db.local:3307/app"
+        );
+    }
+
+    #[test]
+    fn append_db_ssl_mode_param_handles_existing_query() {
+        assert_eq!(
+            append_db_ssl_mode_param("mysql://h/db?foo=bar", "prefer"),
+            "mysql://h/db?foo=bar&ssl-mode=prefer"
+        );
+        assert_eq!(
+            append_db_ssl_mode_param("mysql://h/db?foo=bar", "disable"),
+            "mysql://h/db?foo=bar"
+        );
+    }
+
+    #[test]
+    fn redis_tls_rewrites_redis_scheme_to_rediss() {
+        assert_eq!(
+            apply_redis_tls("redis://127.0.0.1:6379/0", true),
+            "rediss://127.0.0.1:6379/0"
+        );
+        assert_eq!(
+            apply_redis_tls("redis://:pw@127.0.0.1:6379/0", true),
+            "rediss://:pw@127.0.0.1:6379/0"
+        );
+        // TLS off: unchanged. Already-TLS / non-Redis: unchanged (idempotent).
+        assert_eq!(
+            apply_redis_tls("redis://127.0.0.1:6379/0", false),
+            "redis://127.0.0.1:6379/0"
+        );
+        assert_eq!(
+            apply_redis_tls("rediss://127.0.0.1:6379/0", true),
+            "rediss://127.0.0.1:6379/0"
+        );
+        assert_eq!(
+            apply_redis_tls("http://example.com", true),
+            "http://example.com"
+        );
+    }
+
+    #[test]
+    fn redis_url_from_parts_tls_uses_rediss_scheme() {
+        assert_eq!(
+            redis_url_from_parts_tls("127.0.0.1", "6379", "0", "p@ss:w/rd?x", true),
+            "rediss://:p%40ss%3Aw%2Frd%3Fx@127.0.0.1:6379/0"
+        );
+        assert_eq!(
+            redis_url_from_parts_tls("127.0.0.1", "6379", "0", "", true),
+            "rediss://127.0.0.1:6379/0"
+        );
+        assert_eq!(
+            redis_url_from_parts_tls("127.0.0.1", "6379", "0", "", false),
+            "redis://127.0.0.1:6379/0"
+        );
     }
 }

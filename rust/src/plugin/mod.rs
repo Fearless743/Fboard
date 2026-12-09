@@ -3,9 +3,18 @@
 //! Core payment, protocol, subscription-output and Telegram features are
 //! compiled into the binary. Additional plugins are Lua scripts under
 //! `plugins/<code>/plugin.json` + `init.lua`.
+//!
+//! Lua plugins get host capabilities via the `fboard` table, gated by the
+//! manifest `permissions` list: `http` and `db` (or `*` for both). Capabilities
+//! include `json`, `crypto`, `http`, `log`, `now`, `uuid` and `db`. `db` is a
+//! narrow query layer — `query` accepts a single SELECT/WITH statement,
+//! `execute` a single INSERT/UPDATE/DELETE, parameters are always bound, and
+//! each entry point runs under a 5 second timeout with a 500-row cap on
+//! `query`; it requires `permissions: ["db"]`.
 
 mod builtin;
 mod lua;
+pub mod db;
 
 use std::collections::HashMap;
 use std::path::PathBuf;

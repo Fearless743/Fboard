@@ -220,24 +220,22 @@ impl SharedCache {
         match self {
             Self::Memory(cache) => cache.increment(key, ttl_seconds),
             Self::Redis(cache) => {
+                // Atomic sliding-window increment aligned with MemoryCache:
+                // every increment refreshes the expiry (EXPIRE when ttl>0,
+                // PERSIST when ttl<=0 clears any existing TTL). A non-numeric
+                // existing value is treated as 0 (Memory: parse unwrap_or(0)+1),
+                // i.e. overwritten with 1, instead of erroring like bare INCR.
+                const SCRIPT: &str = "local ok, v = pcall(redis.call, 'INCR', KEYS[1])\nlocal n\nif ok then n = v else redis.call('SET', KEYS[1], '1') n = 1 end\nif tonumber(ARGV[1]) > 0 then redis.call('EXPIRE', KEYS[1], ARGV[1]) else redis.call('PERSIST', KEYS[1]) end\nreturn n";
                 let mut conn = cache.manager.clone();
-                let result: redis::RedisResult<i64> =
-                    redis::cmd("INCR").arg(key).query_async(&mut conn).await;
+                let result: redis::RedisResult<i64> = redis::cmd("EVAL")
+                    .arg(SCRIPT)
+                    .arg(1)
+                    .arg(key)
+                    .arg(ttl_seconds)
+                    .query_async(&mut conn)
+                    .await;
                 match result {
-                    Ok(value) => {
-                        // New key only: set expiry once (fixed window, no renewal).
-                        if value == 1 && ttl_seconds > 0 {
-                            let expire: redis::RedisResult<i64> = redis::cmd("EXPIRE")
-                                .arg(key)
-                                .arg(ttl_seconds)
-                                .query_async(&mut conn)
-                                .await;
-                            if let Err(err) = expire {
-                                tracing::warn!(error = %err, key, "redis cache expire failed");
-                            }
-                        }
-                        value
-                    }
+                    Ok(value) => value,
                     Err(err) => {
                         tracing::warn!(error = %err, key, "redis cache increment failed");
                         0
@@ -445,5 +443,143 @@ mod tests {
         cache.forget(&counter).await;
         assert_eq!(cache.get(&key).await, None);
         cache.purge_expired();
+    }
+
+    #[tokio::test]
+    async fn shared_memory_increment_sliding_ttl_and_edges() {
+        let cache = SharedCache::memory();
+        let SharedCache::Memory(inner) = &cache else {
+            unreachable!()
+        };
+        // 存活 key 每次 increment 刷新过期（滑动窗口，与 Redis Lua 对齐）。
+        inner
+            .inner
+            .insert("counter".to_owned(), ("41".to_owned(), now() + 10));
+        assert_eq!(cache.increment("counter", 3600).await, 42);
+        let exp = inner.inner.get("counter").unwrap().1;
+        assert!(exp >= now() + 3599, "sliding ttl not refreshed: exp={exp}");
+        // ttl<=0 清除既有过期（永久），与原 exp=0 语义对齐。
+        assert_eq!(cache.increment("counter", 0).await, 43);
+        assert_eq!(inner.inner.get("counter").unwrap().1, 0);
+        // 非数字既有值按 0+1=1 覆盖。
+        cache.put("bad", "not-a-number", 3600).await;
+        assert_eq!(cache.increment("bad", 60).await, 1);
+        assert_eq!(cache.get("bad").await.as_deref(), Some("1"));
+    }
+
+    #[tokio::test]
+    async fn shared_cache_fail_open_on_unreachable_redis() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        // fail-open 操作路径真跑：起一个只回 -ERR 的假 Redis（CLIENT SETINFO 回 +OK
+        // 放行建连，其余命令报错），验证 get→None、increment→0、put/forget 吞错不 panic。
+        // （ConnectionManager 无懒构造 API、不可达 URL 只会卡在初始连接重试里，
+        // 必须先建连成功才能拿到实例走操作路径，故用假 Redis 注入命令错误。）
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (read_half, mut write_half) = tokio::io::split(socket);
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                let Ok(n_args) = line.trim_start_matches('*').trim().parse::<usize>() else {
+                    break;
+                };
+                let mut first = String::new();
+                let mut ok = true;
+                for i in 0..n_args {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).await.unwrap_or(0) == 0 {
+                        ok = false;
+                        break;
+                    }
+                    let Ok(len) = header.trim_start_matches('$').trim().parse::<usize>() else {
+                        ok = false;
+                        break;
+                    };
+                    let mut buf = vec![0u8; len + 2];
+                    if reader.read_exact(&mut buf).await.is_err() {
+                        ok = false;
+                        break;
+                    }
+                    if i == 0 {
+                        first = String::from_utf8_lossy(&buf[..len]).into_owned();
+                    }
+                }
+                if !ok {
+                    break;
+                }
+                let reply: &[u8] = if first.eq_ignore_ascii_case("CLIENT") {
+                    b"+OK\r\n"
+                } else {
+                    b"-ERR fake redis failure\r\n"
+                };
+                if write_half.write_all(reply).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let url = format!("redis://{addr}/");
+        let cache = SharedCache::from_redis_url(&url).await.unwrap();
+        let timed = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            assert_eq!(cache.get("k").await, None);
+            cache.put("k", "v", 60).await;
+            cache.forget("k").await;
+            assert_eq!(cache.increment("counter", 60).await, 0);
+        })
+        .await;
+        server.abort();
+        assert!(timed.is_ok(), "fail-open ops hung on failing redis");
+    }
+
+    #[tokio::test]
+    async fn shared_redis_matches_memory_sequence_and_ttl() {
+        let Ok(url) = std::env::var("FBOARD_TEST_REDIS_URL") else {
+            return;
+        };
+        let redis = SharedCache::from_redis_url(&url).await.unwrap();
+        let memory = SharedCache::memory();
+        let suffix = format!(
+            "{}:{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let key = format!("fboard:test:shared-eq:{suffix}");
+        redis.forget(&key).await;
+        async fn pttl(cache: &SharedCache, key: &str) -> i64 {
+            let SharedCache::Redis(rc) = cache else {
+                unreachable!()
+            };
+            let mut conn = rc.manager.clone();
+            redis::cmd("PTTL")
+                .arg(key)
+                .query_async(&mut conn)
+                .await
+                .unwrap()
+        }
+        // 同一序列双后端等价；慢速滴灌下每次 increment 刷新 TTL（滑动窗口）。
+        for expected in [1i64, 2, 3] {
+            assert_eq!(redis.increment(&key, 3600).await, expected);
+            assert_eq!(memory.increment(&key, 3600).await, expected);
+            assert!(pttl(&redis, &key).await > 0, "PTTL must be set after increment");
+        }
+        assert_eq!(redis.get(&key).await, memory.get(&key).await);
+        // ttl<=0：PERSIST 清除既有 TTL（PTTL==-1），值继续递增。
+        assert_eq!(redis.increment(&key, 0).await, 4);
+        assert_eq!(memory.increment(&key, 0).await, 4);
+        assert_eq!(pttl(&redis, &key).await, -1);
+        // 非数字既有值按 0+1=1 覆盖（与 Memory 对齐），并设过期。
+        redis.put(&key, "not-a-number", 3600).await;
+        assert_eq!(redis.increment(&key, 60).await, 1);
+        assert!(pttl(&redis, &key).await > 0);
+        redis.forget(&key).await;
+        memory.forget(&key).await;
     }
 }

@@ -130,10 +130,6 @@ impl Settings {
         Value::Object(map)
     }
 
-    pub fn as_map(&self) -> &HashMap<String, Value> {
-        &self.values
-    }
-
     pub async fn save(pool: &MySqlPool, values: &Value) -> anyhow::Result<()> {
         let Some(obj) = values.as_object() else {
             return Ok(());
@@ -327,7 +323,7 @@ mod tests {
         assert_eq!(s.str("app_name", ""), "Upper");
         assert_eq!(s.str("APP_NAME", ""), "Upper");
         assert_eq!(s.secure_path("whatever"), "Admin");
-        assert!(!s.as_map().contains_key("APP_NAME"));
+        assert!(!s.values.contains_key("APP_NAME"));
     }
 
     #[test]

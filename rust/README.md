@@ -199,6 +199,140 @@ docker compose -f rust/docker-compose.example.yml run --rm fboard migrate
 
 镜像内包含 Rust 二进制、默认订阅/邮件模板；用户 Lua 插件挂载到 `/app/plugins`。默认监听 `7001`。
 
+## 生产替换上线手册
+
+将旧 Laravel 面板替换为 Rust 核心（同一 MariaDB、`v2_*` 表）时按本节操作；已覆盖的部署细节见「容器部署」「运维端点」，此处不重复。
+
+### 1. 前置：备份与维护窗
+
+先做一份可回滚的库备份（回滚点），并在低峰维护窗内停掉旧面板写入（停旧服务或打开维护页），等在途支付回调落库后再切流：
+
+```bash
+mysqldump -h 127.0.0.1 -P 3306 -u fboard -p --single-transaction --routines --triggers fboard \
+  > "fboard-pre-rust-$(date +%Y%m%d%H%M%S).sql"
+```
+
+本项目仅支持 MariaDB 11 / MySQL（`DB_CONNECTION=mysql|mariadb`，见上表）。替换时**不轮换 token**：面板用户 token 仍按 Sanctum 兼容的 `sha256(plain)` 存于 `personal_access_tokens`、客户端继续用 `Bearer <plain>`；节点/机器 token 仍在库中（`v2_server_machine.token`、设置项 `server_token`）。只要复用同一数据库、不要重置这些值，旧客户端与已部署节点无需改配置即可重连（重连期间会有短暂断开，维护窗内完成）。
+
+### 2. 密钥与环境变量
+
+生产 `.env` 必填：`DB_DATABASE`、`DB_PASSWORD`、`APP_KEY`、`APP_URL`；用 `rust/docker-compose.example.yml` 时另必填 `MARIADB_ROOT_PASSWORD`、`MARIADB_PASSWORD`（必须与 `DB_PASSWORD` 同值，用户名同为 `fboard`）、`REDIS_PASSWORD`。可选：`FBOARD_METRICS_TOKEN`、`FBOARD_CORS_ORIGINS`。
+
+`FBOARD_ENV=production` 时启动强校验（不满足直接退出）：`DB_PASSWORD` 非空且不等于示例值 `change-me`；`APP_KEY` 长度 ≥ 16；`APP_URL` 必须以 `https://` 开头。注意：替换旧面板时 `APP_KEY` 应沿用旧面板的值（用于推导默认 `secure_path`）而不重新生成；强密钥生成只用于全新安装的 `APP_KEY` 及其余口令：
+
+```bash
+openssl rand -hex 32   # 填入 APP_KEY（仅全新安装）/ DB_PASSWORD / REDIS_PASSWORD / FBOARD_METRICS_TOKEN
+```
+
+口令用十六进制字符可直接拼入 `REDIS_URL` 等连接串，避免特殊字符需要 URL 编码。
+
+### 3. 首次启动
+
+两条路径最终都执行同一套 `migrate up`（`CREATE TABLE IF NOT EXISTS` 建表 + 在 `v2_rust_migrations` 记账）。对已有 Laravel 库是兼容的：既有表不重建，只补缺失表并写入账本；但列级差异不会自动调和，上线前须在备份库上先跑通 `migrate status` 与冒烟（见第 7 节）。
+
+```bash
+# 路径 A：compose（FBOARD_AUTO_MIGRATE=1 时 serve 启动自动建表）
+cp rust/.env.example rust/.env   # 然后按第 2 节填必填项
+docker compose -f rust/docker-compose.example.yml config   # 先校验必填变量
+docker compose -f rust/docker-compose.example.yml up -d --build
+
+# 路径 B：手动 migrate + serve（自动迁移关闭时用）
+set -a && . ./rust/.env && set +a
+cargo run --manifest-path rust/Cargo.toml -- migrate
+cargo run --manifest-path rust/Cargo.toml -- migrate status
+cargo run --manifest-path rust/Cargo.toml -- serve
+```
+
+迁移有 checksum 漂移保护：已应用版本记录的 checksum 与当前迁移 SQL 不一致时，`migrate up`（含自动迁移）会在执行任何 SQL 前中止并报错，`migrate status` 输出 `DRIFT`。这表示账本记录与代码中的迁移文件对不上（迁移文件被改过，或库被其他版本初始化过）——处置见第 6 节，不要直接改账本蒙混。
+
+### 4. 反向代理（仅示例，需替换证书与域名）
+
+Rust 核心只监听明文 `7001`，TLS 由前置 nginx 终止；`/ws` 需透传 Upgrade 头，静态资源长缓存，`/metrics` 不对公网开放（仅本机监控或监控网段可访问）：
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name panel.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/panel.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/panel.example.com/privkey.pem;
+
+    location /assets/admin/ {
+        proxy_pass http://127.0.0.1:7001;
+        expires 30d;
+        add_header Cache-Control "public, immutable";
+    }
+
+    location = /metrics {
+        allow 127.0.0.1;
+        deny all;
+        proxy_pass http://127.0.0.1:7001;
+    }
+
+    location /ws {
+        proxy_pass http://127.0.0.1:7001;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_read_timeout 3600s;
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:7001;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+```
+
+### 5. 多实例
+
+多实例**必须**同时配置可用的 `REDIS_URL`（或 `REDIS_HOST` 等价组合）与 `FBOARD_REQUIRE_REDIS=1`；后者开启时，未配置 Redis 或连接不可达就直接以非零码退出，而不是降级单机运行。compose 示例已按此设置（`FBOARD_REQUIRE_REDIS=1` + 带口令的 `REDIS_URL`）。
+
+指标端点如需对外抓取，配置 `FBOARD_METRICS_TOKEN` 后 `/metrics` 要求 `Authorization: Bearer <token>`，无/错 token 返回 401；未配置 token 时不要把 `/metrics` 暴露到公网（按第 4 节在反代层隐藏）。
+
+已知限制（单实例内存缓存不跨实例共享）：登录失败计数、邮箱验证码、注册限流等存于进程内 `MemoryCache`，多实例下各算各的——同一账号从不同实例可绕过限流、验证码可能落到另一实例取不到。Redis 只覆盖 WebSocket 广播、配置/插件失效广播与流量重置分布式锁，不覆盖上述缓存；需要强一致限流时只跑单实例或接受此限制。
+
+### 6. 回滚
+
+切换前先给旧镜像留标签，并保留第 1 节的 DB 备份：
+
+```bash
+docker tag fboard-rs:local fboard-rs:pre-rust-$(date +%Y%m%d%H%M%S)   # 或记录旧 Laravel 镜像/部署版本
+```
+
+回滚步骤：停 Rust 核心 → 用备份恢复数据库（切流后 Rust 期间的新写入会丢失，先导出确认）→ 反代 upstream 指回旧面板 → 验证旧面板可用：
+
+```bash
+docker compose -f rust/docker-compose.example.yml stop fboard
+mysql -h 127.0.0.1 -P 3306 -u root -p fboard < fboard-pre-rust-YYYYMMDDHHMMSS.sql
+```
+
+checksum 漂移的处置：`migrate status` 显示 `DRIFT` 时，不要手工 UPDATE `v2_rust_migrations.checksum`。或恢复与账本一致的迁移文件版本，或用迁移前的 DB 备份恢复后重新执行迁移。
+
+### 7. 运维
+
+四个端点的区别：`/healthz` 只报进程存活（不查库）；`/readyz` 查库（`SELECT 1`），失败 503——探活前者、流量就绪后者；`/metrics` 是 Prometheus 文本指标（见第 5 节 token）；`/version` 返回 JSON（含 `version`，构建时注入则含 `git_sha`），用于核对上线版本。
+
+```bash
+curl -fsS http://127.0.0.1:7001/healthz
+curl -fsS http://127.0.0.1:7001/readyz
+curl -fsS http://127.0.0.1:7001/version
+curl -fsS http://127.0.0.1:7001/metrics -H "Authorization: Bearer $FBOARD_METRICS_TOKEN"
+```
+
+日志级别由 `FBOARD_LOG` 控制（默认 `info`）。进程响应 SIGTERM/Ctrl-C 优雅停机（排空在途请求），`docker compose stop` 即可。备份建议：至少每日一份全量（第 1 节命令）+ 每次升级/迁移前一份，保留最近 7 份以上并定期验证可恢复。
+
+### 8. 已知限制清单
+
+- 无自动 DB 备份：备份靠运维计划执行第 1 节命令并验证恢复。
+- 第三方 Lua 插件只能用现有宿主能力（JSON/HTTP/加密等）；需要直查库的插件须等宿主新增窄 API（见「Lua 插件」节），不要假设可任意访问 DB。
+- 单实例内存缓存限制见第 5 节（登录限流、邮箱验证码不跨实例共享）。
+- `migrate down` 是删表回滚，需 `FBOARD_ALLOW_DESTRUCTIVE=1` 且仅用于测试/重建，生产回滚走第 6 节备份恢复。
+
 ## 测试
 
 ```bash

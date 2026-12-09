@@ -34,7 +34,8 @@ cargo run --manifest-path rust/Cargo.toml -- serve
 - 核心能力不依赖外部插件；第三方扩展用 Lua。
 - 插件目录：`plugins/<code>/plugin.json` + `init.lua`。
 - `init.lua` 必须定义 `handle(method, params)`，返回 Lua table/string/number/bool。
-- 能力通过 `fboard` 表提供：`json`、`crypto`、`http`（需 `permissions: ["http"]`）、`log`、`now`、`uuid`。
+- 能力通过 `fboard` 表提供：`json`、`crypto`、`http`（需 `permissions: ["http"]`）、`log`、`now`、`uuid`、`db`（需 `permissions: ["db"]`）。
+- `fboard.db.query` 仅允许 `SELECT`/`WITH`，`fboard.db.execute` 仅允许 `INSERT`/`UPDATE`/`DELETE`，参数经绑定传入；本机 demo 示例见 `plugins/demo` 的 `db.ping`。
 - 不要引入原生动态库；插件只允许 Lua 源码和静态资源。
 
 ## 约定

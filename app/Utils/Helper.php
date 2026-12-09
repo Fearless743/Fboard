@@ -554,7 +554,7 @@ class Helper
 
     public static function generateOrderNo(): string
     {
-        $randomChar = mt_rand(10000, 99999);
+        $randomChar = random_int(10000, 99999);
         return date('YmdHms') . substr(microtime(), 2, 6) . $randomChar;
     }
 

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
@@ -14,11 +14,18 @@ use tokio::sync::mpsc;
 use crate::api::server;
 use crate::error::ApiError;
 use crate::models::ServerRow;
-use crate::state::{AppState, SharedState};
+use crate::state::SharedState;
 use crate::util;
 use crate::ws_redis::RedisBridge;
 
 type Sender = mpsc::UnboundedSender<Value>;
+
+pub const WS_MAX_MESSAGE_BYTES: usize = 1_048_576;
+pub const WS_PONG_TIMEOUT: Duration = Duration::from_secs(130);
+
+fn peer_stale(last: Instant, now: Instant, timeout: Duration) -> bool {
+    now.saturating_duration_since(last) > timeout
+}
 
 /// Active WebSocket connections and ephemeral device/op state.
 #[derive(Default)]
@@ -37,6 +44,7 @@ pub struct WsRegistry {
     pub remote_acks: DashMap<String, Value>,
 }
 
+#[allow(dead_code)]
 impl WsRegistry {
     pub fn connection_count(&self) -> usize {
         self.nodes.len() + self.machines.len()
@@ -99,7 +107,9 @@ impl WsRegistry {
             }
         }
         if self.bridge.get().is_some() {
-            self.publish(json!({"kind": "node_event", "id": node_id, "event": event, "data": data}));
+            self.publish(
+                json!({"kind": "node_event", "id": node_id, "event": event, "data": data}),
+            );
             true
         } else {
             false
@@ -116,7 +126,9 @@ impl WsRegistry {
             }
         }
         if self.bridge.get().is_some() {
-            self.publish(json!({"kind": "machine_event", "id": machine_id, "event": event, "data": data}));
+            self.publish(
+                json!({"kind": "machine_event", "id": machine_id, "event": event, "data": data}),
+            );
             true
         } else {
             false
@@ -127,7 +139,11 @@ impl WsRegistry {
         self.machine_nodes
             .get(&machine_id)
             .map(|v| v.clone())
-            .or_else(|| self.remote_machine_nodes.get(&machine_id).map(|v| v.clone()))
+            .or_else(|| {
+                self.remote_machine_nodes
+                    .get(&machine_id)
+                    .map(|v| v.clone())
+            })
             .unwrap_or_default()
     }
 
@@ -208,7 +224,8 @@ impl WsRegistry {
     }
 
     pub fn store_ack(&self, machine_id: u64, op: &str, payload: Value) {
-        self.acks.insert(format!("{machine_id}:{op}"), payload.clone());
+        self.acks
+            .insert(format!("{machine_id}:{op}"), payload.clone());
         if self.bridge.get().is_some() {
             self.publish(json!({"kind": "ack", "id": machine_id, "op": op, "payload": payload}));
         }
@@ -237,7 +254,6 @@ impl WsRegistry {
         }
         out
     }
-
 }
 
 pub async fn ws_handler(
@@ -310,14 +326,11 @@ pub async fn ws_handler(
     if token != settings.str("server_token", "") {
         return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
     }
-    let node: Option<ServerRow> = match sqlx::query_as("SELECT * FROM v2_server WHERE id = ?")
+    let node: Option<ServerRow> = sqlx::query_as("SELECT * FROM v2_server WHERE id = ?")
         .bind(node_id)
         .fetch_optional(&state.db)
         .await
-    {
-        Ok(v) => v,
-        Err(_) => None,
-    };
+        .unwrap_or_default();
     let Some(node) = node else {
         return (StatusCode::NOT_FOUND, "node not found").into_response();
     };
@@ -331,16 +344,16 @@ pub async fn ws_handler(
 
 async fn connection_node(state: SharedState, socket: WebSocket, node: ServerRow) {
     let node_id = node.id;
-    let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+    let (tx, rx) = mpsc::unbounded_channel::<Value>();
     state.ws.nodes.insert(node_id, tx.clone());
-    state.ws.publish(json!({"kind": "node_online", "id": node_id}));
-    state.cache.put(
-        format!("node_ws_alive:{node_id}"),
-        "1",
-        86400,
-    );
+    state
+        .ws
+        .publish(json!({"kind": "node_online", "id": node_id}));
+    state
+        .cache
+        .put(format!("node_ws_alive:{node_id}"), "1", 86400);
 
-    let mut socket = socket;
+    let socket = socket;
     let send = |value: Value| {
         let tx = tx.clone();
         async move {
@@ -358,13 +371,11 @@ async fn connection_node(state: SharedState, socket: WebSocket, node: ServerRow)
 
     run_socket(state.clone(), socket, rx, Some(node_id), None).await;
     state.ws.nodes.remove(&node_id);
-    state.ws.publish(json!({"kind": "node_offline", "id": node_id}));
+    state
+        .ws
+        .publish(json!({"kind": "node_offline", "id": node_id}));
     state.ws.remove_node_devices(node_id);
-    state.cache.put(
-        format!("node_ws_alive:{node_id}"),
-        "0",
-        60,
-    );
+    state.cache.put(format!("node_ws_alive:{node_id}"), "0", 60);
 }
 
 async fn connection_machine(
@@ -373,7 +384,7 @@ async fn connection_machine(
     machine_id: u64,
     nodes: Vec<ServerRow>,
 ) {
-    let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+    let (tx, rx) = mpsc::unbounded_channel::<Value>();
     state.ws.machines.insert(machine_id, tx.clone());
     let node_ids: Vec<u64> = nodes.iter().map(|n| n.id).collect();
     state.ws.publish(json!({
@@ -381,15 +392,10 @@ async fn connection_machine(
         "id": machine_id,
         "node_ids": node_ids
     }));
-    state
-        .ws
-        .machine_nodes
-        .insert(machine_id, node_ids.clone());
+    state.ws.machine_nodes.insert(machine_id, node_ids.clone());
     for id in &node_ids {
         state.ws.nodes.insert(*id, tx.clone());
-        state
-            .cache
-            .put(format!("node_ws_alive:{id}"), "1", 86400);
+        state.cache.put(format!("node_ws_alive:{id}"), "1", 86400);
     }
     let settings = state.settings().await;
     let _ = tx.send(json!({
@@ -413,20 +419,22 @@ async fn connection_machine(
 
     state.ws.machines.remove(&machine_id);
     state.ws.machine_nodes.remove(&machine_id);
-    state.ws.publish(json!({"kind": "machine_offline", "id": machine_id}));
+    state
+        .ws
+        .publish(json!({"kind": "machine_offline", "id": machine_id}));
     for id in node_ids {
         state.ws.nodes.remove(&id);
         state.ws.publish(json!({"kind": "node_offline", "id": id}));
         state.ws.remove_node_devices(id);
-        state
-            .cache
-            .put(format!("node_ws_alive:{id}"), "0", 60);
+        state.cache.put(format!("node_ws_alive:{id}"), "0", 60);
     }
 }
 
 async fn push_full_sync(state: &SharedState, node_id: u64, node: &ServerRow, tx: &Sender) {
     let config = server::build_node_config(state, node).await;
-    let users = server::build_node_users(state, node).await.unwrap_or_else(|_| json!([]));
+    let users = server::build_node_users(state, node)
+        .await
+        .unwrap_or_else(|_| json!([]));
     let _ = tx.send(json!({
         "event": "sync.config",
         "data": {"config": config, "node_id": node_id, "timestamp": util::now()}
@@ -448,6 +456,7 @@ async fn run_socket(
     let mut rx = rx;
     let mut ping = tokio::time::interval(Duration::from_secs(55));
     ping.tick().await;
+    let mut last_pong = Instant::now();
 
     loop {
         tokio::select! {
@@ -466,6 +475,9 @@ async fn run_socket(
                 }
             }
             _ = ping.tick() => {
+                if peer_stale(last_pong, Instant::now(), WS_PONG_TIMEOUT) {
+                    break;
+                }
                 if sink.send(Message::Text(json!({"event": "ping"}).to_string().into())).await.is_err() {
                     break;
                 }
@@ -480,21 +492,36 @@ async fn run_socket(
                 let Some(Ok(message)) = incoming else { break };
                 match message {
                     Message::Text(text) => {
+                        if text.len() > WS_MAX_MESSAGE_BYTES {
+                            break;
+                        }
                         if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                            if value.get("event").and_then(|v| v.as_str()) == Some("pong") {
+                                last_pong = Instant::now();
+                            }
                             if handle_event(&state, value, node_id, machine_id).await.is_err() {
                                 break;
                             }
                         }
                     }
                     Message::Binary(bytes) => {
+                        if bytes.len() > WS_MAX_MESSAGE_BYTES {
+                            break;
+                        }
                         if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
+                            if value.get("event").and_then(|v| v.as_str()) == Some("pong") {
+                                last_pong = Instant::now();
+                            }
                             if handle_event(&state, value, node_id, machine_id).await.is_err() {
                                 break;
                             }
                         }
                     }
                     Message::Close(_) => break,
-                    Message::Ping(_) | Message::Pong(_) => {}
+                    Message::Ping(_) => {}
+                    Message::Pong(_) => {
+                        last_pong = Instant::now();
+                    }
                 }
             }
         }
@@ -527,7 +554,9 @@ async fn handle_event(
             }
         }
         "node.status" => {
-            let Some(id) = resolved_node else { return Ok(()) };
+            let Some(id) = resolved_node else {
+                return Ok(());
+            };
             let node: Option<ServerRow> = sqlx::query_as("SELECT * FROM v2_server WHERE id = ?")
                 .bind(id)
                 .fetch_optional(&state.db)
@@ -547,12 +576,16 @@ async fn handle_event(
             }
         }
         "report.devices" => {
-            let Some(id) = resolved_node else { return Ok(()) };
+            let Some(id) = resolved_node else {
+                return Ok(());
+            };
             let payload = data.get("devices").cloned().unwrap_or(data.clone());
             let mut devices: HashMap<i64, Vec<String>> = HashMap::new();
             if let Some(map) = payload.as_object() {
                 for (uid, ips) in map {
-                    let Ok(user_id) = uid.parse::<i64>() else { continue };
+                    let Ok(user_id) = uid.parse::<i64>() else {
+                        continue;
+                    };
                     if user_id <= 0 {
                         continue;
                     }
@@ -572,14 +605,18 @@ async fn handle_event(
             broadcast_devices(state);
         }
         "request.devices" => {
-            let Some(id) = resolved_node else { return Ok(()) };
+            let Some(id) = resolved_node else {
+                return Ok(());
+            };
             let devices = state.ws.active_devices();
             state
                 .ws
                 .send_node(id, "sync.devices", json!({"users": devices}));
         }
         "request.sync" => {
-            let Some(id) = resolved_node else { return Ok(()) };
+            let Some(id) = resolved_node else {
+                return Ok(());
+            };
             let node: Option<ServerRow> = sqlx::query_as("SELECT * FROM v2_server WHERE id = ?")
                 .bind(id)
                 .fetch_optional(&state.db)
@@ -720,4 +757,22 @@ pub async fn handshake_payload(state: &SharedState, headers: &HeaderMap) -> Valu
         custom.trim_end_matches('/').to_string()
     };
     json!({"websocket": {"enabled": true, "ws_url": url}})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_stale_boundary() {
+        let last = Instant::now();
+        let timeout = Duration::from_secs(130);
+        assert!(!peer_stale(last, last, timeout));
+        assert!(!peer_stale(last, last + timeout, timeout));
+        assert!(peer_stale(
+            last,
+            last + timeout + Duration::from_millis(1),
+            timeout
+        ));
+    }
 }

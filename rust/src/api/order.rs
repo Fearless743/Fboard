@@ -343,11 +343,12 @@ pub async fn save(
             // ONETIME 以佣金日志判「从未产生过佣金」（表名 = CommissionLog::$table，
             // admin_user.rs 已用 v2_commission_log）；PERIOD 不查。
             let has_commission_log = if commission_type == COMMISSION_TYPE_ONETIME {
-                let exists: (i64,) =
-                    sqlx::query_as("SELECT EXISTS(SELECT 1 FROM v2_commission_log WHERE user_id = ?)")
-                        .bind(locked.id)
-                        .fetch_one(&mut *tx)
-                        .await?;
+                let exists: (i64,) = sqlx::query_as(
+                    "SELECT EXISTS(SELECT 1 FROM v2_commission_log WHERE user_id = ?)",
+                )
+                .bind(locked.id)
+                .fetch_one(&mut *tx)
+                .await?;
                 exists.0 != 0
             } else {
                 false

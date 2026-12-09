@@ -76,6 +76,7 @@ pub async fn register(
         let count: i64 = state
             .cache
             .get(&key)
+            .await
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
         if count >= settings.i64("register_limit_count", 3) {
@@ -118,7 +119,7 @@ pub async fn register(
                 "邮箱验证码不能为空",
             ));
         }
-        let cached = state.cache.get(&keys::email_verify_code(&email));
+        let cached = state.cache.get(&keys::email_verify_code(&email)).await;
         if cached.as_deref() != Some(email_code.as_str()) {
             return Err(ApiError::bad_request("邮箱验证码错误"));
         }
@@ -198,13 +199,14 @@ pub async fn register(
     record_login(&state, user_id, &ip, &user_agent(&headers), "register").await;
 
     if settings.bool("email_verify", false) {
-        state.cache.forget(&keys::email_verify_code(&email));
+        state.cache.forget(&keys::email_verify_code(&email)).await;
     }
     if settings.bool("register_limit_by_ip_enable", false) {
         let ttl = settings.i64("register_limit_expire", 60) * 60;
         state
             .cache
-            .increment(&keys::register_ip_rate(&ip), ttl.max(60));
+            .increment(&keys::register_ip_rate(&ip), ttl.max(60))
+            .await;
     }
 
     let user = fetch_user(&state, user_id).await?;
@@ -302,11 +304,13 @@ pub async fn login(
         let email_failures: i64 = state
             .cache
             .get(&email_key)
+            .await
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
         let ip_failures: i64 = state
             .cache
             .get(&ip_key)
+            .await
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
         if email_failures >= limit_count || ip_failures >= limit_count {
@@ -323,7 +327,7 @@ pub async fn login(
 
     let Some(user) = user else {
         if limit_enabled {
-            record_password_failure(&state, &email_key, &ip_key, limit_expire);
+            record_password_failure(&state, &email_key, &ip_key, limit_expire).await;
         }
         return Err(ApiError::bad_request("邮箱或密码错误"));
     };
@@ -335,7 +339,7 @@ pub async fn login(
         &user.password,
     ) {
         if limit_enabled {
-            record_password_failure(&state, &email_key, &ip_key, limit_expire);
+            record_password_failure(&state, &email_key, &ip_key, limit_expire).await;
         }
         return Err(ApiError::bad_request("邮箱或密码错误"));
     }
@@ -344,7 +348,7 @@ pub async fn login(
         return Err(ApiError::bad_request("您的账号已被封禁"));
     }
 
-    state.cache.forget(&ip_key);
+    state.cache.forget(&ip_key).await;
 
     sqlx::query(
         "UPDATE v2_user SET last_login_at = ?, last_login_ip = ?, updated_at = ? WHERE id = ?",
@@ -362,10 +366,15 @@ pub async fn login(
     Ok(ok(auth))
 }
 
-fn record_password_failure(state: &SharedState, email_key: &str, ip_key: &str, limit_expire: i64) {
+async fn record_password_failure(
+    state: &SharedState,
+    email_key: &str,
+    ip_key: &str,
+    limit_expire: i64,
+) {
     let ttl = 60 * limit_expire.max(1);
-    state.cache.increment(email_key, ttl);
-    state.cache.increment(ip_key, ttl);
+    state.cache.increment(email_key, ttl).await;
+    state.cache.increment(ip_key, ttl).await;
 }
 
 pub async fn forget(
@@ -385,6 +394,7 @@ pub async fn forget(
     let failures: i64 = state
         .cache
         .get(&limit_key)
+        .await
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
     if failures >= 3 {
@@ -403,9 +413,9 @@ pub async fn forget(
         return Err(ApiError::bad_request("邮箱验证码错误"));
     }
 
-    let cached = state.cache.get(&keys::email_verify_code(&user.email));
+    let cached = state.cache.get(&keys::email_verify_code(&user.email)).await;
     if cached.as_deref() != Some(code.as_str()) {
-        state.cache.increment(&limit_key, 300);
+        state.cache.increment(&limit_key, 300).await;
         return Err(ApiError::bad_request("邮箱验证码错误"));
     }
 
@@ -422,7 +432,7 @@ pub async fn forget(
     .bind(user.id)
     .execute(&state.db)
     .await?;
-    state.cache.forget(&keys::email_verify_code(&email));
+    state.cache.forget(&keys::email_verify_code(&email)).await;
     Ok(ok(json!(true)))
 }
 
@@ -447,7 +457,7 @@ pub async fn send_email_verify(
 
     let cooldown = settings.i64("email_verify_cooldown", 60).max(10);
     let cooldown_key = format!("LAST_SEND_EMAIL_VERIFY_TIMESTAMP_{email}");
-    if state.cache.get(&cooldown_key).is_some() {
+    if state.cache.get(&cooldown_key).await.is_some() {
         return Err(ApiError::bad_request("验证码已发送，请稍后再试"));
     }
 
@@ -474,10 +484,12 @@ pub async fn send_email_verify(
 
     state
         .cache
-        .put(keys::email_verify_code(&recipient), code, 300);
+        .put(&keys::email_verify_code(&recipient), &code, 300)
+        .await;
     state
         .cache
-        .put(cooldown_key, util::now().to_string(), cooldown);
+        .put(&cooldown_key, &util::now().to_string(), cooldown)
+        .await;
 
     if !delivered
         && settings.str("email_host", "").is_empty()
@@ -520,7 +532,8 @@ pub async fn quick_login_url(
     let code = util::guid();
     state
         .cache
-        .put(format!("TEMP_TOKEN_{code}"), user.id.to_string(), 60);
+        .put(&format!("TEMP_TOKEN_{code}"), &user.id.to_string(), 60)
+        .await;
     let redirect = util::sanitize_redirect(str_field(&body, "redirect").as_deref());
     let settings = state.settings().await;
     let base = if settings.str("app_url", "").is_empty() {
@@ -548,7 +561,7 @@ pub async fn mail_link(
     }
     let cooldown = settings.i64("email_verify_cooldown", 60).max(10);
     let cooldown_key = format!("LAST_SEND_LOGIN_WITH_MAIL_LINK_TIMESTAMP_{email}");
-    if state.cache.get(&cooldown_key).is_some() {
+    if state.cache.get(&cooldown_key).await.is_some() {
         return Err(ApiError::too_many("发送过于频繁，请稍后再试"));
     }
 
@@ -561,10 +574,12 @@ pub async fn mail_link(
         let code = util::guid();
         state
             .cache
-            .put(format!("TEMP_TOKEN_{code}"), user_id.to_string(), 300);
+            .put(&format!("TEMP_TOKEN_{code}"), &user_id.to_string(), 300)
+            .await;
         state
             .cache
-            .put(cooldown_key, util::now().to_string(), cooldown);
+            .put(&cooldown_key, &util::now().to_string(), cooldown)
+            .await;
         let redirect = util::sanitize_redirect(str_field(&body, "redirect").as_deref());
         let base = if settings.str("app_url", "").is_empty() {
             state.cfg.app_url.clone()
@@ -628,12 +643,13 @@ pub async fn token2login(
     let user_id: Option<i64> = state
         .cache
         .get(&format!("TEMP_TOKEN_{verify}"))
+        .await
         .and_then(|v| v.parse().ok());
     let Some(user_id) = user_id else {
         return Err(ApiError::bad_request("Token 错误"));
     };
     let user = fetch_user(&state, user_id).await?;
-    state.cache.forget(&format!("TEMP_TOKEN_{verify}"));
+    state.cache.forget(&format!("TEMP_TOKEN_{verify}")).await;
     let ip = client_ip(&headers, None);
     record_login(&state, user.id, &ip, &user_agent(&headers), "mail_link").await;
     let auth = issue_token(&state, &user).await?;

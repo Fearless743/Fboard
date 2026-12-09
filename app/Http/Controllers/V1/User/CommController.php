@@ -12,9 +12,12 @@ class CommController extends Controller
 {
     public function config()
     {
-        // 充值上下限单位为分，按 BalanceDepositController::create 的钳制口径下发，避免展示与校验不一致
-        $depositMinAmount = max(1, (int) admin_setting('deposit_min_amount', 100));
-        $depositMaxAmount = max($depositMinAmount, (int) admin_setting('deposit_max_amount', 999999900));
+        // 充值上下限单位为分；配置无效（min<1 或 max<min）时与 create 同样 fail-closed，下发 deposit_enable=0 隐藏入口
+        $depositMinAmount = (int) admin_setting('deposit_min_amount', 100);
+        $depositMaxAmount = (int) admin_setting('deposit_max_amount', 999999900);
+        $depositEnable = ($depositMinAmount < 1 || $depositMaxAmount < $depositMinAmount)
+            ? 0
+            : (int) admin_setting('deposit_enable', 1);
         // 赠送阶梯为「门槛元:赠送元」字符串数组（元口径），空/非数组时回退历史拼写 key，与 OrderService::calculateDepositBonus 一致
         $depositBonus = admin_setting('deposit_bonus', []);
         if (!is_array($depositBonus) || empty($depositBonus)) {
@@ -36,7 +39,7 @@ class CommController extends Controller
             'commission_distribution_l1' => admin_setting('commission_distribution_l1'),
             'commission_distribution_l2' => admin_setting('commission_distribution_l2'),
             'commission_distribution_l3' => admin_setting('commission_distribution_l3'),
-            'deposit_enable' => (int) admin_setting('deposit_enable', 1),
+            'deposit_enable' => $depositEnable,
             'deposit_min_amount' => $depositMinAmount,
             'deposit_max_amount' => $depositMaxAmount,
             'deposit_bonus' => $depositBonus,

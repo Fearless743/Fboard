@@ -508,10 +508,15 @@ fn notify(config: &Value, params: &HashMap<String, Value>) -> Option<Value> {
     if params.get("trade_status")?.as_str()? != "TRADE_SUCCESS" {
         return None;
     }
+    // money 缺失/非数值/负数/非有限时与验签失败同一出口，防止上层因 paid_amount 缺失跳过金额比对
+    let money: f64 = params.get("money")?.as_str()?.parse().ok()?;
+    if !money.is_finite() || money < 0.0 {
+        return None;
+    }
     Some(json!({
         "trade_no": params.get("out_trade_no")?.as_str()?,
         "callback_no": params.get("trade_no").and_then(|v| v.as_str()).unwrap_or(""),
-        "paid_amount": params.get("money").and_then(|v| v.as_str()).and_then(|v| v.parse::<f64>().ok()).map(|v| (v * 100.0).round() as i64),
+        "paid_amount": (money * 100.0).round() as i64,
     }))
 }
 
@@ -829,5 +834,43 @@ mod tests {
 
         params.insert("sign".into(), json!("bad"));
         assert!(notify(&config, &params).is_none());
+    }
+
+    fn signed_v1_notify_params(money: Option<&str>) -> HashMap<String, Value> {
+        let mut params: HashMap<String, Value> = HashMap::new();
+        params.insert("pid".into(), json!("1001"));
+        params.insert("out_trade_no".into(), json!("T1"));
+        params.insert("trade_no".into(), json!("C1"));
+        params.insert("trade_status".into(), json!("TRADE_SUCCESS"));
+        if let Some(money) = money {
+            params.insert("money".into(), json!(money));
+        }
+        let mut filtered: Vec<(String, String)> = params
+            .iter()
+            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+            .collect();
+        filtered.sort_by(|a, b| a.0.cmp(&b.0));
+        let query = filtered
+            .iter()
+            .map(|(k, v)| format!("{}={}", k, urlencoding::encode(v)))
+            .collect::<Vec<_>>()
+            .join("&");
+        params.insert("sign".into(), json!(util::md5_hex(&format!("{query}secret"))));
+        params
+    }
+
+    #[test]
+    fn notify_rejects_missing_or_non_numeric_money() {
+        // 签名正确但 money 缺失/非数值时 fail-closed，不得返回 verified 结果
+        assert!(notify(&config(), &signed_v1_notify_params(None)).is_none());
+        for bad in ["abc", "", "-1.00", "NaN", "inf"] {
+            assert!(
+                notify(&config(), &signed_v1_notify_params(Some(bad))).is_none(),
+                "money={bad:?} 应被拒"
+            );
+        }
+        // 合法 money 仍按 (money*100).round() 换算
+        let verified = notify(&config(), &signed_v1_notify_params(Some("12.34"))).unwrap();
+        assert_eq!(verified["paid_amount"], 1234);
     }
 }

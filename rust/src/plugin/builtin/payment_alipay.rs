@@ -27,7 +27,7 @@ fn config_fields() -> Value {
     })
 }
 
-fn wrap_pem(value: &str, label: &str) -> String {
+pub(crate) fn wrap_pem(value: &str, label: &str) -> String {
     if value.contains("BEGIN") {
         return value.trim().to_string();
     }
@@ -41,7 +41,7 @@ fn wrap_pem(value: &str, label: &str) -> String {
     format!("-----BEGIN {label}-----\n{wrapped}\n-----END {label}-----")
 }
 
-fn private_key(raw: &str) -> anyhow::Result<RsaPrivateKey> {
+pub(crate) fn private_key(raw: &str) -> anyhow::Result<RsaPrivateKey> {
     let raw = raw.trim();
     if raw.contains("BEGIN") {
         if raw.contains("BEGIN RSA PRIVATE KEY") {
@@ -57,19 +57,19 @@ fn private_key(raw: &str) -> anyhow::Result<RsaPrivateKey> {
     Ok(RsaPrivateKey::from_pkcs1_pem(&pkcs1)?)
 }
 
-fn public_key(raw: &str) -> anyhow::Result<RsaPublicKey> {
+pub(crate) fn public_key(raw: &str) -> anyhow::Result<RsaPublicKey> {
     let pem = wrap_pem(raw, "PUBLIC KEY");
     Ok(RsaPublicKey::from_public_key_pem(&pem)?)
 }
 
-fn sign(data: &str, private: &str) -> anyhow::Result<String> {
+pub(crate) fn sign(data: &str, private: &str) -> anyhow::Result<String> {
     let key = private_key(private)?;
     let signing = SigningKey::<Sha256>::new(key);
     let signature = signing.sign(data.as_bytes());
     Ok(base64::engine::general_purpose::STANDARD.encode(signature.to_bytes()))
 }
 
-fn verify(data: &str, signature: &str, public: &str) -> bool {
+pub(crate) fn verify(data: &str, signature: &str, public: &str) -> bool {
     let Ok(key) = public_key(public) else {
         return false;
     };

@@ -11,11 +11,31 @@ pub async fn scheduler(state: SharedState) {
     // Give the HTTP server a moment to start before doing heavy queries.
     tokio::time::sleep(Duration::from_secs(30)).await;
     loop {
-        if let Err(err) = run_once(&state).await {
-            tracing::warn!(error = %err, "reminder mail pass failed");
+        let state_for_pass = state.clone();
+        match spawn_pass(async move { run_once(&state_for_pass).await }).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "reminder mail pass failed");
+            }
+            Err(err) if err.is_panic() => {
+                tracing::error!(error = %err, "reminder mail pass panicked");
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "reminder mail pass task failed");
+            }
         }
         tokio::time::sleep(Duration::from_secs(1800)).await;
     }
+}
+
+/// Spawn one reminder pass so a panic inside `run_once` surfaces as a
+/// `JoinError` instead of unwinding (and killing) the scheduler loop.
+async fn spawn_pass<Fut>(fut: Fut) -> Result<Fut::Output, tokio::task::JoinError>
+where
+    Fut: std::future::Future + Send + 'static,
+    Fut::Output: Send + 'static,
+{
+    tokio::spawn(fut).await
 }
 
 struct ReminderUser {
@@ -181,6 +201,17 @@ pub async fn run_once(state: &SharedState) -> anyhow::Result<(usize, usize)> {
 
 #[cfg(test)]
 mod tests {
+    use super::spawn_pass;
+
+    #[tokio::test]
+    async fn spawned_panic_is_join_error_and_next_pass_runs() {
+        let err = spawn_pass(async { panic!("boom") }).await.unwrap_err();
+        assert!(err.is_panic());
+        // The caller survives the panic and a later pass still runs.
+        let ok: anyhow::Result<i32> = spawn_pass(async { Ok(42) }).await.unwrap();
+        assert_eq!(ok.unwrap(), 42);
+    }
+
     #[test]
     fn traffic_window_is_eighty_to_hundred() {
         let ratio_ok = 0.8f64;

@@ -142,6 +142,119 @@ impl MemoryCache {
     }
 }
 
+/// Redis-backed cache sharing the async contract of [`SharedCache`].
+/// Errors are fail-open: logged and treated as a miss/no-op.
+#[derive(Clone)]
+pub struct RedisCache {
+    manager: redis::aio::ConnectionManager,
+}
+
+#[derive(Clone)]
+pub enum SharedCache {
+    Memory(MemoryCache),
+    Redis(RedisCache),
+}
+
+impl SharedCache {
+    pub fn memory() -> Self {
+        Self::Memory(MemoryCache::default())
+    }
+
+    pub async fn from_redis_url(url: &str) -> anyhow::Result<Self> {
+        let client = redis::Client::open(url)?;
+        let manager = client.get_connection_manager().await?;
+        Ok(Self::Redis(RedisCache { manager }))
+    }
+
+    pub async fn get(&self, key: &str) -> Option<String> {
+        match self {
+            Self::Memory(cache) => cache.get(key),
+            Self::Redis(cache) => {
+                let mut conn = cache.manager.clone();
+                let result: redis::RedisResult<Option<String>> =
+                    redis::cmd("GET").arg(key).query_async(&mut conn).await;
+                match result {
+                    Ok(value) => value,
+                    Err(err) => {
+                        tracing::warn!(error = %err, key, "redis cache get failed");
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn put(&self, key: &str, value: &str, ttl_seconds: i64) {
+        match self {
+            Self::Memory(cache) => cache.put(key, value, ttl_seconds),
+            Self::Redis(cache) => {
+                let mut conn = cache.manager.clone();
+                let mut cmd = redis::cmd("SET");
+                cmd.arg(key).arg(value);
+                if ttl_seconds > 0 {
+                    cmd.arg("EX").arg(ttl_seconds);
+                }
+                let result: redis::RedisResult<()> = cmd.query_async(&mut conn).await;
+                if let Err(err) = result {
+                    tracing::warn!(error = %err, key, "redis cache put failed");
+                }
+            }
+        }
+    }
+
+    pub async fn forget(&self, key: &str) {
+        match self {
+            Self::Memory(cache) => cache.forget(key),
+            Self::Redis(cache) => {
+                let mut conn = cache.manager.clone();
+                let result: redis::RedisResult<i64> =
+                    redis::cmd("DEL").arg(key).query_async(&mut conn).await;
+                if let Err(err) = result {
+                    tracing::warn!(error = %err, key, "redis cache forget failed");
+                }
+            }
+        }
+    }
+
+    pub async fn increment(&self, key: &str, ttl_seconds: i64) -> i64 {
+        match self {
+            Self::Memory(cache) => cache.increment(key, ttl_seconds),
+            Self::Redis(cache) => {
+                let mut conn = cache.manager.clone();
+                let result: redis::RedisResult<i64> =
+                    redis::cmd("INCR").arg(key).query_async(&mut conn).await;
+                match result {
+                    Ok(value) => {
+                        // New key only: set expiry once (fixed window, no renewal).
+                        if value == 1 && ttl_seconds > 0 {
+                            let expire: redis::RedisResult<i64> = redis::cmd("EXPIRE")
+                                .arg(key)
+                                .arg(ttl_seconds)
+                                .query_async(&mut conn)
+                                .await;
+                            if let Err(err) = expire {
+                                tracing::warn!(error = %err, key, "redis cache expire failed");
+                            }
+                        }
+                        value
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, key, "redis cache increment failed");
+                        0
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn purge_expired(&self) {
+        match self {
+            Self::Memory(cache) => cache.purge_expired(),
+            Self::Redis(_) => {}
+        }
+    }
+}
+
 pub mod keys {
     pub fn password_error(email: &str) -> String {
         format!("PASSWORD_ERROR_LIMIT_{email}")
@@ -264,5 +377,73 @@ mod tests {
         cache.put("new", "v", 3600);
         assert_eq!(cache.get("new").as_deref(), Some("v"));
         assert_eq!(cache.get("live").as_deref(), Some("v"));
+    }
+
+    #[tokio::test]
+    async fn shared_memory_async_get_put_forget_increment() {
+        let cache = SharedCache::memory();
+        assert_eq!(cache.get("k").await, None);
+        cache.put("k", "v", 3600).await;
+        assert_eq!(cache.get("k").await.as_deref(), Some("v"));
+        cache.put("k", "v2", 3600).await;
+        assert_eq!(cache.get("k").await.as_deref(), Some("v2"));
+        cache.forget("k").await;
+        assert_eq!(cache.get("k").await, None);
+
+        assert_eq!(cache.increment("counter", 60).await, 1);
+        assert_eq!(cache.increment("counter", 60).await, 2);
+        assert_eq!(cache.get("counter").await.as_deref(), Some("2"));
+
+        // TTL<=0 means never expires (aligned with MemoryCache).
+        cache.put("forever", "v", 0).await;
+        assert_eq!(cache.get("forever").await.as_deref(), Some("v"));
+    }
+
+    #[tokio::test]
+    async fn shared_memory_async_expired_entry_restarts_increment() {
+        let cache = SharedCache::memory();
+        if let SharedCache::Memory(inner) = &cache {
+            inner
+                .inner
+                .insert("expired".to_owned(), ("999".to_owned(), now() - 1));
+            inner
+                .inner
+                .insert("gone".to_owned(), ("v".to_owned(), now() - 1));
+        }
+        assert_eq!(cache.get("gone").await, None);
+        assert_eq!(cache.increment("expired", 60).await, 1);
+        assert_eq!(cache.get("expired").await.as_deref(), Some("1"));
+        cache.purge_expired();
+    }
+
+    #[tokio::test]
+    async fn shared_redis_async_get_put_forget_increment() {
+        let Ok(url) = std::env::var("FBOARD_TEST_REDIS_URL") else {
+            return;
+        };
+        let cache = SharedCache::from_redis_url(&url).await.unwrap();
+        let suffix = format!(
+            "{}:{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let key = format!("fboard:test:shared-cache:{suffix}");
+        let counter = format!("{key}:counter");
+        cache.forget(&key).await;
+        cache.forget(&counter).await;
+
+        assert_eq!(cache.get(&key).await, None);
+        cache.put(&key, "v", 60).await;
+        assert_eq!(cache.get(&key).await.as_deref(), Some("v"));
+        assert_eq!(cache.increment(&counter, 60).await, 1);
+        assert_eq!(cache.increment(&counter, 60).await, 2);
+        assert_eq!(cache.get(&counter).await.as_deref(), Some("2"));
+        cache.forget(&key).await;
+        cache.forget(&counter).await;
+        assert_eq!(cache.get(&key).await, None);
+        cache.purge_expired();
     }
 }

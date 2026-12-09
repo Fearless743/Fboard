@@ -19,7 +19,7 @@ Fboard 面板的 Rust 重构核心。保留 `v2_*` MySQL 表结构、HTTP API、
 
 ## 设计基线
 
-- **数据库**：沿用 `v2_*` 表与字段（`rust/migrations/001_schema.sql`）。
+- **数据库**：沿用 `v2_*` 表与字段（`rust/migrations/001_schema.sql` 全量建表；`002_first_purchase.sql` 幂等加列，见「迁移」）。
 - **认证**：Sanctum 兼容。`personal_access_tokens.token = sha256(plain)`，客户端仍收到 `Bearer <plain>`。
 - **密码**：兼容 `bcrypt` 以及历史 `md5` / `sha256` / `md5salt` / `sha256salt`。
 - **响应**：`{status, message, data, error}`，admin SPA 与旧客户端无需改动。
@@ -35,6 +35,7 @@ set -a && . ./.env.rust && set +a
 # 建表（可重复执行）
 cargo run --manifest-path rust/Cargo.toml -- migrate
 cargo run --manifest-path rust/Cargo.toml -- migrate status
+```
 
 # 回滚（危险，会删除表，需要显式确认）
 FBOARD_ALLOW_DESTRUCTIVE=1 cargo run --manifest-path rust/Cargo.toml -- migrate down
@@ -42,6 +43,14 @@ FBOARD_ALLOW_DESTRUCTIVE=1 cargo run --manifest-path rust/Cargo.toml -- migrate 
 # 启动
 cargo run --manifest-path rust/Cargo.toml -- serve
 ```
+
+迁移版本：`001_schema.sql` 建表（`CREATE TABLE IF NOT EXISTS`，可重复执行）；`002_first_purchase.sql`
+为 `v2_user` 幂等加列 `is_first_purchase`（`TINYINT(1) NOT NULL DEFAULT 1`，返佣判定用）：
+加列走 `information_schema.COLUMNS` 守卫 + `PREPARE`/`EXECUTE`（列存在即跳过，不使用 MySQL
+不支持的 `ADD COLUMN IF NOT EXISTS`），随后两处回填 `UPDATE` 把非首购用户写为 0，重复执行
+无副作用；该迁移独立执行，仅依赖 001 建出的 `v2_user`/`v2_order`/`v2_commission_log` 三表，
+与 001 的 checksum 校验值不产生耦合（checksum 只记录自身 SQL）。回滚为 `DROP COLUMN
+is_first_purchase`（账本表 `v2_rust_migrations` 记录版本，漂移保护见生产手册第 3 节）。
 
 默认监听 `0.0.0.0:7001`。admin SPA 产物可选，目录默认 `public/assets/admin`；未构建时 `/{secure_path}` 返回说明页，API 不受影响。
 
@@ -99,7 +108,7 @@ plugins/
   "entry": "init.lua",
   "methods": [],
   "flags": [],
-  "permissions": ["http"],
+  "permissions": ["http", "db"],
   "http_allowlist": ["example.com"],
   "timeout_ms": 5000,
   "sha256": "optional sha256 of init.lua",
@@ -116,7 +125,7 @@ plugins/
 - `type`：`payment`、`protocol`、`output`、`feature`。
 - `methods`：支付插件可接受的 `v2_payment.payment` 名称。
 - `flags`：自定义订阅输出匹配的客户端 UA 关键字。
-- `permissions`：`http` 允许 `fboard.http.request`；`*` 允许全部 host 能力。
+- `permissions`：`http` 允许 `fboard.http.request`；`db` 允许 `fboard.db.query` / `fboard.db.execute`；`*` 允许全部 host 能力。
 - `http_allowlist`：可选的 HTTP 域名白名单，支持 `example.com` / `.example.com`。
 - `timeout_ms`：单次调用超时，默认 5000ms；通过 Lua VM hook 强制执行。
 - `sha256`：可选的 `init.lua` 完整性校验。
@@ -171,6 +180,22 @@ local resp = fboard.http.request({
 -- resp = { status = 200, body = "...", headers = {...} }
 ```
 
+需要 `permissions` 包含 `db`（或 `*`），参数为按序绑定的数组表（绝不拼接 SQL）；
+仅单条语句，禁止注释与多条语句；错误只回语句校验原因，不回显参数值：
+
+```lua
+-- fboard.db.query 仅允许 SELECT/WITH，结果集上限 500 行、单次查询 5s 超时
+local rows = fboard.db.query("SELECT id, email FROM v2_user WHERE id = ?", { 1 })
+-- rows = { { id = 1, email = "a@example.com" }, ... }（NULL 列不写入行表）
+
+-- fboard.db.execute 仅允许 INSERT/UPDATE/DELETE，返回受影响行数
+local affected = fboard.db.execute("UPDATE v2_user SET balance = balance + ? WHERE id = ?", { 100, 1 })
+```
+
+本机示例见 `plugins/demo`：`plugin.json` 声明 `permissions: ["db"]`，`init.lua` 的 `db.ping`
+方法执行 `SELECT 1 AS ok` 并返回 `{ ok = true, rows = 1, first_ok = 1 }`（失败时
+`{ ok = false, error = ... }`）；复制到 `plugins/` 后在管理端启用即可调用。
+
 Lua 状态仅加载 `string` / `table` / `math` / `utf8` / `coroutine`，不提供 `os`、`io`、`package`、`debug`；内存上限 64MB。插件在独立状态中执行，调用放入 blocking 线程，避免阻塞 Tokio worker。
 
 插件启用/停用、配置和上传在管理端完成；上传 zip 允许 `.lua`、`.json`、静态资源，解压后自动重新扫描。内置插件不可删除。
@@ -187,6 +212,26 @@ Lua 状态仅加载 `string` / `table` / `math` / `utf8` / `coroutine`，不提�
 - 流量重置与提醒邮件使用 Redis 分布式锁，多实例只执行一次。
 - 配置保存、插件上传/删除会通过 Redis 广播失效事件，其他实例自动刷新。
 - WebSocket 跨实例广播继续使用 Redis pub/sub。
+
+### 队列与统计口径
+
+四个系统端点均为真实计数（直接查 `failed_jobs` 等表），但 Rust 核心不跑 Laravel 队列：
+`waiting`/`active`/`delayed`/`processes`/`jobsPerMinute` 恒为 0（无可观测的 pending job）。
+
+- `/system/getSystemStatus`：`runtime` 为 `"rust"`，`users` 为 `v2_user` 实数；`schedule`
+  取缓存键 `SCHEDULE_LAST_CHECK_AT`（流量重置调度器每 60s 写入、TTL 300s，`now - 120 < ts`
+  判定新鲜，缺失或不可解析时降级为 `false`）；`php_version`/`laravel_version`/`horizon`
+  为 `null`，`memory`/`cpu` 为 `null`。
+- `/system/getQueueStats`：`failedJobs`/`recentJobs`（`failed_at >= now - 7 天`）/`failed`
+  为 `failed_jobs` 真实计数；`wait` 为空表，`periods` 固定 `recentJobs: 1`（分钟）/
+  `failedJobs: 10080`（周）。
+- `/system/getQueueWorkload`：按 `queue` 名聚合 `failed_jobs`（`connection` 维度折叠，
+  按 name 排序）；`length` 恒为 0（无 pending job），`wait` 退化为该队列的 failed 计数。
+- `/system/getHorizonFailedJobs`：分页 `current` 默认 1、`page_size` 钳制在 10..=100
+  （默认 20，非数字按缺失处理），列表取 `id, connection, queue, LEFT(exception, 500),
+  failed_at` 倒序，信封 `{data, total, current, page_size}` 与 PHP 逐字段一致。
+- 排行榜 `stat_ranking` 含上期对比 `previousValue`/`change`（`pct_change` 一位小数，
+  上期无流量时为 0）。
 
 ## 容器部署
 
@@ -411,7 +456,7 @@ FBOARD_ALLOW_DESTRUCTIVE=1 rust/scripts/backup.sh restore backups/fboard-backup-
 ### 8. 已知限制清单
 
 - 无内置自动 DB 备份调度：`backup.sh`（第 7 节）与第 1 节命令都靠外部计划任务触发，并验证可恢复。
-- 第三方 Lua 插件只能用现有宿主能力（JSON/HTTP/加密等）；需要直查库的插件须等宿主新增窄 API（见「Lua 插件」节），不要假设可任意访问 DB。
+- 第三方 Lua 插件宿主能力见「Lua 插件」节（JSON/HTTP/加密等）；直查库仅 `permissions` 含 `db` 的插件可用 `fboard.db` 窄 API（仅 SELECT/WITH 与 INSERT/UPDATE/DELETE、参数绑定、500 行上限、5s 超时），不能任意访问 DB。
 - 共享缓存条件见第 5 节：未接 Redis 时登录限流/邮箱验证码为单机内存、不跨实例共享；已接 Redis 时进 Redis 共享，但后端错误 fail-open，故障期限制可能放行。
 - `migrate down` 是删表回滚，需 `FBOARD_ALLOW_DESTRUCTIVE=1` 且仅用于测试/重建，生产回滚走第 6 节备份恢复。
 
@@ -427,8 +472,8 @@ cargo check
 
 ## 已知差异 / 后续工作
 
-- 管理端部分聚合统计（排行、队列、Horizon 面板）为简化实现。
-- 第三方 Lua 插件只提供 JSON/HTTP/加密等宿主能力；需要数据库访问的插件应通过宿主新增窄 API。
+- 管理端队列与 Horizon 面板为真实计数（直接查 `failed_jobs`），但 `waiting`/`active` 等 Laravel 队列指标 Rust 无对应物，恒 0；排行榜含上期对比 `previousValue`/`change`（见「队列与统计口径」）。
+- 第三方 Lua 插件宿主能力见「Lua 插件」节；数据库访问仅限 `permissions` 含 `db` 的插件，经 `fboard.db.query`/`fboard.db.execute`（语句白名单 + 参数绑定）。
 - Redis 未配置时按单实例运行；多实例务必配置 `REDIS_URL`。
 - 数据库迁移的回滚会删除表，仅用于测试/重建环境，生产升级前仍需备份。
 - 真实支付网关沙箱回归需在部署环境配置对应商户账号后执行；代码层面已覆盖签名/验签与 mock 网关测试。

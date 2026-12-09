@@ -120,10 +120,12 @@ pub async fn refresh_next_reset(pool: &MySqlPool, user_id: i64) -> anyhow::Resul
     Ok(())
 }
 
+type DueUserRow = (i64, Option<i64>, i64, i64, i64, i64, Option<i64>);
+
 /// One scheduler pass. Returns the number of users reset.
 pub async fn run_reset_pass(state: &SharedState) -> anyhow::Result<usize> {
     let settings = state.settings().await;
-    let due: Vec<(i64, Option<i64>, i64, i64, i64, i64, Option<i64>)> = sqlx::query_as(
+    let due: Vec<DueUserRow> = sqlx::query_as(
         "SELECT id, plan_id, u, d, transfer_enable, reset_count, next_reset_at FROM v2_user WHERE next_reset_at IS NOT NULL AND next_reset_at <= ? AND banned = 0",
     )
     .bind(util::now())
@@ -181,11 +183,22 @@ pub async fn scheduler(state: SharedState) {
         ticker.tick().await;
         state.cache.purge_expired();
         let state_for_task = state.clone();
-        let result = state
-            .run_exclusive("traffic:reset", 120, || async move {
-                run_reset_pass(&state_for_task).await
-            })
-            .await;
+        let joined = tokio::spawn(async move {
+            let state_for_run = state_for_task.clone();
+            state_for_task
+                .run_exclusive("traffic:reset", 120, || async move {
+                    run_reset_pass(&state_for_run).await
+                })
+                .await
+        })
+        .await;
+        let result = match joined {
+            Ok(result) => result,
+            Err(err) => {
+                tracing::error!(error = %err, "traffic reset scheduler panicked");
+                continue;
+            }
+        };
         match result {
             Some(Ok(0)) => {}
             Some(Ok(count)) => tracing::info!(count, "traffic reset scheduler"),

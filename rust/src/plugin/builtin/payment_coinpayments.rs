@@ -112,18 +112,21 @@ fn verify_notify(
         .and_then(|v| v.as_str())
         .unwrap_or_default();
     if status >= 100 || status == 2 {
+        // fail-closed：验签通过但金额缺失/非数值时不得返回 verified，否则上层会跳过金额比对
+        let amount = params
+            .get("amountf")
+            .and_then(|v| v.as_str())
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|a| a.is_finite());
+        let Some(amount) = amount else {
+            anyhow::bail!("CoinPayments IPN 金额缺失或无效");
+        };
         let mut result = json!({
             "trade_no": trade_no,
             "callback_no": callback,
             "custom_result": "IPN OK",
         });
-        if let Some(amount) = params
-            .get("amountf")
-            .and_then(|v| v.as_str())
-            .and_then(|v| v.parse::<f64>().ok())
-        {
-            result["paid_amount"] = json!((amount * 100.0).round() as i64);
-        }
+        result["paid_amount"] = json!((amount * 100.0).round() as i64);
         Ok(result)
     } else if status < 0 {
         anyhow::bail!("Payment Timed Out or Error")
@@ -220,5 +223,46 @@ mod tests {
         let sig = hmac_sha512_hex("secret", form_query(&entries).replace('\\', "").as_bytes());
         let result = verify_notify(&config, &params, &json!({"hmac": sig})).unwrap();
         assert_eq!(result["pending"], true);
+    }
+
+    fn signed_headers(params: &HashMap<String, Value>) -> Value {
+        let mut entries: Vec<(String, String)> = params
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string()))
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let sig = hmac_sha512_hex("secret", form_query(&entries).replace('\\', "").as_bytes());
+        json!({"hmac": sig})
+    }
+
+    fn base_params() -> HashMap<String, Value> {
+        let mut params: HashMap<String, Value> = HashMap::new();
+        params.insert("merchant".into(), json!("merchant"));
+        params.insert("status".into(), json!("100"));
+        params.insert("item_number".into(), json!("T1"));
+        params.insert("txn_id".into(), json!("C1"));
+        params
+    }
+
+    fn test_config() -> Value {
+        json!({
+            "coinpayments_merchant_id": "merchant",
+            "coinpayments_ipn_secret": "secret"
+        })
+    }
+
+    #[test]
+    fn rejects_signed_ipn_missing_amount() {
+        let params = base_params();
+        let headers = signed_headers(&params);
+        assert!(verify_notify(&test_config(), &params, &headers).is_err());
+    }
+
+    #[test]
+    fn rejects_signed_ipn_non_numeric_amount() {
+        let mut params = base_params();
+        params.insert("amountf".into(), json!("not-a-number"));
+        let headers = signed_headers(&params);
+        assert!(verify_notify(&test_config(), &params, &headers).is_err());
     }
 }

@@ -48,6 +48,16 @@ class Plugin extends AbstractPlugin implements PaymentInterface
                 'type' => 'string',
                 'description' => '支付类型，如: alipay, wxpay, qqpay 等，可自定义'
             ],
+            'submit_method' => [
+                'label' => '提交方式',
+                'type' => 'select',
+                'default' => 'get',
+                'options' => [
+                    ['value' => 'get', 'label' => 'GET（默认，参数显示在 URL）'],
+                    ['value' => 'post', 'label' => 'POST（参数不暴露在 URL）'],
+                ],
+                'description' => '提交到易支付网关的方式；默认 GET，网关要求 POST 时可切换。'
+            ],
         ];
     }
 
@@ -71,8 +81,18 @@ class Plugin extends AbstractPlugin implements PaymentInterface
         $params['sign'] = md5($str);
         $params['sign_type'] = 'MD5';
 
-        // submit.php 同时兼容 GET/POST；改用 POST 表单提交，避免订单参数与签名暴露在 URL 中
+        // submit.php 同时兼容 GET/POST，默认 GET；
+        // 需要避免订单参数与签名暴露在 URL 中时可在支付设置中切换为 POST。
         $action = rtrim($this->getConfig('url'), '/') . '/submit.php';
+        $submitMethod = strtolower((string) $this->getConfig('submit_method', 'get'));
+
+        if ($submitMethod !== 'post') {
+            return [
+                'type' => 1,
+                'data' => $action . '?' . http_build_query($params)
+            ];
+        }
+
         $form = sprintf('<form action="%s" method="post">', e($action));
         foreach ($params as $key => $value) {
             $form .= sprintf('<input type="hidden" name="%s" value="%s">', e($key), e($value));

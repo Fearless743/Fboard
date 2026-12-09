@@ -11,15 +11,15 @@ use Tests\TestCase;
  */
 class EpayNotifyTest extends TestCase
 {
-    private function makePlugin(string $key = 'test-secret'): Plugin
+    private function makePlugin(string $key = 'test-secret', array $config = []): Plugin
     {
         $plugin = new Plugin('Epay');
-        $plugin->setConfig([
+        $plugin->setConfig(array_merge([
             'url' => 'https://pay.example.com',
             'pid' => '1000',
             'key' => $key,
             'enabled' => true,
-        ]);
+        ], $config));
         return $plugin;
     }
 
@@ -211,11 +211,11 @@ class EpayNotifyTest extends TestCase
 
     public function test_pay_returns_auto_submitting_post_form(): void
     {
-        $plugin = $this->makePlugin();
+        $plugin = $this->makePlugin('test-secret', ['submit_method' => 'post']);
         $result = $plugin->pay([
             'trade_no' => 'ORDER-200',
             'total_amount' => 123400,
-            'notify_url' => 'https://panel.test/api/v1/guest/payment/notify/EPay/abc',
+            'notify_url' => 'https://panel.test/api/v1/guest/payment/notify/abc',
             'return_url' => 'https://panel.test/#/order/ORDER-200',
         ]);
 

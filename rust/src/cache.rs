@@ -152,7 +152,7 @@ pub struct RedisCache {
 #[derive(Clone)]
 pub enum SharedCache {
     Memory(MemoryCache),
-    Redis(RedisCache),
+    Redis(Box<RedisCache>), // Box 消 clippy large_enum_variant（RedisCache 320B >> Memory 24B）
 }
 
 impl SharedCache {
@@ -171,7 +171,7 @@ impl SharedCache {
         )
         .await
         .map_err(|_| anyhow::anyhow!("redis initial connection timed out after 10s"))??;
-        Ok(Self::Redis(RedisCache { manager }))
+        Ok(Self::Redis(Box::new(RedisCache { manager })))
     }
 
     pub async fn get(&self, key: &str) -> Option<String> {
@@ -577,11 +577,17 @@ mod tests {
         assert_eq!(redis.increment(&key, 5).await, 1);
         assert_eq!(memory.increment(&key, 5).await, 1);
         let short_pttl = pttl(&redis, &key).await;
-        assert!(short_pttl > 0 && short_pttl <= 5_000, "short PTTL expected, got {short_pttl}");
+        assert!(
+            short_pttl > 0 && short_pttl <= 5_000,
+            "short PTTL expected, got {short_pttl}"
+        );
         assert_eq!(redis.increment(&key, 3600).await, 2);
         assert_eq!(memory.increment(&key, 3600).await, 2);
         let long_pttl = pttl(&redis, &key).await;
-        assert!(long_pttl > 3_500_000, "PTTL must refresh to 3600s, got {long_pttl}");
+        assert!(
+            long_pttl > 3_500_000,
+            "PTTL must refresh to 3600s, got {long_pttl}"
+        );
         assert_eq!(redis.increment(&key, 3600).await, 3);
         assert_eq!(memory.increment(&key, 3600).await, 3);
         assert!(pttl(&redis, &key).await > 3_500_000);

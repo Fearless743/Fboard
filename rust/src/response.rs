@@ -10,14 +10,17 @@ pub fn ok(data: Value) -> Response {
     envelope(StatusCode::OK, "success", "操作成功", data)
 }
 
+#[allow(dead_code)]
 pub fn ok_msg(data: Value, message: &str) -> Response {
     envelope(StatusCode::OK, "success", message, data)
 }
 
+#[allow(dead_code)]
 pub fn created(data: Value) -> Response {
     envelope(StatusCode::CREATED, "success", "操作成功", data)
 }
 
+#[allow(dead_code)]
 pub fn text(body: impl Into<String>) -> Response {
     (
         StatusCode::OK,
@@ -67,6 +70,7 @@ pub fn str_field(v: &Value, key: &str) -> Option<String> {
     })
 }
 
+#[allow(dead_code)]
 pub fn i64_field(v: &Value, key: &str) -> Option<i64> {
     v.get(key).and_then(|v| match v {
         Value::Number(n) => n.as_i64(),
@@ -76,6 +80,7 @@ pub fn i64_field(v: &Value, key: &str) -> Option<i64> {
     })
 }
 
+#[allow(dead_code)]
 pub fn f64_field(v: &Value, key: &str) -> Option<f64> {
     v.get(key).and_then(|v| match v {
         Value::Number(n) => n.as_f64(),
@@ -84,6 +89,7 @@ pub fn f64_field(v: &Value, key: &str) -> Option<f64> {
     })
 }
 
+#[allow(dead_code)]
 pub fn bool_field(v: &Value, key: &str) -> Option<bool> {
     v.get(key).map(|v| match v {
         Value::Bool(b) => *b,
@@ -95,6 +101,7 @@ pub fn bool_field(v: &Value, key: &str) -> Option<bool> {
 
 /// Parse the `filter` query parameter used by the admin SPA:
 /// `filter[0][id]=email&filter[0][value]=x` (Laravel style) or JSON.
+#[allow(dead_code)]
 pub fn parse_filters(params: &std::collections::HashMap<String, String>) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for (k, v) in params {
@@ -130,6 +137,7 @@ pub fn parse_filters(params: &std::collections::HashMap<String, String>) -> Vec<
 }
 
 /// Parse `?sort=field&order=desc` or the SPA's `sort[0][field]` form.
+#[allow(dead_code)]
 pub fn parse_sort(params: &std::collections::HashMap<String, String>) -> (String, String) {
     let field = params
         .get("sort")
@@ -152,6 +160,7 @@ pub fn parse_sort(params: &std::collections::HashMap<String, String>) -> (String
     )
 }
 
+#[allow(dead_code)]
 pub fn sanitize_ident(s: &str) -> String {
     if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         s.to_string()
@@ -161,6 +170,7 @@ pub fn sanitize_ident(s: &str) -> String {
 }
 
 /// Shorthand for 404 when an affected row is zero.
+#[allow(dead_code)]
 pub fn require_affected(result: sqlx::mysql::MySqlQueryResult, what: &str) -> ApiResult<()> {
     if result.rows_affected() == 0 {
         Err(ApiError::not_found(format!("{what}不存在")))

@@ -132,7 +132,10 @@ fn clash_proxy(server: &Value) -> Option<Value> {
                 if !plugin.is_empty() {
                     out.insert("plugin".into(), json!(plugin));
                     if let Some(opts) = settings.get("plugin_opts").and_then(|v| v.as_str()) {
-                        out.insert("plugin-opts".into(), parse_plugin_opts(plugin, opts, &settings));
+                        out.insert(
+                            "plugin-opts".into(),
+                            parse_plugin_opts(plugin, opts, &settings),
+                        );
                     }
                 }
             }
@@ -259,9 +262,15 @@ fn clash_proxy(server: &Value) -> Option<Value> {
         }
         "snell" => {
             out.insert("type".into(), json!("snell"));
-            out.insert("psk".into(), settings.get("psk").cloned().unwrap_or_else(|| json!("")));
+            out.insert(
+                "psk".into(),
+                settings.get("psk").cloned().unwrap_or_else(|| json!("")),
+            );
             out.insert("client-id".into(), json!(password));
-            let version = settings.get("version").and_then(|v| v.as_i64()).unwrap_or(5);
+            let version = settings
+                .get("version")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(5);
             out.insert("version".into(), json!(version));
             out.insert("udp".into(), json!(true));
             if version == 5 {
@@ -334,7 +343,10 @@ fn apply_clash_network(out: &mut Map<String, Value>, settings: &Value) {
 
 pub(crate) fn clash_render(params: &Value) -> Option<String> {
     let app_name = setting(params, "app_name");
-    let templates = params.get("templates").cloned().unwrap_or_else(|| json!({}));
+    let templates = params
+        .get("templates")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
     let template_name = if params
         .get("client")
         .and_then(|v| v.get("name"))
@@ -355,8 +367,10 @@ pub(crate) fn clash_render(params: &Value) -> Option<String> {
             include_str!("../../../../resources/rules/default.clash.yaml").to_string()
         });
     let mut config: Value = serde_yaml::from_str(&template).unwrap_or_else(|_| {
-        serde_yaml::from_str(include_str!("../../../../resources/rules/default.clash.yaml"))
-            .unwrap_or_else(|_| json!({}))
+        serde_yaml::from_str(include_str!(
+            "../../../../resources/rules/default.clash.yaml"
+        ))
+        .unwrap_or_else(|_| json!({}))
     });
     if !config.is_object() {
         config = serde_yaml::from_str(include_str!(
@@ -386,7 +400,10 @@ pub(crate) fn clash_render(params: &Value) -> Option<String> {
         all.extend(proxy_values);
         object.insert("proxies".into(), Value::Array(all));
 
-        if let Some(groups) = object.get_mut("proxy-groups").and_then(|v| v.as_array_mut()) {
+        if let Some(groups) = object
+            .get_mut("proxy-groups")
+            .and_then(|v| v.as_array_mut())
+        {
             for group in groups {
                 let Some(group_obj) = group.as_object_mut() else {
                     continue;
@@ -517,9 +534,15 @@ fn singbox_outbound(server: &Value) -> Option<Value> {
             out.insert("tag".into(), json!(name));
             out.insert("server".into(), json!(host));
             out.insert("server_port".into(), port);
-            out.insert("psk".into(), settings.get("psk").cloned().unwrap_or_else(|| json!("")));
+            out.insert(
+                "psk".into(),
+                settings.get("psk").cloned().unwrap_or_else(|| json!("")),
+            );
             out.insert("userkey".into(), json!(password));
-            let version = settings.get("version").and_then(|v| v.as_i64()).unwrap_or(5);
+            let version = settings
+                .get("version")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(5);
             out.insert("version".into(), json!(version));
             if version == 5 {
                 if let Some(obfs) = settings.get("obfs").and_then(|v| v.as_str()) {
@@ -550,7 +573,10 @@ fn singbox_tls(settings: &Value) -> Value {
         out.insert("server_name".into(), json!(sni));
     }
     if let Some(insecure) = tls.get("allow_insecure") {
-        out.insert("insecure".into(), json!(bool_field(&json!({"v": insecure}), "v")));
+        out.insert(
+            "insecure".into(),
+            json!(bool_field(&json!({"v": insecure}), "v")),
+        );
     }
     if let Some(alpn) = tls.get("client_alpn").or_else(|| tls.get("alpn")) {
         out.insert("alpn".into(), alpn.clone());
@@ -606,7 +632,10 @@ fn singbox_transport(settings: &Value) -> Option<Value> {
 }
 
 fn singbox_render(params: &Value) -> Option<String> {
-    let templates = params.get("templates").cloned().unwrap_or_else(|| json!({}));
+    let templates = params
+        .get("templates")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
     let template = templates
         .get("singbox")
         .or_else(|| templates.get("sing-box"))
@@ -789,8 +818,9 @@ impl NativePlugin for ClashPlugin {
             builtin: true,
             path: None,
             config_fields: json!({}),
-            readme: "# Clash\n\n使用 `v2_subscribe_templates` 中的 `clash` 模板，缺省使用内置模板。"
-                .into(),
+            readme:
+                "# Clash\n\n使用 `v2_subscribe_templates` 中的 `clash` 模板，缺省使用内置模板。"
+                    .into(),
         }
     }
 
@@ -821,8 +851,9 @@ impl NativePlugin for SingBoxPlugin {
             builtin: true,
             path: None,
             config_fields: json!({}),
-            readme: "# SingBox\n\n使用 `v2_subscribe_templates` 中的 `singbox` 模板，缺省使用内置模板。"
-                .into(),
+            readme:
+                "# SingBox\n\n使用 `v2_subscribe_templates` 中的 `singbox` 模板，缺省使用内置模板。"
+                    .into(),
         }
     }
 
@@ -924,5 +955,4 @@ mod tests {
         assert_eq!(singbox["userkey"], "user-key");
         assert_eq!(singbox["obfs_mode"], "http");
     }
-
 }

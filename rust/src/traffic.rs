@@ -181,6 +181,10 @@ pub async fn scheduler(state: SharedState) {
     loop {
         ticker.tick().await;
         state.cache.purge_expired();
+        state
+            .cache
+            .put("SCHEDULE_LAST_CHECK_AT", &util::now().to_string(), 300)
+            .await;
         let state_for_task = state.clone();
         let joined = tokio::spawn(async move {
             let state_for_run = state_for_task.clone();

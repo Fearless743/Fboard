@@ -36,7 +36,6 @@ pub struct LuaPlugin {
     meta: PluginMeta,
     methods: Vec<String>,
     flags: Vec<String>,
-    permissions: Vec<String>,
     timeout_ms: u64,
     lua: Arc<Mutex<Lua>>,
 }
@@ -283,7 +282,6 @@ fn load_one(dir: &Path) -> Result<Option<Arc<dyn NativePlugin>>> {
         meta,
         methods,
         flags,
-        permissions,
         timeout_ms,
         lua: Arc::new(Mutex::new(lua)),
     })))
@@ -425,7 +423,7 @@ fn build_state(permissions: &[String], http_allowlist: &[String]) -> Result<Lua>
             }
             let response = request.send().map_err(mlua::Error::external)?;
             let status = response.status().as_u16();
-            let mut headers = lua.create_table()?;
+            let headers = lua.create_table()?;
             for (key, value) in response.headers() {
                 if let Ok(value) = value.to_str() {
                     headers.set(key.as_str(), value)?;
@@ -488,7 +486,7 @@ mod tests {
             end
             "#,
         );
-        let plugins = load(&[root.clone()]);
+        let plugins = load(std::slice::from_ref(&root));
         assert_eq!(plugins.len(), 1);
         let plugin = &plugins[0];
         assert_eq!(plugin.meta().code, "demo");
@@ -565,14 +563,14 @@ mod tests {
             r#"{{"code":"demo","name":"Demo","type":"feature","version":"1.0.0","sha256":"{sha}"}}"#
         );
         std::fs::write(root.join("demo/plugin.json"), manifest).unwrap();
-        assert_eq!(load(&[root.clone()]).len(), 1);
+        assert_eq!(load(std::slice::from_ref(&root)).len(), 1);
 
         std::fs::write(
             root.join("demo/plugin.json"),
             r#"{"code":"demo","name":"Demo","type":"feature","version":"1.0.0","sha256":"deadbeef"}"#,
         )
         .unwrap();
-        assert!(load(&[root.clone()]).is_empty());
+        assert!(load(std::slice::from_ref(&root)).is_empty());
         let _ = std::fs::remove_dir_all(root);
     }
 }

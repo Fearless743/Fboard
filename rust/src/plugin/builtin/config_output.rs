@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use base64::Engine;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use crate::plugin::{NativePlugin, PluginContext, PluginKind, PluginMeta};
 
@@ -178,17 +178,17 @@ fn surge_proxy(server: &Value, spaced: bool) -> Option<String> {
                 format!("{name}{sep}ss"),
                 host,
                 port,
-                format!(
-                    "encrypt-method={}",
-                    string_field(&settings, "cipher")
-                ),
+                format!("encrypt-method={}", string_field(&settings, "cipher")),
                 format!("password={password}"),
                 "tfo=true".into(),
                 "udp-relay=true".into(),
             ];
             if let Some(plugin) = settings.get("plugin").and_then(|v| v.as_str()) {
                 if plugin == "obfs" {
-                    let opts = settings.get("plugin_opts").and_then(|v| v.as_str()).unwrap_or("");
+                    let opts = settings
+                        .get("plugin_opts")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
                     for pair in opts.split(';').filter(|v| !v.is_empty()) {
                         if let Some((key, value)) = pair.split_once('=') {
                             match key.trim() {
@@ -224,7 +224,11 @@ fn surge_proxy(server: &Value, spaced: bool) -> Option<String> {
                     parts.push(format!("sni={sni}"));
                 }
             }
-            match settings.get("network").and_then(|v| v.as_str()).unwrap_or("tcp") {
+            match settings
+                .get("network")
+                .and_then(|v| v.as_str())
+                .unwrap_or("tcp")
+            {
                 "ws" | "httpupgrade" => {
                     parts.push("ws=true".into());
                     if let Some(path) = ws_path(&settings) {
@@ -284,7 +288,10 @@ fn surge_proxy(server: &Value, spaced: bool) -> Option<String> {
             Some(comma(parts))
         }
         "snell" => {
-            let version = settings.get("version").and_then(|v| v.as_i64()).unwrap_or(5);
+            let version = settings
+                .get("version")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(5);
             let psk = settings.get("psk").and_then(|v| v.as_str()).unwrap_or("");
             let mut parts = vec![
                 format!("{name}{sep}snell"),
@@ -302,7 +309,7 @@ fn surge_proxy(server: &Value, spaced: bool) -> Option<String> {
                     }
                 }
             }
-            return Some(comma(parts));
+            Some(comma(parts))
         }
         "anytls" => {
             let mut parts = vec![
@@ -362,7 +369,10 @@ fn surge_proxy(server: &Value, spaced: bool) -> Option<String> {
 
 fn surge_like(params: &Value, template_name: &str, default_template: &str, spaced: bool) -> String {
     let app = app_name(params);
-    let templates = params.get("templates").cloned().unwrap_or_else(|| json!({}));
+    let templates = params
+        .get("templates")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
     let mut config = templates
         .get(template_name)
         .and_then(|v| v.as_str())
@@ -378,10 +388,7 @@ fn surge_like(params: &Value, template_name: &str, default_template: &str, space
             proxies.push_str(&proxy);
         }
     }
-    let host = params
-        .get("host")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let host = params.get("host").and_then(|v| v.as_str()).unwrap_or("");
     config = config.replace("$subs_link", &subscribe_link(params));
     config = config.replace("$subs_domain", host);
     config = config.replace("$proxies", proxies.trim_end());
@@ -412,7 +419,10 @@ fn loon_proxy(server: &Value) -> Option<String> {
             ];
             if let Some(plugin) = settings.get("plugin").and_then(|v| v.as_str()) {
                 if plugin == "obfs" {
-                    let opts = settings.get("plugin_opts").and_then(|v| v.as_str()).unwrap_or("");
+                    let opts = settings
+                        .get("plugin_opts")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
                     for pair in opts.split(';').filter(|v| !v.is_empty()) {
                         if let Some((key, value)) = pair.split_once('=') {
                             match key.trim() {
@@ -448,7 +458,11 @@ fn loon_proxy(server: &Value) -> Option<String> {
                     parts.push(format!("tls-name={sni}"));
                 }
             }
-            match settings.get("network").and_then(|v| v.as_str()).unwrap_or("tcp") {
+            match settings
+                .get("network")
+                .and_then(|v| v.as_str())
+                .unwrap_or("tcp")
+            {
                 "ws" | "httpupgrade" => {
                     parts.push("transport=ws".into());
                     if let Some(path) = ws_path(&settings) {
@@ -477,7 +491,11 @@ fn loon_proxy(server: &Value) -> Option<String> {
                 "skip-cert-verify={}",
                 bool_field(&tls_settings(&settings), "allow_insecure")
             ));
-            match settings.get("network").and_then(|v| v.as_str()).unwrap_or("tcp") {
+            match settings
+                .get("network")
+                .and_then(|v| v.as_str())
+                .unwrap_or("tcp")
+            {
                 "ws" => {
                     parts.push("transport=ws".into());
                     if let Some(path) = ws_path(&settings) {
@@ -525,7 +543,10 @@ fn loon_proxy(server: &Value) -> Option<String> {
             Some(comma(parts))
         }
         "hysteria" => {
-            let version = settings.get("version").and_then(|v| v.as_i64()).unwrap_or(1);
+            let version = settings
+                .get("version")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(1);
             if version != 2 {
                 return None;
             }
@@ -543,7 +564,10 @@ fn loon_proxy(server: &Value) -> Option<String> {
             Some(comma(parts))
         }
         "snell" => {
-            let version = settings.get("version").and_then(|v| v.as_i64()).unwrap_or(5);
+            let version = settings
+                .get("version")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(5);
             let psk = settings.get("psk").and_then(|v| v.as_str()).unwrap_or("");
             let mut parts = vec![
                 format!("{name}=snell"),
@@ -561,7 +585,7 @@ fn loon_proxy(server: &Value) -> Option<String> {
                     }
                 }
             }
-            return Some(comma(parts));
+            Some(comma(parts))
         }
         "anytls" => {
             let mut parts = vec![
@@ -615,7 +639,10 @@ fn qx_proxy(server: &Value) -> Option<String> {
     let uuid = string_field(server, "uuid");
     let settings = settings(server);
     let tls = settings.get("tls").and_then(|v| v.as_i64()).unwrap_or(0);
-    let network = settings.get("network").and_then(|v| v.as_str()).unwrap_or("tcp");
+    let network = settings
+        .get("network")
+        .and_then(|v| v.as_str())
+        .unwrap_or("tcp");
 
     let mut parts = match ty.as_str() {
         "shadowsocks" => vec![
@@ -647,7 +674,10 @@ fn qx_proxy(server: &Value) -> Option<String> {
             "over-tls=true".into(),
         ],
         "snell" => {
-            let version = settings.get("version").and_then(|v| v.as_i64()).unwrap_or(5);
+            let version = settings
+                .get("version")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(5);
             let psk = settings.get("psk").and_then(|v| v.as_str()).unwrap_or("");
             let mut parts = vec![
                 format!("snell={host}:{port}"),
@@ -698,7 +728,11 @@ fn qx_proxy(server: &Value) -> Option<String> {
     if matches!(ty.as_str(), "vmess" | "vless" | "trojan" | "socks" | "http") {
         match network {
             "ws" | "httpupgrade" => {
-                parts.push(if tls > 0 { "obfs=wss".into() } else { "obfs=ws".into() });
+                parts.push(if tls > 0 {
+                    "obfs=wss".into()
+                } else {
+                    "obfs=ws".into()
+                });
                 if let Some(path) = ws_path(&settings) {
                     parts.push(format!("obfs-uri={path}"));
                 }
@@ -748,7 +782,9 @@ impl NativePlugin for SurgePlugin {
             builtin: true,
             path: None,
             config_fields: json!({}),
-            readme: "# Surge\n\n使用 `v2_subscribe_templates` 中的 `surge` 模板，缺省使用内置模板。".into(),
+            readme:
+                "# Surge\n\n使用 `v2_subscribe_templates` 中的 `surge` 模板，缺省使用内置模板。"
+                    .into(),
         }
     }
 
@@ -955,7 +991,12 @@ mod tests {
 
     #[test]
     fn surge_contains_template_sections_and_proxies() {
-        let body = surge_like(&params(), "surge", include_str!("../../../../resources/rules/default.surge.conf"), true);
+        let body = surge_like(
+            &params(),
+            "surge",
+            include_str!("../../../../resources/rules/default.surge.conf"),
+            true,
+        );
         assert!(body.contains("SS = ss"));
         assert!(body.contains("VM = vmess"));
         assert!(body.contains("TJ = trojan"));
@@ -971,7 +1012,9 @@ mod tests {
         assert!(loon.contains("TJ=trojan"));
         let qx = qx_render(&params());
         let raw = String::from_utf8(
-            base64::engine::general_purpose::STANDARD.decode(qx).unwrap(),
+            base64::engine::general_purpose::STANDARD
+                .decode(qx)
+                .unwrap(),
         )
         .unwrap();
         assert!(raw.contains("shadowsocks=ss.example.com:8388"));
@@ -997,5 +1040,4 @@ mod tests {
         assert!(qx.contains("snell=sn.example.com:930"));
         assert!(qx.contains("client-id=user-key"));
     }
-
 }

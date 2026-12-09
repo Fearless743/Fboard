@@ -166,9 +166,7 @@ fn return_url_enabled(config: &Value) -> bool {
     match config.get("return_url_enabled") {
         Some(Value::Bool(v)) => *v,
         Some(Value::Number(v)) => v.as_i64() != Some(0),
-        Some(Value::String(v)) => {
-            !(v == "0" || v.eq_ignore_ascii_case("false"))
-        }
+        Some(Value::String(v)) => !(v == "0" || v.eq_ignore_ascii_case("false")),
         _ => true,
     }
 }
@@ -188,7 +186,10 @@ fn base_params(
 ) -> Option<Vec<(String, String)>> {
     let pid = config.get("pid").and_then(|v| v.as_str())?;
     let mut params: Vec<(String, String)> = vec![
-        ("money".into(), format!("{:.2}", amount_cents as f64 / 100.0)),
+        (
+            "money".into(),
+            format!("{:.2}", amount_cents as f64 / 100.0),
+        ),
         ("name".into(), trade_no.into()),
         ("notify_url".into(), notify_url.into()),
         ("out_trade_no".into(), trade_no.into()),
@@ -221,7 +222,14 @@ fn signed_params(
     client_ip: &str,
 ) -> Option<Vec<(String, String)>> {
     let key = config.get("key").and_then(|v| v.as_str())?;
-    let mut params = base_params(config, trade_no, amount_cents, notify_url, return_url, client_ip)?;
+    let mut params = base_params(
+        config,
+        trade_no,
+        amount_cents,
+        notify_url,
+        return_url,
+        client_ip,
+    )?;
     params.sort_by(|a, b| a.0.cmp(&b.0));
     let query = params
         .iter()
@@ -302,12 +310,14 @@ fn v2_result(resp: &Value) -> Option<Value> {
         (Some("qrcode"), Some(info)) => Some(json!({"type": 0, "data": info})),
         (Some("html"), Some(info)) => Some(json!({"type": 2, "data": info})),
         (Some(_), _) => None,
-        _ => [("payurl", 1), ("qrcode", 0)].iter().find_map(|(field, ty)| {
-            resp.get(*field)
-                .and_then(|v| v.as_str())
-                .filter(|v| !v.is_empty())
-                .map(|data| json!({"type": ty, "data": data}))
-        }),
+        _ => [("payurl", 1), ("qrcode", 0)]
+            .iter()
+            .find_map(|(field, ty)| {
+                resp.get(*field)
+                    .and_then(|v| v.as_str())
+                    .filter(|v| !v.is_empty())
+                    .map(|data| json!({"type": ty, "data": data}))
+            }),
     }
 }
 
@@ -328,8 +338,15 @@ async fn pay_v2(
         .and_then(|v| v.as_str())
         .filter(|v| !v.trim().is_empty())
         .ok_or_else(|| anyhow::anyhow!("EPay V2 商户私钥未配置"))?;
-    let mut params = base_params(config, trade_no, amount_cents, notify_url, return_url, client_ip)
-        .ok_or_else(|| anyhow::anyhow!("EPay 配置不完整"))?;
+    let mut params = base_params(
+        config,
+        trade_no,
+        amount_cents,
+        notify_url,
+        return_url,
+        client_ip,
+    )
+    .ok_or_else(|| anyhow::anyhow!("EPay 配置不完整"))?;
     // 跳转模式用 method=jump 只回跳转 url；二维码模式用 web 由网关按设备返回，响应以 pay_type 为准
     params.push((
         "method".into(),
@@ -354,7 +371,10 @@ async fn pay_v2(
         .await?
         .json()
         .await?;
-    let code_ok = resp.get("code").map(|c| c.as_i64() == Some(0) || c.as_str() == Some("0")) == Some(true);
+    let code_ok = resp
+        .get("code")
+        .map(|c| c.as_i64() == Some(0) || c.as_str() == Some("0"))
+        == Some(true);
     if !code_ok {
         anyhow::bail!(
             "{}",
@@ -370,10 +390,9 @@ async fn pay_v2(
         .get("platform_public_key")
         .and_then(|v| v.as_str())
         .filter(|v| !v.trim().is_empty());
-    if let (Some(public_key), Some(resp_sign)) = (
-        public_key,
-        resp.get("sign").and_then(|v| v.as_str()),
-    ) {
+    if let (Some(public_key), Some(resp_sign)) =
+        (public_key, resp.get("sign").and_then(|v| v.as_str()))
+    {
         if !verify(&signable_value(&resp), resp_sign, public_key) {
             anyhow::bail!("网关响应验签失败");
         }
@@ -382,7 +401,11 @@ async fn pay_v2(
     if let Some(result) = v2_result(&resp) {
         return Ok(result);
     }
-    if let Some(pay_type) = resp.get("pay_type").and_then(|v| v.as_str()).filter(|v| !v.is_empty()) {
+    if let Some(pay_type) = resp
+        .get("pay_type")
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.is_empty())
+    {
         anyhow::bail!("网关返回不支持的支付方式：{pay_type}");
     }
     anyhow::bail!(
@@ -408,10 +431,26 @@ async fn pay(
         .ok_or_else(|| anyhow::anyhow!("EPay 配置不完整"))?;
     let base = url.trim_end_matches('/');
     if is_v2(config) {
-        return pay_v2(config, trade_no, amount_cents, notify_url, return_url, client_ip, base).await;
+        return pay_v2(
+            config,
+            trade_no,
+            amount_cents,
+            notify_url,
+            return_url,
+            client_ip,
+            base,
+        )
+        .await;
     }
-    let params = signed_params(config, trade_no, amount_cents, notify_url, return_url, client_ip)
-        .ok_or_else(|| anyhow::anyhow!("EPay 配置不完整"))?;
+    let params = signed_params(
+        config,
+        trade_no,
+        amount_cents,
+        notify_url,
+        return_url,
+        client_ip,
+    )
+    .ok_or_else(|| anyhow::anyhow!("EPay 配置不完整"))?;
 
     // 统一走 mapi.php 下单；旧 submit_method/未知 pay_mode 回落跳转模式
     let qrcode_mode = config.get("pay_mode").and_then(|v| v.as_str()) == Some("qrcode");
@@ -486,7 +525,15 @@ mod tests {
 
     #[test]
     fn signed_params_signs_clientip_when_present() {
-        let params = signed_params(&config(), "T1", 1234, "https://panel/notify", "https://panel/return", "203.0.113.7").unwrap();
+        let params = signed_params(
+            &config(),
+            "T1",
+            1234,
+            "https://panel/notify",
+            "https://panel/return",
+            "203.0.113.7",
+        )
+        .unwrap();
         assert!(params.contains(&("clientip".to_string(), "203.0.113.7".to_string())));
         assert!(params.contains(&("money".to_string(), "12.34".to_string())));
         assert!(params.contains(&("sign_type".to_string(), "MD5".to_string())));
@@ -497,14 +544,30 @@ mod tests {
         assert!(params.contains(&("sign".to_string(), expected)));
 
         // 无 IP 时不带 clientip，避免空值参与签名
-        let params = signed_params(&config(), "T1", 1234, "https://panel/notify", "https://panel/return", "").unwrap();
+        let params = signed_params(
+            &config(),
+            "T1",
+            1234,
+            "https://panel/notify",
+            "https://panel/return",
+            "",
+        )
+        .unwrap();
         assert!(!params.iter().any(|(k, _)| k == "clientip"));
     }
 
     #[test]
     fn return_url_toggle_controls_param_and_signature() {
         // 缺省启用：带 return_url 且参与签名（与既有签名期望一致）
-        let params = signed_params(&config(), "T1", 1234, "https://panel/notify", "https://panel/return", "").unwrap();
+        let params = signed_params(
+            &config(),
+            "T1",
+            1234,
+            "https://panel/notify",
+            "https://panel/return",
+            "",
+        )
+        .unwrap();
         assert!(params.contains(&("return_url".to_string(), "https://panel/return".to_string())));
 
         // "0"/false 禁用：不带参数，签名也不覆盖该字段
@@ -512,7 +575,15 @@ mod tests {
             let mut cfg = config();
             cfg["return_url_enabled"] = off;
             assert!(!return_url_enabled(&cfg));
-            let params = signed_params(&cfg, "T1", 1234, "https://panel/notify", "https://panel/return", "").unwrap();
+            let params = signed_params(
+                &cfg,
+                "T1",
+                1234,
+                "https://panel/notify",
+                "https://panel/return",
+                "",
+            )
+            .unwrap();
             assert!(!params.iter().any(|(k, _)| k == "return_url"));
             let expected = util::md5_hex(
                 "money=12.34&name=T1&notify_url=https%3A%2F%2Fpanel%2Fnotify&out_trade_no=T1&pid=1001secret",
@@ -557,20 +628,45 @@ mod tests {
     fn mapi_result_selects_field_by_mode_with_fallback() {
         // 跳转模式：payurl > urlscheme > qrcode
         let r = mapi_result(&json!({"code": 1, "qrcode": "qr1", "payurl": "pu1"}), false).unwrap();
-        assert_eq!((r["type"].as_i64(), r["data"].as_str()), (Some(1), Some("pu1")));
-        let r = mapi_result(&json!({"code": "1", "urlscheme": "us1", "qrcode": "qr1"}), false).unwrap();
-        assert_eq!((r["type"].as_i64(), r["data"].as_str()), (Some(1), Some("us1")));
+        assert_eq!(
+            (r["type"].as_i64(), r["data"].as_str()),
+            (Some(1), Some("pu1"))
+        );
+        let r = mapi_result(
+            &json!({"code": "1", "urlscheme": "us1", "qrcode": "qr1"}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            (r["type"].as_i64(), r["data"].as_str()),
+            (Some(1), Some("us1"))
+        );
         let r = mapi_result(&json!({"code": 1, "qrcode": "qr1"}), false).unwrap();
-        assert_eq!((r["type"].as_i64(), r["data"].as_str()), (Some(0), Some("qr1")));
+        assert_eq!(
+            (r["type"].as_i64(), r["data"].as_str()),
+            (Some(0), Some("qr1"))
+        );
 
         // 二维码模式：qrcode > payurl > urlscheme
         let r = mapi_result(&json!({"code": 1, "qrcode": "qr1", "payurl": "pu1"}), true).unwrap();
-        assert_eq!((r["type"].as_i64(), r["data"].as_str()), (Some(0), Some("qr1")));
+        assert_eq!(
+            (r["type"].as_i64(), r["data"].as_str()),
+            (Some(0), Some("qr1"))
+        );
         let r = mapi_result(&json!({"code": 1, "payurl": "pu1"}), true).unwrap();
-        assert_eq!((r["type"].as_i64(), r["data"].as_str()), (Some(1), Some("pu1")));
+        assert_eq!(
+            (r["type"].as_i64(), r["data"].as_str()),
+            (Some(1), Some("pu1"))
+        );
 
         // 失败码 / 无支付字段
-        assert_eq!(mapi_result(&json!({"code": 0, "msg": "商户不存在", "qrcode": "qr1"}), true), None);
+        assert_eq!(
+            mapi_result(
+                &json!({"code": 0, "msg": "商户不存在", "qrcode": "qr1"}),
+                true
+            ),
+            None
+        );
         assert_eq!(mapi_result(&json!({"code": 1}), false), None);
     }
 
@@ -589,20 +685,42 @@ mod tests {
     #[test]
     fn v2_result_maps_pay_types() {
         let cases = [
-            (json!({"pay_type": "jump", "pay_info": "https://pay/1"}), 1, "https://pay/1"),
-            (json!({"pay_type": "urlscheme", "pay_info": "weixin://dl/x"}), 1, "weixin://dl/x"),
-            (json!({"pay_type": "qrcode", "pay_info": "weixin://wxpay/x"}), 0, "weixin://wxpay/x"),
-            (json!({"pay_type": "html", "pay_info": "<form>x</form>"}), 2, "<form>x</form>"),
+            (
+                json!({"pay_type": "jump", "pay_info": "https://pay/1"}),
+                1,
+                "https://pay/1",
+            ),
+            (
+                json!({"pay_type": "urlscheme", "pay_info": "weixin://dl/x"}),
+                1,
+                "weixin://dl/x",
+            ),
+            (
+                json!({"pay_type": "qrcode", "pay_info": "weixin://wxpay/x"}),
+                0,
+                "weixin://wxpay/x",
+            ),
+            (
+                json!({"pay_type": "html", "pay_info": "<form>x</form>"}),
+                2,
+                "<form>x</form>",
+            ),
         ];
         for (resp, ty, info) in cases {
             let r = v2_result(&resp).unwrap();
-            assert_eq!((r["type"].as_i64(), r["data"].as_str()), (Some(ty), Some(info)));
+            assert_eq!(
+                (r["type"].as_i64(), r["data"].as_str()),
+                (Some(ty), Some(info))
+            );
         }
         // jsapi 等网页端不支持的类型返回 None（由 pay_v2 报不支持）
         assert!(v2_result(&json!({"pay_type": "jsapi", "pay_info": "{}"})).is_none());
         // 无 pay_type 时回落 payurl/qrcode 字段
         let r = v2_result(&json!({"payurl": "https://pay/9"})).unwrap();
-        assert_eq!((r["type"].as_i64(), r["data"].as_str()), (Some(1), Some("https://pay/9")));
+        assert_eq!(
+            (r["type"].as_i64(), r["data"].as_str()),
+            (Some(1), Some("https://pay/9"))
+        );
         assert!(v2_result(&json!({"pay_type": "jump"})).is_none());
     }
 
@@ -614,7 +732,10 @@ mod tests {
         let public = rsa::RsaPublicKey::from(&private);
         (
             private.to_pkcs1_pem(LineEnding::LF).unwrap().to_string(),
-            public.to_public_key_pem(LineEnding::LF).unwrap().to_string(),
+            public
+                .to_public_key_pem(LineEnding::LF)
+                .unwrap()
+                .to_string(),
         )
     }
 
@@ -636,7 +757,10 @@ mod tests {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string()))
                 .collect();
-            params.insert("sign".into(), json!(sign(&signable_string(&pairs), sign_pem).unwrap()));
+            params.insert(
+                "sign".into(),
+                json!(sign(&signable_string(&pairs), sign_pem).unwrap()),
+            );
             params.insert("sign_type".into(), json!("RSA"));
             params
         };
@@ -694,7 +818,10 @@ mod tests {
             .map(|(k, v)| format!("{}={}", k, urlencoding::encode(v)))
             .collect::<Vec<_>>()
             .join("&");
-        params.insert("sign".into(), json!(util::md5_hex(&format!("{query}secret"))));
+        params.insert(
+            "sign".into(),
+            json!(util::md5_hex(&format!("{query}secret"))),
+        );
         let verified = notify(&config, &params).unwrap();
         assert_eq!(verified["trade_no"], "T1");
         assert_eq!(verified["callback_no"], "C1");

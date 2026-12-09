@@ -915,6 +915,7 @@ pub async fn servers_get_nodes(
                 server.r#type.to_uppercase(),
                 server.id
             ))
+            .await
             .and_then(|v| v.parse::<i64>().ok());
         let online = state
             .cache
@@ -922,6 +923,7 @@ pub async fn servers_get_nodes(
                 &server.r#type,
                 server.id,
             ))
+            .await
             .and_then(|v| v.parse::<i64>().ok())
             .unwrap_or(0);
         let mut item = server_admin_json(&server);

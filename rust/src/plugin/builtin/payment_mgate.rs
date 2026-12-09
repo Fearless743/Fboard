@@ -18,7 +18,9 @@ fn config_fields() -> Value {
 }
 
 async fn create_payment(config: &Value, order: &Value) -> anyhow::Result<Value> {
-    let url = config_str(config, "mgate_url").trim_end_matches('/').to_string();
+    let url = config_str(config, "mgate_url")
+        .trim_end_matches('/')
+        .to_string();
     let app_id = config_str(config, "mgate_app_id");
     let secret = config_str(config, "mgate_app_secret");
     if url.is_empty() || app_id.is_empty() || secret.is_empty() {
@@ -170,8 +172,7 @@ impl NativePlugin for MgatePlugin {
                     .and_then(|v| v.as_object())
                     .map(|map| map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
                     .unwrap_or_default();
-                verify_notify(&config, &values)
-                    .ok_or_else(|| anyhow::anyhow!("MGate 验签失败"))
+                verify_notify(&config, &values).ok_or_else(|| anyhow::anyhow!("MGate 验签失败"))
             }
             other => anyhow::bail!("unsupported method: {other}"),
         }

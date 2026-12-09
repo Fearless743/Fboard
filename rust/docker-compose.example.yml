@@ -1,3 +1,22 @@
+# Fboard 生产部署示例（docker-compose.example.yml）
+#
+# 首次启动：
+#   1. 准备 .env（compose 默认读取 compose 文件所在目录 rust/.env，或用 --env-file 指定）：
+#        cp rust/.env.example rust/.env   # 若该模板存在；否则按下方清单自建
+#   2. 在 .env 填入以下必填变量（缺任一，`docker compose ... config` 即报错）：
+#        DB_PASSWORD, APP_KEY, APP_URL,
+#        MARIADB_ROOT_PASSWORD, MARIADB_PASSWORD, REDIS_PASSWORD
+#      可选变量（缺省为空）：FBOARD_CORS_ORIGINS, FBOARD_METRICS_TOKEN
+#   3. 启动：docker compose -f rust/docker-compose.example.yml up -d --build
+#      FBOARD_AUTO_MIGRATE=1 时首次启动自动执行迁移；也可手动：
+#        docker compose -f rust/docker-compose.example.yml run --rm fboard migrate
+#
+# 密钥一致性（同源）：app 的 DB_USERNAME/DB_PASSWORD 与 mariadb 的
+# MARIADB_USER/MARIADB_PASSWORD 是同一对账号口令，必须在 .env 中设为
+# 相同的值（MARIADB_PASSWORD 与 DB_PASSWORD 同值、用户名同为 fboard），
+# 否则 app 无法连接数据库。
+# read_only 安全加固下，容器可写路径仅剩挂卷目录：/app/plugins 与
+# /app/storage 已分别挂 plugins/uploads 卷，/tmp 已加 tmpfs。
 services:
   fboard:
     build:
@@ -16,17 +35,29 @@ services:
       DB_PORT: "3306"
       DB_DATABASE: fboard
       DB_USERNAME: fboard
-      DB_PASSWORD: change-me
-      APP_URL: http://127.0.0.1:7001
-      APP_KEY: change-me-to-the-existing-panel-app-key
-      REDIS_URL: redis://redis:6379/0
+      DB_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD is required}
+      APP_URL: ${APP_URL:?APP_URL is required}
+      APP_KEY: ${APP_KEY:?}
+      REDIS_URL: redis://:${REDIS_PASSWORD:?}@redis:6379/0
       FBOARD_PLUGIN_DIRS: /app/plugins
       FBOARD_LOG: info
+      FBOARD_ENV: production
+      FBOARD_AUTO_MIGRATE: "1"
+      FBOARD_REQUIRE_REDIS: "1"
+      FBOARD_CORS_ORIGINS: ${FBOARD_CORS_ORIGINS:-}
+      FBOARD_METRICS_TOKEN: ${FBOARD_METRICS_TOKEN:-}
     ports:
       - "7001:7001"
     volumes:
       - plugins:/app/plugins
       - uploads:/app/storage
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    mem_limit: 1g
+    cpus: "2.0"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7001/healthz"]
       interval: 30s
@@ -38,10 +69,11 @@ services:
     image: mariadb:11
     restart: unless-stopped
     environment:
-      MARIADB_ROOT_PASSWORD: root-change-me
+      MARIADB_ROOT_PASSWORD: ${MARIADB_ROOT_PASSWORD:?}
       MARIADB_DATABASE: fboard
       MARIADB_USER: fboard
-      MARIADB_PASSWORD: change-me
+      # 必须与 app 的 DB_PASSWORD 同值（同源），见顶部注释
+      MARIADB_PASSWORD: ${MARIADB_PASSWORD:?}
     volumes:
       - mariadb:/var/lib/mysql
     healthcheck:
@@ -53,11 +85,13 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes"]
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?}", "--appendonly", "yes"]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?}
     volumes:
       - redis:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
       interval: 5s
       timeout: 3s
       retries: 20

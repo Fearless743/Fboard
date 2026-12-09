@@ -1,7 +1,6 @@
 use std::time::Duration;
 
 use chrono::{Datelike, TimeZone, Timelike};
-use serde_json::Value;
 use sqlx::MySqlPool;
 
 use crate::models::PlanRow;
@@ -35,7 +34,7 @@ pub fn next_reset_at(from: i64, method: i64, anchor_day: Option<u32>) -> Option<
                 (dt.year(), dt.month() + 1)
             };
             chrono::Local
-                .with_ymd_and_hms(year, month as u32, 1, 0, 0, 0)
+                .with_ymd_and_hms(year, month, 1, 0, 0, 0)
                 .single()?
         }
         RESET_FIRST_DAY_YEAR => chrono::Local
@@ -206,16 +205,6 @@ pub async fn scheduler(state: SharedState) {
             None => tracing::debug!("traffic reset skipped: another instance holds the lock"),
         }
     }
-}
-
-/// Convenience: parse `virtual_nodes` from protocol settings (kept for parity
-/// with the legacy panel's virtual-node feature).
-pub fn virtual_nodes(settings: &Value) -> Vec<Value> {
-    settings
-        .get("virtual_nodes")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

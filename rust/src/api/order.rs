@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use axum::extract::{ConnectInfo, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
@@ -62,7 +62,12 @@ fn new_period(period: &str) -> String {
     .to_string()
 }
 
-fn order_json(order: &OrderRow, plan: Option<&PlanRow>, payment: Option<&PaymentRow>, settings: &crate::settings::Settings) -> Value {
+fn order_json(
+    order: &OrderRow,
+    plan: Option<&PlanRow>,
+    payment: Option<&PaymentRow>,
+    settings: &crate::settings::Settings,
+) -> Value {
     let is_deposit = order.period == PERIOD_DEPOSIT || order.r#type == TYPE_DEPOSIT;
     json!({
         "id": order.id,
@@ -106,21 +111,22 @@ pub async fn fetch(
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult<Response> {
     let status: Option<i64> = query.get("status").and_then(|v| v.parse().ok());
-    let rows: Vec<OrderRow> = match status {
-        Some(status) => {
-            sqlx::query_as("SELECT * FROM v2_order WHERE user_id = ? AND status = ? ORDER BY created_at DESC")
-                .bind(user.id)
-                .bind(status)
-                .fetch_all(&state.db)
-                .await?
-        }
-        None => {
-            sqlx::query_as("SELECT * FROM v2_order WHERE user_id = ? ORDER BY created_at DESC")
-                .bind(user.id)
-                .fetch_all(&state.db)
-                .await?
-        }
-    };
+    let rows: Vec<OrderRow> =
+        match status {
+            Some(status) => sqlx::query_as(
+                "SELECT * FROM v2_order WHERE user_id = ? AND status = ? ORDER BY created_at DESC",
+            )
+            .bind(user.id)
+            .bind(status)
+            .fetch_all(&state.db)
+            .await?,
+            None => {
+                sqlx::query_as("SELECT * FROM v2_order WHERE user_id = ? ORDER BY created_at DESC")
+                    .bind(user.id)
+                    .fetch_all(&state.db)
+                    .await?
+            }
+        };
     let settings = state.settings().await;
     let mut out = Vec::new();
     for order in rows {
@@ -129,13 +135,20 @@ pub async fn fetch(
             .fetch_optional(&state.db)
             .await?;
         let payment: Option<PaymentRow> = match order.payment_id {
-            Some(id) => sqlx::query_as("SELECT * FROM v2_payment WHERE id = ?")
-                .bind(id)
-                .fetch_optional(&state.db)
-                .await?,
+            Some(id) => {
+                sqlx::query_as("SELECT * FROM v2_payment WHERE id = ?")
+                    .bind(id)
+                    .fetch_optional(&state.db)
+                    .await?
+            }
             None => None,
         };
-        out.push(order_json(&order, plan.as_ref(), payment.as_ref(), &settings));
+        out.push(order_json(
+            &order,
+            plan.as_ref(),
+            payment.as_ref(),
+            &settings,
+        ));
     }
     Ok(ok(Value::Array(out)))
 }
@@ -149,23 +162,24 @@ pub async fn detail(
         .get("trade_no")
         .cloned()
         .ok_or_else(|| ApiError::bad_request("订单不存在或已支付"))?;
-    let order: Option<OrderRow> = sqlx::query_as(
-        "SELECT * FROM v2_order WHERE user_id = ? AND trade_no = ? LIMIT 1",
-    )
-    .bind(user.id)
-    .bind(&trade_no)
-    .fetch_optional(&state.db)
-    .await?;
+    let order: Option<OrderRow> =
+        sqlx::query_as("SELECT * FROM v2_order WHERE user_id = ? AND trade_no = ? LIMIT 1")
+            .bind(user.id)
+            .bind(&trade_no)
+            .fetch_optional(&state.db)
+            .await?;
     let order = order.ok_or_else(|| ApiError::bad_request("订单不存在或已支付"))?;
     let plan: Option<PlanRow> = sqlx::query_as("SELECT * FROM v2_plan WHERE id = ?")
         .bind(order.plan_id)
         .fetch_optional(&state.db)
         .await?;
     let payment: Option<PaymentRow> = match order.payment_id {
-        Some(id) => sqlx::query_as("SELECT * FROM v2_payment WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&state.db)
-            .await?,
+        Some(id) => {
+            sqlx::query_as("SELECT * FROM v2_payment WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&state.db)
+                .await?
+        }
         None => None,
     };
     let settings = state.settings().await;
@@ -187,14 +201,15 @@ pub async fn save(
     let period = new_period(&period);
     let coupon_code = str_field(&body, "coupon_code").filter(|v| !v.is_empty());
 
-    let existing: (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM v2_order WHERE user_id = ? AND status IN (0, 1)",
-    )
-    .bind(user.id)
-    .fetch_one(&state.db)
-    .await?;
+    let existing: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM v2_order WHERE user_id = ? AND status IN (0, 1)")
+            .bind(user.id)
+            .fetch_one(&state.db)
+            .await?;
     if existing.0 > 0 {
-        return Err(ApiError::bad_request("您有未支付或处理中的订单，请稍后再试或取消"));
+        return Err(ApiError::bad_request(
+            "您有未支付或处理中的订单，请稍后再试或取消",
+        ));
     }
 
     let plan: Option<PlanRow> = sqlx::query_as("SELECT * FROM v2_plan WHERE id = ?")
@@ -404,10 +419,11 @@ async fn check_coupon(
     period: &str,
     user_id: i64,
 ) -> ApiResult<CouponRow> {
-    let coupon: Option<CouponRow> = sqlx::query_as("SELECT * FROM v2_coupon WHERE code = ? LIMIT 1")
-        .bind(code)
-        .fetch_optional(&state.db)
-        .await?;
+    let coupon: Option<CouponRow> =
+        sqlx::query_as("SELECT * FROM v2_coupon WHERE code = ? LIMIT 1")
+            .bind(code)
+            .fetch_optional(&state.db)
+            .await?;
     let coupon = coupon.ok_or_else(|| ApiError::bad_request("优惠券无效"))?;
     let now = util::now();
     if coupon.show == 0 {
@@ -499,7 +515,8 @@ pub async fn checkout(
     AuthUser(user): AuthUser,
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
-    let trade_no = str_field(&body, "trade_no").ok_or_else(|| ApiError::bad_request("订单不存在"))?;
+    let trade_no =
+        str_field(&body, "trade_no").ok_or_else(|| ApiError::bad_request("订单不存在"))?;
     let order: Option<OrderRow> = sqlx::query_as(
         "SELECT * FROM v2_order WHERE trade_no = ? AND user_id = ? AND status = 0 LIMIT 1",
     )
@@ -538,13 +555,15 @@ pub async fn checkout(
     } else {
         None
     };
-    sqlx::query("UPDATE v2_order SET payment_id = ?, handling_amount = ?, updated_at = ? WHERE id = ?")
-        .bind(payment.id)
-        .bind(handling)
-        .bind(util::now())
-        .bind(order.id)
-        .execute(&state.db)
-        .await?;
+    sqlx::query(
+        "UPDATE v2_order SET payment_id = ?, handling_amount = ?, updated_at = ? WHERE id = ?",
+    )
+    .bind(payment.id)
+    .bind(handling)
+    .bind(util::now())
+    .bind(order.id)
+    .execute(&state.db)
+    .await?;
 
     let settings = state.settings().await;
     let payable = order.total_amount + handling.unwrap_or(0);
@@ -599,8 +618,10 @@ pub async fn checkout(
         return Err(ApiError::bad_request("支付网关调用失败，请稍后重试"));
     };
     let ty = result.get("type").and_then(|v| v.as_i64()).unwrap_or(1);
-    Ok(axum::Json(json!({"type": ty, "data": result.get("data").cloned().unwrap_or(Value::Null)}))
-        .into_response())
+    Ok(
+        axum::Json(json!({"type": ty, "data": result.get("data").cloned().unwrap_or(Value::Null)}))
+            .into_response(),
+    )
 }
 
 pub async fn check(
@@ -622,12 +643,14 @@ pub async fn check(
     Ok(ok(json!(status)))
 }
 
-pub async fn payment_methods(State(state): State<SharedState>, AuthUser(_user): AuthUser) -> ApiResult<Response> {
-    let rows: Vec<PaymentRow> = sqlx::query_as(
-        "SELECT * FROM v2_payment WHERE enable = 1 ORDER BY sort ASC, id ASC",
-    )
-    .fetch_all(&state.db)
-    .await?;
+pub async fn payment_methods(
+    State(state): State<SharedState>,
+    AuthUser(_user): AuthUser,
+) -> ApiResult<Response> {
+    let rows: Vec<PaymentRow> =
+        sqlx::query_as("SELECT * FROM v2_payment WHERE enable = 1 ORDER BY sort ASC, id ASC")
+            .fetch_all(&state.db)
+            .await?;
     let out: Vec<Value> = rows
         .into_iter()
         .map(|p| {
@@ -658,7 +681,8 @@ pub async fn cancel(
         return Err(ApiError::bad_request("只能取消待支付订单"));
     }
     let mut tx = state.db.begin().await?;
-    sqlx::query("UPDATE v2_order SET status = 2, updated_at = ? WHERE id = ?")
+    sqlx::query("UPDATE v2_order SET status = ?, updated_at = ? WHERE id = ?")
+        .bind(STATUS_CANCELLED)
         .bind(util::now())
         .bind(order.id)
         .execute(&mut *tx)
@@ -685,7 +709,11 @@ pub async fn cancel(
 }
 
 /// Mark an order as paid and open it. Idempotent: already-paid orders return true.
-pub async fn mark_order_paid(state: &SharedState, trade_no: &str, callback_no: &str) -> ApiResult<bool> {
+pub async fn mark_order_paid(
+    state: &SharedState,
+    trade_no: &str,
+    callback_no: &str,
+) -> ApiResult<bool> {
     let mut tx = state.db.begin().await?;
     let order: Option<OrderRow> =
         sqlx::query_as("SELECT * FROM v2_order WHERE trade_no = ? FOR UPDATE")
@@ -700,13 +728,15 @@ pub async fn mark_order_paid(state: &SharedState, trade_no: &str, callback_no: &
         tx.commit().await?;
         return Ok(true);
     }
-    sqlx::query("UPDATE v2_order SET status = 1, paid_at = ?, callback_no = ?, updated_at = ? WHERE id = ?")
-        .bind(util::now())
-        .bind(callback_no)
-        .bind(util::now())
-        .bind(order.id)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE v2_order SET status = 1, paid_at = ?, callback_no = ?, updated_at = ? WHERE id = ?",
+    )
+    .bind(util::now())
+    .bind(callback_no)
+    .bind(util::now())
+    .bind(order.id)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
 
     open_order(state, order.id).await?;
@@ -727,11 +757,10 @@ pub async fn mark_order_paid(state: &SharedState, trade_no: &str, callback_no: &
 
 async fn open_order(state: &SharedState, order_id: i64) -> ApiResult<()> {
     let mut tx = state.db.begin().await?;
-    let order: Option<OrderRow> =
-        sqlx::query_as("SELECT * FROM v2_order WHERE id = ? FOR UPDATE")
-            .bind(order_id)
-            .fetch_optional(&mut *tx)
-            .await?;
+    let order: Option<OrderRow> = sqlx::query_as("SELECT * FROM v2_order WHERE id = ? FOR UPDATE")
+        .bind(order_id)
+        .fetch_optional(&mut *tx)
+        .await?;
     let Some(order) = order else { return Ok(()) };
     if order.status == STATUS_COMPLETED {
         return Ok(());
@@ -739,11 +768,10 @@ async fn open_order(state: &SharedState, order_id: i64) -> ApiResult<()> {
     if order.status != STATUS_PROCESSING {
         return Ok(());
     }
-    let user: Option<UserRow> =
-        sqlx::query_as("SELECT * FROM v2_user WHERE id = ? FOR UPDATE")
-            .bind(order.user_id)
-            .fetch_optional(&mut *tx)
-            .await?;
+    let user: Option<UserRow> = sqlx::query_as("SELECT * FROM v2_user WHERE id = ? FOR UPDATE")
+        .bind(order.user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
     let Some(mut user) = user else {
         return Err(ApiError::server("用户不存在"));
     };
@@ -777,8 +805,9 @@ async fn open_order(state: &SharedState, order_id: i64) -> ApiResult<()> {
             if let Ok(list) = serde_json::from_str::<Vec<i64>>(ids) {
                 for id in list {
                     sqlx::query(
-                        "UPDATE v2_order SET status = 4, updated_at = ? WHERE id = ? AND period != 'deposit' AND type != 5",
+                        "UPDATE v2_order SET status = ?, updated_at = ? WHERE id = ? AND period != 'deposit' AND type != 5",
                     )
+                    .bind(STATUS_DISCOUNTED)
                     .bind(util::now())
                     .bind(id)
                     .execute(&mut *tx)
@@ -843,7 +872,9 @@ async fn open_order(state: &SharedState, order_id: i64) -> ApiResult<()> {
         .await?;
     let user_id = user.id;
     tx.commit().await?;
-    crate::traffic::refresh_next_reset(&state.db, user_id).await.ok();
+    crate::traffic::refresh_next_reset(&state.db, user_id)
+        .await
+        .ok();
     Ok(())
 }
 
@@ -980,6 +1011,7 @@ pub async fn balance_deposit_detail(
     })))
 }
 
+#[allow(dead_code)]
 pub async fn available_servers_preview(
     State(state): State<SharedState>,
     AuthUser(user): AuthUser,

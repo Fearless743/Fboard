@@ -866,7 +866,19 @@ async fn open_order(state: &SharedState, order_id: i64) -> ApiResult<()> {
 
     if order.period == PERIOD_DEPOSIT || order.r#type == TYPE_DEPOSIT {
         let bonus = deposit_bonus(state, order.total_amount).await;
-        let credit = order.total_amount.max(0) + bonus;
+        let amount = order.total_amount.max(0);
+        if deposit_exceeds_int32_balance_limit(user.balance, amount, bonus) {
+            tracing::error!(
+                order_id = order.id,
+                user_id = user.id,
+                balance = user.balance,
+                amount,
+                bonus,
+                "deposit credit would exceed INT32 balance limit; refusing to credit"
+            );
+            return Err(ApiError::server("充值入账余额超出上限"));
+        }
+        let credit = amount + bonus;
         sqlx::query("UPDATE v2_user SET balance = balance + ?, updated_at = ? WHERE id = ?")
             .bind(credit)
             .bind(util::now())
@@ -1005,6 +1017,20 @@ fn add_period(base: i64, period: &str) -> ApiResult<i64> {
     Ok(next.timestamp())
 }
 
+const BALANCE_INT32_MAX: i64 = 2_147_483_647;
+
+/// v2_user.balance is INT (int32); a deposit whose credited total would
+/// exceed its max must fail closed instead of wrapping/truncating in MySQL.
+/// checked_add keeps the intermediate sum from overflowing i64 (any overflow
+/// is treated as exceeding the limit).
+fn deposit_exceeds_int32_balance_limit(balance: i64, amount: i64, bonus: i64) -> bool {
+    balance
+        .checked_add(amount)
+        .and_then(|total| total.checked_add(bonus))
+        .map(|total| total > BALANCE_INT32_MAX)
+        .unwrap_or(true)
+}
+
 async fn deposit_bonus(state: &SharedState, amount: i64) -> i64 {
     let settings = state.settings().await;
     let mut tiers = settings.arr("deposit_bonus");
@@ -1050,6 +1076,9 @@ pub async fn balance_deposit_create(
         return Err(ApiError::bad_request("充值金额不在允许范围内"));
     }
     let bonus = deposit_bonus(&state, amount).await;
+    if deposit_exceeds_int32_balance_limit(user.balance, amount, bonus) {
+        return Err(ApiError::bad_request("充值后余额将超出上限，请减少充值金额"));
+    }
     let trade_no = util::generate_order_no();
     let now = util::now();
     sqlx::query(
@@ -1211,6 +1240,44 @@ mod tests {
             callback_decision(STATUS_PENDING, false, true),
             CallbackDecision::ProceedPending
         );
+    }
+
+    #[test]
+    fn deposit_balance_limit_boundaries() {
+        // Exactly at the INT32 max passes.
+        assert!(!deposit_exceeds_int32_balance_limit(
+            BALANCE_INT32_MAX - 1000,
+            600,
+            400
+        ));
+        // One cent over the max is rejected.
+        assert!(deposit_exceeds_int32_balance_limit(
+            BALANCE_INT32_MAX - 1000,
+            601,
+            400
+        ));
+        assert!(deposit_exceeds_int32_balance_limit(
+            BALANCE_INT32_MAX - 1000,
+            600,
+            401
+        ));
+        // bonus = 0: at max passes, one over rejected.
+        assert!(!deposit_exceeds_int32_balance_limit(
+            BALANCE_INT32_MAX,
+            0,
+            0
+        ));
+        assert!(deposit_exceeds_int32_balance_limit(BALANCE_INT32_MAX, 1, 0));
+        // Regular values pass.
+        assert!(!deposit_exceeds_int32_balance_limit(1000, 5000, 500));
+        assert!(!deposit_exceeds_int32_balance_limit(0, 100, 0));
+        // i64 intermediate overflow must fail closed, not wrap or panic.
+        assert!(deposit_exceeds_int32_balance_limit(i64::MAX, 1, 0));
+        assert!(deposit_exceeds_int32_balance_limit(
+            BALANCE_INT32_MAX,
+            i64::MAX,
+            i64::MAX
+        ));
     }
 
     #[test]

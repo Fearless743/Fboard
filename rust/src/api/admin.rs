@@ -13,6 +13,21 @@ use crate::response::{ok, paginate, str_field};
 use crate::state::{AdminUser, SharedState};
 use crate::util;
 
+type NetworkTemplateRow = (i64, String, Option<String>, Option<String>, String);
+type ServerSortRow = (i64, Option<i64>, String, Option<i64>, String);
+type VirtualNodeParentRow = (Option<Vec<u8>>, Option<Vec<u8>>);
+type MachineRow = (
+    i64,
+    String,
+    String,
+    Option<String>,
+    i64,
+    Option<i64>,
+    Option<Vec<u8>>,
+    Option<i64>,
+);
+type MachineHistoryRow = (i64, f64, i64, i64, i64, i64, f64, f64, i64);
+
 // ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
@@ -27,11 +42,12 @@ pub async fn config_fetch(
         if key == "subscribe_template" {
             if let Some(name) = query.get("name") {
                 let field = format!("subscribe_template_{}", name.to_lowercase());
-                let content: Option<(Option<String>,)> =
-                    sqlx::query_as("SELECT content FROM v2_subscribe_templates WHERE name = ? LIMIT 1")
-                        .bind(name.to_lowercase())
-                        .fetch_optional(&state.db)
-                        .await?;
+                let content: Option<(Option<String>,)> = sqlx::query_as(
+                    "SELECT content FROM v2_subscribe_templates WHERE name = ? LIMIT 1",
+                )
+                .bind(name.to_lowercase())
+                .fetch_optional(&state.db)
+                .await?;
                 let value = content.and_then(|(c,)| c).unwrap_or_default();
                 return Ok(ok(json!({
                     "subscribe_template": { field: value }
@@ -69,7 +85,7 @@ pub async fn config_email_template(
 }
 
 pub async fn config_set_telegram_webhook(
-    State(state): State<SharedState>,
+    State(_state): State<SharedState>,
     AdminUser(_admin): AdminUser,
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
@@ -133,8 +149,8 @@ pub async fn mail_templates(
     let app_name = settings.str("app_name", "Fboard");
 
     if let Some(name) = query.get("name") {
-        let meta = crate::mail::template_meta(name)
-            .ok_or_else(|| ApiError::not_found("模板不存在"))?;
+        let meta =
+            crate::mail::template_meta(name).ok_or_else(|| ApiError::not_found("模板不存在"))?;
         let row: Option<(String, String, Option<i64>)> = sqlx::query_as(
             "SELECT subject, content, CAST(UNIX_TIMESTAMP(updated_at) AS SIGNED) FROM v2_mail_templates WHERE name = ? LIMIT 1",
         )
@@ -284,8 +300,16 @@ pub async fn plan_fetch(
     AdminUser(_admin): AdminUser,
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult<Response> {
-    let current: i64 = query.get("current").and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
-    let page_size: i64 = query.get("pageSize").and_then(|v| v.parse().ok()).unwrap_or(10).max(1);
+    let current: i64 = query
+        .get("current")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1)
+        .max(1);
+    let page_size: i64 = query
+        .get("pageSize")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(10)
+        .max(1);
     let search = query.get("search").cloned().unwrap_or_default();
 
     let total: (i64,) = if search.is_empty() {
@@ -329,10 +353,12 @@ pub async fn plan_fetch(
         .fetch_one(&state.db)
         .await?;
         let group: Option<(i64, String)> = match plan.group_id {
-            Some(id) => sqlx::query_as("SELECT id, name FROM v2_server_group WHERE id = ?")
-                .bind(id)
-                .fetch_optional(&state.db)
-                .await?,
+            Some(id) => {
+                sqlx::query_as("SELECT id, name FROM v2_server_group WHERE id = ?")
+                    .bind(id)
+                    .fetch_optional(&state.db)
+                    .await?
+            }
             None => None,
         };
         let mut item = plan_admin_json(&plan);
@@ -381,7 +407,10 @@ pub async fn plan_save(
     let tags = body.get("tags").cloned().unwrap_or_else(|| json!([]));
     let now = util::now();
     let group_id = body.get("group_id").and_then(|v| v.as_i64());
-    let transfer_enable = body.get("transfer_enable").and_then(|v| v.as_i64()).unwrap_or(0);
+    let transfer_enable = body
+        .get("transfer_enable")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
     let speed_limit = body.get("speed_limit").and_then(|v| v.as_i64());
     let device_limit = body.get("device_limit").and_then(|v| v.as_i64());
     let show = body.get("show").map(|v| json_bool(v) as i64).unwrap_or(0);
@@ -542,7 +571,9 @@ pub async fn groups_fetch(
         .fetch_one(&state.db)
         .await
         .unwrap_or((0,));
-        data.push(json!({"id": id, "name": name, "users_count": users.0, "server_count": servers.0}));
+        data.push(
+            json!({"id": id, "name": name, "users_count": users.0, "server_count": servers.0}),
+        );
     }
     Ok(ok(Value::Array(data)))
 }
@@ -664,7 +695,7 @@ pub async fn network_templates_fetch(
     AdminUser(_admin): AdminUser,
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult<Response> {
-    let rows: Vec<(i64, String, Option<String>, Option<String>, String)> = match query.get("network") {
+    let rows: Vec<NetworkTemplateRow> = match query.get("network") {
         Some(network) if !network.is_empty() => {
             sqlx::query_as("SELECT id, name, description, network, settings FROM v2_network_settings_templates WHERE network = ? ORDER BY id ASC")
                 .bind(network)
@@ -810,7 +841,11 @@ pub async fn servers_get_nodes(
     AdminUser(_admin): AdminUser,
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult<Response> {
-    let current: i64 = query.get("current").and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+    let current: i64 = query
+        .get("current")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1)
+        .max(1);
     let page_size: i64 = query
         .get("pageSize")
         .and_then(|v| v.parse().ok())
@@ -883,7 +918,10 @@ pub async fn servers_get_nodes(
             .and_then(|v| v.parse::<i64>().ok());
         let online = state
             .cache
-            .get(&crate::cache::keys::server_online_user(&server.r#type, server.id))
+            .get(&crate::cache::keys::server_online_user(
+                &server.r#type,
+                server.id,
+            ))
             .and_then(|v| v.parse::<i64>().ok())
             .unwrap_or(0);
         let mut item = server_admin_json(&server);
@@ -934,7 +972,7 @@ pub async fn server_sort_nodes(
     State(state): State<SharedState>,
     AdminUser(_admin): AdminUser,
 ) -> ApiResult<Response> {
-    let rows: Vec<(i64, Option<i64>, String, Option<i64>, String)> = sqlx::query_as(
+    let rows: Vec<ServerSortRow> = sqlx::query_as(
         "SELECT CAST(id AS SIGNED), CAST(parent_id AS SIGNED), name, sort, type FROM v2_server ORDER BY sort ASC, id ASC",
     )
     .fetch_all(&state.db)
@@ -978,7 +1016,10 @@ async fn save_server_full(state: &SharedState, body: &Value) -> ApiResult<Respon
     let name = str_field(body, "name").unwrap_or_default();
     let host = str_field(body, "host").unwrap_or_default();
     let port = str_field(body, "port").unwrap_or_default();
-    let server_port = body.get("server_port").and_then(|v| v.as_i64()).unwrap_or(0);
+    let server_port = body
+        .get("server_port")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
     if name.is_empty() || host.is_empty() || port.is_empty() {
         return Err(ApiError::bad_request("节点名称/地址/端口不能为空"));
     }
@@ -992,7 +1033,8 @@ async fn save_server_full(state: &SharedState, body: &Value) -> ApiResult<Respon
         .unwrap_or_else(|| json!({}))
         .to_string();
     let rate = body.get("rate").and_then(|v| v.as_f64()).unwrap_or(1.0);
-    let rate_time_enable = json_bool(body.get("rate_time_enable").unwrap_or(&Value::Bool(false))) as i64;
+    let rate_time_enable =
+        json_bool(body.get("rate_time_enable").unwrap_or(&Value::Bool(false))) as i64;
     let rate_time_ranges = body
         .get("rate_time_ranges")
         .filter(|v| !v.is_null())
@@ -1122,22 +1164,47 @@ async fn update_server_partial(state: &SharedState, body: &Value) -> ApiResult<R
         push_num(&mut sets, &mut values, "rate", json!(v));
     }
     if let Some(v) = body.get("group_ids") {
-        push_num(&mut sets, &mut values, "group_ids", json!(json_array_string(Some(v))));
+        push_num(
+            &mut sets,
+            &mut values,
+            "group_ids",
+            json!(json_array_string(Some(v))),
+        );
     }
     if let Some(v) = body.get("route_ids") {
-        push_num(&mut sets, &mut values, "route_ids", json!(json_array_string(Some(v))));
+        push_num(
+            &mut sets,
+            &mut values,
+            "route_ids",
+            json!(json_array_string(Some(v))),
+        );
     }
     if let Some(v) = body.get("tags") {
-        push_num(&mut sets, &mut values, "tags", json!(json_array_string(Some(v))));
+        push_num(
+            &mut sets,
+            &mut values,
+            "tags",
+            json!(json_array_string(Some(v))),
+        );
     }
     if let Some(v) = body.get("protocol_settings") {
-        push_num(&mut sets, &mut values, "protocol_settings", json!(v.to_string()));
+        push_num(
+            &mut sets,
+            &mut values,
+            "protocol_settings",
+            json!(v.to_string()),
+        );
     }
     if let Some(v) = body.get("show") {
         push_num(&mut sets, &mut values, "`show`", json!(json_bool(v) as i64));
     }
     if let Some(v) = body.get("enabled") {
-        push_num(&mut sets, &mut values, "enabled", json!(json_bool(v) as i64));
+        push_num(
+            &mut sets,
+            &mut values,
+            "enabled",
+            json!(json_bool(v) as i64),
+        );
     }
     if let Some(v) = body.get("sort").and_then(|v| v.as_i64()) {
         push_num(&mut sets, &mut values, "sort", json!(v));
@@ -1152,16 +1219,36 @@ async fn update_server_partial(state: &SharedState, body: &Value) -> ApiResult<R
         push_num(&mut sets, &mut values, "parent_id", json!(v));
     }
     if let Some(v) = body.get("rate_time_enable") {
-        push_num(&mut sets, &mut values, "rate_time_enable", json!(json_bool(v) as i64));
+        push_num(
+            &mut sets,
+            &mut values,
+            "rate_time_enable",
+            json!(json_bool(v) as i64),
+        );
     }
     if let Some(v) = body.get("rate_time_ranges") {
-        push_num(&mut sets, &mut values, "rate_time_ranges", json!(v.to_string()));
+        push_num(
+            &mut sets,
+            &mut values,
+            "rate_time_ranges",
+            json!(v.to_string()),
+        );
     }
     if let Some(v) = body.get("custom_outbounds") {
-        push_num(&mut sets, &mut values, "custom_outbounds", json!(v.to_string()));
+        push_num(
+            &mut sets,
+            &mut values,
+            "custom_outbounds",
+            json!(v.to_string()),
+        );
     }
     if let Some(v) = body.get("custom_routes") {
-        push_num(&mut sets, &mut values, "custom_routes", json!(v.to_string()));
+        push_num(
+            &mut sets,
+            &mut values,
+            "custom_routes",
+            json!(v.to_string()),
+        );
     }
     if let Some(v) = body.get("cert_config") {
         push_num(&mut sets, &mut values, "cert_config", json!(v.to_string()));
@@ -1204,7 +1291,7 @@ pub async fn server_drop(
         .execute(&state.db)
         .await?;
     if let Some(machine_id) = body.get("machine_id").and_then(|v| v.as_u64()) {
-        push_machine_nodes_now(&state, machine_id as u64).await;
+        push_machine_nodes_now(&state, machine_id).await;
     }
     Ok(ok(json!(true)))
 }
@@ -1407,11 +1494,12 @@ pub async fn server_get_virtual_nodes(
     if let Some(nodes) = settings.get("virtual_nodes") {
         return Ok(ok(nodes.clone()));
     }
-    let rows: Vec<ServerRow> =
-        sqlx::query_as("SELECT * FROM v2_server WHERE parent_id = ? AND type = 'virtual' ORDER BY sort ASC")
-            .bind(id)
-            .fetch_all(&state.db)
-            .await?;
+    let rows: Vec<ServerRow> = sqlx::query_as(
+        "SELECT * FROM v2_server WHERE parent_id = ? AND type = 'virtual' ORDER BY sort ASC",
+    )
+    .bind(id)
+    .fetch_all(&state.db)
+    .await?;
     Ok(ok(Value::Array(
         rows.iter().map(server_admin_json).collect(),
     )))
@@ -1423,7 +1511,7 @@ pub async fn server_save_virtual_nodes(
     Path(id): Path<i64>,
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
-    let row: Option<(Option<Vec<u8>>, Option<Vec<u8>>)> =
+    let row: Option<VirtualNodeParentRow> =
         sqlx::query_as("SELECT protocol_settings, group_ids FROM v2_server WHERE id = ?")
             .bind(id)
             .fetch_optional(&state.db)
@@ -1451,8 +1539,7 @@ pub async fn server_save_virtual_nodes(
                 .iter()
                 .filter(|v| {
                     v.as_i64()
-                        .map(|id| parent_groups.is_empty() || parent_groups.contains(&id))
-                        .unwrap_or(false)
+                        .is_some_and(|id| parent_groups.is_empty() || parent_groups.contains(&id))
                 })
                 .cloned()
                 .collect();
@@ -1530,7 +1617,9 @@ pub async fn server_create_child(
         .bind(id)
         .fetch_optional(&state.db)
         .await?;
-    Ok(ok(node.map(|n| server_admin_json(&n)).unwrap_or(Value::Null)))
+    Ok(ok(node
+        .map(|n| server_admin_json(&n))
+        .unwrap_or(Value::Null)))
 }
 
 pub async fn server_update_child(
@@ -1605,7 +1694,10 @@ pub async fn server_batch_update(
     }
     let mut changed = 0i64;
     for id in ids {
-        let sql = format!("UPDATE v2_server SET {}, updated_at = NOW() WHERE id = ?", sets.join(", "));
+        let sql = format!(
+            "UPDATE v2_server SET {}, updated_at = NOW() WHERE id = ?",
+            sets.join(", ")
+        );
         let mut query = sqlx::query(&sql);
         for value in &values {
             query = match value {
@@ -1620,6 +1712,7 @@ pub async fn server_batch_update(
     Ok(ok(json!({"changed": changed})))
 }
 
+#[allow(dead_code)]
 pub async fn server_batch_reset_traffic(
     State(state): State<SharedState>,
     AdminUser(_admin): AdminUser,
@@ -1677,13 +1770,19 @@ pub async fn server_children(
 // Protocol definitions (plugin-provided)
 // ---------------------------------------------------------------------------
 
-pub async fn protocol_definitions(State(state): State<SharedState>, _admin: AdminUser) -> ApiResult<Response> {
+pub async fn protocol_definitions(
+    State(state): State<SharedState>,
+    _admin: AdminUser,
+) -> ApiResult<Response> {
     let base = builtin_protocol_definitions();
     let merged = merged_protocol_definitions(&state, base.clone()).await;
     Ok(ok(if merged.is_object() { merged } else { base }))
 }
 
-pub async fn protocol_types(State(state): State<SharedState>, _admin: AdminUser) -> ApiResult<Response> {
+pub async fn protocol_types(
+    State(state): State<SharedState>,
+    _admin: AdminUser,
+) -> ApiResult<Response> {
     let base = builtin_protocol_definitions();
     let merged = merged_protocol_definitions(&state, base).await;
     let types: Vec<String> = merged
@@ -1835,7 +1934,12 @@ pub async fn machines_fetch(
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(10)
         .clamp(1, 200);
-    let search = query.get("q").or_else(|| query.get("search")).cloned().unwrap_or_default().to_lowercase();
+    let search = query
+        .get("q")
+        .or_else(|| query.get("search"))
+        .cloned()
+        .unwrap_or_default()
+        .to_lowercase();
     let status_filter = query.get("status").cloned().unwrap_or_else(|| "all".into());
 
     let counts: Vec<(i64, i64)> = sqlx::query_as(
@@ -1845,8 +1949,7 @@ pub async fn machines_fetch(
     .await?;
     let counts: HashMap<i64, i64> = counts.into_iter().collect();
 
-    let rows: Vec<(i64, String, String, Option<String>, i64, Option<i64>, Option<Vec<u8>>, Option<i64>)> =
-        sqlx::query_as(
+    let rows: Vec<MachineRow> = sqlx::query_as(
             "SELECT CAST(id AS SIGNED), name, token, notes, is_active, CAST(last_seen_at AS SIGNED), load_status, CAST(UNIX_TIMESTAMP(created_at) AS SIGNED) FROM v2_server_machine ORDER BY id ASC",
         )
         .fetch_all(&state.db)
@@ -1863,14 +1966,14 @@ pub async fn machines_fetch(
             .as_deref()
             .and_then(|v| serde_json::from_slice::<Value>(v).ok());
         let ws_online = state.ws.machine_connected(id as u64);
-        let recent = last_seen.map(|v| v > now - 300).unwrap_or(false);
+        let recent = last_seen.is_some_and(|v| v > now - 300);
         let is_online = ws_online || recent;
         let version = load_status
             .as_ref()
             .and_then(|v| v.get("version"))
             .and_then(|v| v.as_str())
             .map(|v| v.to_string());
-        let high_load = load_status.as_ref().map(machine_high_load).unwrap_or(false);
+        let high_load = load_status.as_ref().is_some_and(machine_high_load);
         let servers_count = counts.get(&id).copied().unwrap_or(0);
 
         summary_total += 1;
@@ -1953,10 +2056,7 @@ fn machine_high_load(load: &Value) -> bool {
                 .get("total")
                 .and_then(|v| v.as_f64())
                 .unwrap_or(0.0);
-            let used = resource
-                .get("used")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
+            let used = resource.get("used").and_then(|v| v.as_f64()).unwrap_or(0.0);
             if total > 0.0 && used / total * 100.0 >= 70.0 {
                 return true;
             }
@@ -2031,7 +2131,10 @@ pub async fn machine_get_token(
     AdminUser(_admin): AdminUser,
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult<Response> {
-    let id = query.get("id").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+    let id = query
+        .get("id")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
     let row: Option<(String,)> = sqlx::query_as("SELECT token FROM v2_server_machine WHERE id = ?")
         .bind(id)
         .fetch_optional(&state.db)
@@ -2044,7 +2147,10 @@ pub async fn machine_install_command(
     AdminUser(_admin): AdminUser,
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult<Response> {
-    let id = query.get("id").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+    let id = query
+        .get("id")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
     let row: Option<(String, String)> =
         sqlx::query_as("SELECT name, token FROM v2_server_machine WHERE id = ?")
             .bind(id)
@@ -2063,7 +2169,10 @@ pub async fn machine_nodes(
     AdminUser(_admin): AdminUser,
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult<Response> {
-    let id = query.get("id").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+    let id = query
+        .get("id")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
     let rows: Vec<(i64, String, String)> = sqlx::query_as(
         "SELECT CAST(id AS SIGNED), name, type FROM v2_server WHERE machine_id = ? ORDER BY sort ASC",
     )
@@ -2082,7 +2191,10 @@ pub async fn machine_available_nodes(
     AdminUser(_admin): AdminUser,
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult<Response> {
-    let id = query.get("id").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+    let id = query
+        .get("id")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
     let rows: Vec<(i64, String, String)> = sqlx::query_as(
         "SELECT CAST(id AS SIGNED), name, type FROM v2_server WHERE (machine_id IS NULL OR machine_id = ?) AND type != 'virtual' ORDER BY sort ASC",
     )
@@ -2123,16 +2235,17 @@ pub async fn machine_unbind_node(
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
     let id = body.get("node_id").and_then(|v| v.as_i64()).unwrap_or(0);
-    let machine: Option<(Option<u64>,)> = sqlx::query_as("SELECT machine_id FROM v2_server WHERE id = ?")
-        .bind(id)
-        .fetch_optional(&state.db)
-        .await?;
+    let machine: Option<(Option<u64>,)> =
+        sqlx::query_as("SELECT machine_id FROM v2_server WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&state.db)
+            .await?;
     sqlx::query("UPDATE v2_server SET machine_id = NULL, updated_at = NOW() WHERE id = ?")
         .bind(id)
         .execute(&state.db)
         .await?;
     if let Some((Some(machine_id),)) = machine {
-        push_machine_nodes_now(&state, machine_id as u64).await;
+        push_machine_nodes_now(&state, machine_id).await;
     }
     Ok(ok(json!(true)))
 }
@@ -2142,8 +2255,11 @@ pub async fn machine_history(
     AdminUser(_admin): AdminUser,
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult<Response> {
-    let id = query.get("id").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
-    let rows: Vec<(i64, f64, i64, i64, i64, i64, f64, f64, i64)> = sqlx::query_as(
+    let id = query
+        .get("id")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    let rows: Vec<MachineHistoryRow> = sqlx::query_as(
         "SELECT CAST(id AS SIGNED), cpu, CAST(mem_total AS SIGNED), CAST(mem_used AS SIGNED), CAST(disk_total AS SIGNED), CAST(disk_used AS SIGNED), net_in_speed, net_out_speed, CAST(recorded_at AS SIGNED) FROM v2_server_machine_load_history WHERE machine_id = ? ORDER BY recorded_at DESC LIMIT 500",
     )
     .bind(id)
@@ -2167,7 +2283,10 @@ pub async fn machine_ops_ack(
     AdminUser(_admin): AdminUser,
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult<Response> {
-    let id = query.get("id").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    let id = query
+        .get("id")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
     let acks = state.ws.acks_for(id);
     Ok(ok(json!({"machine_id": id, "acks": acks})))
 }
@@ -2216,16 +2335,14 @@ pub async fn machine_batch_upgrade(
     State(state): State<SharedState>,
     AdminUser(_admin): AdminUser,
 ) -> ApiResult<Response> {
-    let rows: Vec<(u64,)> = sqlx::query_as("SELECT CAST(id AS SIGNED) FROM v2_server_machine WHERE is_active = 1")
-        .fetch_all(&state.db)
-        .await?;
+    let rows: Vec<(u64,)> =
+        sqlx::query_as("SELECT CAST(id AS SIGNED) FROM v2_server_machine WHERE is_active = 1")
+            .fetch_all(&state.db)
+            .await?;
     let mut submitted = 0i64;
     let mut offline = 0i64;
     for (id,) in rows {
-        if state
-            .ws
-            .send_machine(id, "sync.upgrade", json!({}))
-        {
+        if state.ws.send_machine(id, "sync.upgrade", json!({})) {
             submitted += 1;
         } else {
             offline += 1;
@@ -2295,7 +2412,6 @@ pub fn json_array_string(value: Option<&Value>) -> String {
         Some(other) => other.to_string(),
     }
 }
-
 
 async fn push_machine_nodes_now(state: &SharedState, machine_id: u64) {
     let nodes: Vec<ServerRow> = sqlx::query_as(

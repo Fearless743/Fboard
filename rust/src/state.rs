@@ -79,6 +79,14 @@ impl AppState {
 
 pub type SharedState = Arc<AppState>;
 
+/// Whether `last_used_at` needs refreshing: never used, or idle for over an hour.
+pub fn should_touch_last_used(last_used_at: Option<i64>, now: i64) -> bool {
+    match last_used_at {
+        None => true,
+        Some(last) => now.saturating_sub(last) > 3600,
+    }
+}
+
 pub async fn load_user_by_token(db: &MySqlPool, raw_token: &str) -> Option<UserRow> {
     let token = util::bearer_token(Some(raw_token)).unwrap_or_else(|| raw_token.to_string());
     let hash = util::sha256_hex(&token);
@@ -90,17 +98,29 @@ pub async fn load_user_by_token(db: &MySqlPool, raw_token: &str) -> Option<UserR
              AND (t.expires_at IS NULL OR t.expires_at > NOW())
            LIMIT 1"#,
     )
-    .bind(hash)
+    .bind(&hash)
     .fetch_optional(db)
     .await
     .ok()
     .flatten()?;
 
     // last_used_at is informational; failure must not reject a valid session.
-    let _ = sqlx::query("UPDATE personal_access_tokens SET last_used_at = NOW() WHERE token = ?")
-        .bind(util::sha256_hex(&token))
-        .execute(db)
-        .await;
+    // Throttle writes: only UPDATE when the token was never used or idle > 1h.
+    let last_used_at_row: Option<Option<i64>> = sqlx::query_scalar(
+        "SELECT CAST(UNIX_TIMESTAMP(last_used_at) AS SIGNED) FROM personal_access_tokens WHERE token = ?",
+    )
+    .bind(&hash)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten();
+    if should_touch_last_used(last_used_at_row.unwrap_or(None), util::now()) {
+        let _ =
+            sqlx::query("UPDATE personal_access_tokens SET last_used_at = NOW() WHERE token = ?")
+                .bind(&hash)
+                .execute(db)
+                .await;
+    }
     Some(user)
 }
 
@@ -207,4 +227,24 @@ pub async fn require_client_user(
         return Err(ApiError::forbidden("Your account has been suspended"));
     }
     Ok(user)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_touch_last_used;
+
+    #[test]
+    fn should_touch_last_used_boundaries() {
+        let now = 1_700_000_000;
+        // Never used.
+        assert!(should_touch_last_used(None, now));
+        // Just inside the hour: no write.
+        assert!(!should_touch_last_used(Some(now - 3599), now));
+        // Exactly one hour: still no write (strictly greater than 3600).
+        assert!(!should_touch_last_used(Some(now - 3600), now));
+        // One second past the hour: write.
+        assert!(should_touch_last_used(Some(now - 3601), now));
+        // Negative difference (clock skew / last_used_at in the future): no write.
+        assert!(!should_touch_last_used(Some(now + 60), now));
+    }
 }

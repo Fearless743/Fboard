@@ -108,11 +108,7 @@ fn encoded_query(params: &[(String, String)]) -> String {
         .join("&")
 }
 
-async fn precreate(
-    config: &Value,
-    order: &Value,
-    app_name: &str,
-) -> anyhow::Result<Value> {
+async fn precreate(config: &Value, order: &Value, app_name: &str) -> anyhow::Result<Value> {
     let app_id = config_str(config, "app_id");
     let private = config_str(config, "private_key");
     let public = config_str(config, "public_key");
@@ -190,10 +186,7 @@ async fn precreate(
     Ok(json!({"type": 0, "data": qr}))
 }
 
-fn notify(
-    config: &Value,
-    params: &HashMap<String, Value>,
-) -> Option<Value> {
+fn notify(config: &Value, params: &HashMap<String, Value>) -> Option<Value> {
     if params.get("trade_status")?.as_str()? != "TRADE_SUCCESS" {
         return None;
     }
@@ -273,8 +266,7 @@ impl NativePlugin for AlipayF2fPlugin {
                     .and_then(|v| v.as_object())
                     .map(|map| map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
                     .unwrap_or_default();
-                notify(&config, &values)
-                    .ok_or_else(|| anyhow::anyhow!("支付宝验签失败"))
+                notify(&config, &values).ok_or_else(|| anyhow::anyhow!("支付宝验签失败"))
             }
             other => anyhow::bail!("unsupported method: {other}"),
         }

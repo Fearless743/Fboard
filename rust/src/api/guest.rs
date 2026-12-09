@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 
 use axum::extract::{Path, Query, State};
-use std::collections::HashMap as StdHashMap;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
+use std::collections::HashMap as StdHashMap;
 
 use crate::error::{ApiError, ApiResult};
 use crate::models::PlanRow;
@@ -13,7 +13,10 @@ use crate::plugin::PluginContext;
 use crate::response::{ok, str_field};
 use crate::state::SharedState;
 
-pub async fn plans(State(state): State<SharedState>, Query(_q): Query<HashMap<String, String>>) -> ApiResult<Response> {
+pub async fn plans(
+    State(state): State<SharedState>,
+    Query(_q): Query<HashMap<String, String>>,
+) -> ApiResult<Response> {
     let rows: Vec<PlanRow> = sqlx::query_as(
         "SELECT * FROM v2_plan WHERE `show` = 1 AND sell = 1 ORDER BY sort ASC, id ASC",
     )
@@ -59,7 +62,10 @@ pub fn plan_json(plan: &PlanRow, settings: &crate::settings::Settings) -> Value 
             .get(new_period)
             .and_then(|v| v.as_f64())
             .map(|v| v * 100.0);
-        periods.insert(legacy.to_string(), price.map(Value::from).unwrap_or(Value::Null));
+        periods.insert(
+            legacy.to_string(),
+            price.map(Value::from).unwrap_or(Value::Null),
+        );
     }
 
     let transfer = plan.transfer_enable.unwrap_or(0);
@@ -93,13 +99,16 @@ pub fn plan_json(plan: &PlanRow, settings: &crate::settings::Settings) -> Value 
 
     let capacity = match plan.capacity_limit {
         None => Value::Null,
-        Some(v) if v <= 0 => Value::String("Sold out".into()),
+        Some(0) => Value::String("Sold out".into()),
         Some(v) => Value::from(v),
     };
 
     let mut map = serde_json::Map::new();
     map.insert("id".into(), Value::from(plan.id));
-    map.insert("group_id".into(), plan.group_id.map(Value::from).unwrap_or(Value::Null));
+    map.insert(
+        "group_id".into(),
+        plan.group_id.map(Value::from).unwrap_or(Value::Null),
+    );
     map.insert("name".into(), Value::from(plan.name.clone()));
     map.insert("tags".into(), plan.tags_value());
     map.insert("content".into(), Value::from(content));
@@ -108,16 +117,27 @@ pub fn plan_json(plan: &PlanRow, settings: &crate::settings::Settings) -> Value 
     }
     map.insert("capacity_limit".into(), capacity);
     map.insert("transfer_enable".into(), Value::from(transfer));
-    map.insert("speed_limit".into(), plan.speed_limit.map(Value::from).unwrap_or(Value::Null));
-    map.insert("device_limit".into(), plan.device_limit.map(Value::from).unwrap_or(Value::Null));
+    map.insert(
+        "speed_limit".into(),
+        plan.speed_limit.map(Value::from).unwrap_or(Value::Null),
+    );
+    map.insert(
+        "device_limit".into(),
+        plan.device_limit.map(Value::from).unwrap_or(Value::Null),
+    );
     map.insert("show".into(), Value::from(plan.show != 0));
     map.insert("sell".into(), Value::from(plan.sell != 0));
     map.insert("renew".into(), Value::from(plan.renew != 0));
     map.insert(
         "reset_traffic_method".into(),
-        plan.reset_traffic_method.map(Value::from).unwrap_or(Value::Null),
+        plan.reset_traffic_method
+            .map(Value::from)
+            .unwrap_or(Value::Null),
     );
-    map.insert("sort".into(), plan.sort.map(Value::from).unwrap_or(Value::Null));
+    map.insert(
+        "sort".into(),
+        plan.sort.map(Value::from).unwrap_or(Value::Null),
+    );
     map.insert("created_at".into(), Value::from(plan.created_at));
     map.insert("updated_at".into(), Value::from(plan.updated_at));
     Value::Object(map)
@@ -215,9 +235,13 @@ pub async fn payment_notify(
             .bind(&uuid)
             .fetch_optional(&state.db)
             .await?;
-    let payment = payment.ok_or_else(|| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "payment not found"))?;
+    let payment = payment
+        .ok_or_else(|| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "payment not found"))?;
     if payment.enable == 0 {
-        return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "gate is not enable"));
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "gate is not enable",
+        ));
     }
     let config = payment.config_value();
     let settings = state.settings().await;
@@ -241,10 +265,16 @@ pub async fn payment_notify(
 
     let Some(verified) = verified else {
         tracing::error!(method = %payment.payment, "payment notify verification failed; failing closed");
-        return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "verify error"));
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "verify error",
+        ));
     };
     if verified == Value::Bool(false) || verified.is_null() {
-        return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "verify error"));
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "verify error",
+        ));
     }
     if verified
         .get("pending")
@@ -269,7 +299,10 @@ pub async fn payment_notify(
         .unwrap_or_default()
         .to_string();
     if trade_no.is_empty() {
-        return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "verify error"));
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "verify error",
+        ));
     }
 
     if let Some(paid) = verified.get("paid_amount").and_then(|v| v.as_i64()) {
@@ -281,7 +314,10 @@ pub async fn payment_notify(
         if let Some((total, handling)) = order {
             let expected = total + handling.unwrap_or(0);
             if paid < expected {
-                return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "amount mismatch"));
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "amount mismatch",
+                ));
             }
         }
     }
@@ -300,7 +336,6 @@ pub async fn payment_notify(
     Ok((StatusCode::OK, "success").into_response())
 }
 
-
 pub async fn telegram_webhook(
     State(state): State<SharedState>,
     Query(query): Query<StdHashMap<String, String>>,
@@ -309,12 +344,18 @@ pub async fn telegram_webhook(
     let settings = state.settings().await;
     let bot_token = settings.str("telegram_bot_token", "");
     if bot_token.is_empty() {
-        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "telegram bot is not configured"));
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "telegram bot is not configured",
+        ));
     }
     let expected = crate::util::md5_hex(&bot_token);
     let provided = query.get("access_token").cloned().unwrap_or_default();
     if provided != expected {
-        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "access_token is error"));
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "access_token is error",
+        ));
     }
     let enabled = state
         .plugin
@@ -327,17 +368,16 @@ pub async fn telegram_webhook(
         settings.str("app_url", "")
     };
     let ctx = PluginContext::new(&state.db, &settings, &app_url, config);
-    let result = state
-        .plugin
-        .telegram_webhook(&body, enabled, &ctx)
-        .await;
+    let result = state.plugin.telegram_webhook(&body, enabled, &ctx).await;
     Ok(ok(result))
 }
 
+#[allow(dead_code)]
 pub async fn get_payment_methods(State(state): State<SharedState>) -> ApiResult<Response> {
     Ok(ok(state.plugin.payment_methods().await))
 }
 
+#[allow(dead_code)]
 pub async fn app_config(State(state): State<SharedState>) -> ApiResult<Response> {
     let s = state.settings().await;
     Ok(ok(json!({
@@ -371,9 +411,13 @@ pub async fn stripe_public_key(
         return Err(ApiError::bad_request("payment is not found"));
     };
     let config: Value = serde_json::from_str(&config).unwrap_or_default();
-    Ok(ok(config.get("stripe_pk_live").cloned().unwrap_or(Value::Null)))
+    Ok(ok(config
+        .get("stripe_pk_live")
+        .cloned()
+        .unwrap_or(Value::Null)))
 }
 
+#[allow(dead_code)]
 pub async fn try_get_str(body: &Value, key: &str) -> Option<String> {
     str_field(body, key)
 }

@@ -92,6 +92,32 @@ const CRITICAL_COLUMNS: &[(&str, &[&str])] = &[
     ),
 ];
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreflightReport { pub drift: Vec<String>, pub pending: Vec<String>, pub missing_columns: Vec<String> }
+
+impl PreflightReport {
+    pub fn is_clean(&self) -> bool {
+        self.drift.is_empty() && self.pending.is_empty() && self.missing_columns.is_empty()
+    }
+
+    pub fn summary(&self) -> String {
+        if self.is_clean() {
+            return "clean: no drift, no pending migrations, no missing columns".to_string();
+        }
+        let mut parts = vec!["not clean".to_string()];
+        if !self.drift.is_empty() {
+            parts.push(format!("drift: {}", self.drift.join(",")));
+        }
+        if !self.pending.is_empty() {
+            parts.push(format!("pending: {}", self.pending.join(",")));
+        }
+        if !self.missing_columns.is_empty() {
+            parts.push(format!("missing_columns: {}", self.missing_columns.join(",")));
+        }
+        parts.join("; ")
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
     Up,
@@ -129,6 +155,40 @@ fn missing_columns<'a>(expected: &[&'a str], actual: &[String]) -> Vec<&'a str> 
         .copied()
         .filter(|col| !actual.iter().any(|a| a.eq_ignore_ascii_case(col)))
         .collect()
+}
+
+/// Classify expected (version, current checksum) against stored ledger rows:
+/// (drift, pending) versions, in expected order. Empty `stored` (incl. the
+/// ledger table being absent) means every version is pending.
+fn classify_ledger(expected: &[(&str, &str)], stored: &[(&str, &str)]) -> (Vec<String>, Vec<String>) {
+    let mut drift = Vec::new();
+    let mut pending = Vec::new();
+    for (version, current) in expected {
+        match stored.iter().find(|(v, _)| v == version) {
+            Some((_, stored)) if checksum_status(stored, current) => {}
+            Some(_) => drift.push((*version).to_string()),
+            None => pending.push((*version).to_string()),
+        }
+    }
+    (drift, pending)
+}
+
+fn format_missing_columns(table: &str, missing: &[&str]) -> Vec<String> {
+    missing.iter().map(|col| format!("{table}.{col}")).collect()
+}
+
+/// MySQL 1146 ER_NO_SUCH_TABLE: a missing ledger is all-pending, not an error.
+/// (No ledger DDL is run here: preflight/readyz must stay read-only.)
+fn is_missing_ledger_table(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::Database(db) => {
+            db.code().as_deref() == Some("1146") || {
+                let msg = db.message().to_ascii_lowercase();
+                msg.contains("v2_rust_migrations") && msg.contains("doesn't exist")
+            }
+        }
+        _ => false,
+    }
 }
 
 async fn actual_columns(pool: &MySqlPool, table: &str) -> anyhow::Result<Vec<String>> {
@@ -191,6 +251,51 @@ async fn stored_checksum(pool: &MySqlPool, version: &str) -> anyhow::Result<Opti
             .fetch_optional(pool)
             .await?;
     Ok(row)
+}
+
+async fn ledger_rows(pool: &MySqlPool) -> anyhow::Result<Vec<(String, String)>> {
+    match sqlx::query_as::<_, (String, String)>("SELECT version, checksum FROM v2_rust_migrations")
+        .fetch_all(pool)
+        .await
+    {
+        Ok(rows) => Ok(rows),
+        Err(err) if is_missing_ledger_table(&err) => Ok(Vec::new()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+async fn ledger_classification(pool: &MySqlPool) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+    let stored = ledger_rows(pool).await?;
+    let expected: Vec<(&str, String)> = MIGRATIONS
+        .iter()
+        .map(|m| (m.version, checksum(m.up)))
+        .collect();
+    let expected_refs: Vec<(&str, &str)> = expected.iter().map(|(v, c)| (*v, c.as_str())).collect();
+    let stored_refs: Vec<(&str, &str)> = stored.iter().map(|(v, c)| (v.as_str(), c.as_str())).collect();
+    Ok(classify_ledger(&expected_refs, &stored_refs))
+}
+
+/// Full preflight: ledger drift/pending plus critical columns missing from
+/// the live schema (`table.col` strings). Read-only: never runs ledger DDL.
+pub async fn migration_state(pool: &MySqlPool) -> anyhow::Result<PreflightReport> {
+    let (drift, pending) = ledger_classification(pool).await?;
+    let mut missing = Vec::new();
+    for (table, expected) in CRITICAL_COLUMNS {
+        let actual = actual_columns(pool, table).await?;
+        missing.extend(format_missing_columns(table, &missing_columns(expected, &actual)));
+    }
+    Ok(PreflightReport {
+        drift,
+        pending,
+        missing_columns: missing,
+    })
+}
+
+/// Ledger-only readiness: true when nothing drifts and nothing is pending.
+/// Deliberately skips information_schema (unlike `migration_state`).
+pub async fn ledger_clean(pool: &MySqlPool) -> anyhow::Result<bool> {
+    let (drift, pending) = ledger_classification(pool).await?;
+    Ok(drift.is_empty() && pending.is_empty())
 }
 
 pub async fn run(pool: &MySqlPool, direction: Direction) -> anyhow::Result<()> {
@@ -331,6 +436,79 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn classify_ledger_missing_table_means_all_pending() {
+        let expected = vec![("001_schema", "aaa"), ("002_x", "bbb")];
+        let (drift, pending) = classify_ledger(&expected, &[]);
+        assert!(drift.is_empty());
+        assert_eq!(pending, vec!["001_schema", "002_x"]);
+    }
+
+    #[test]
+    fn classify_ledger_splits_applied_drift_pending() {
+        let expected = vec![("001_schema", "aaa"), ("002_x", "bbb"), ("003_y", "ccc")];
+        let stored = vec![("001_schema", "aaa"), ("002_x", "deadbeef"), ("999_unknown", "zzz")];
+        let (drift, pending) = classify_ledger(&expected, &stored);
+        assert_eq!(drift, vec!["002_x"]);
+        assert_eq!(pending, vec!["003_y"]);
+    }
+
+    #[test]
+    fn format_missing_columns_uses_table_dot_col() {
+        assert_eq!(
+            format_missing_columns("v2_user", &["id", "email"]),
+            vec!["v2_user.id", "v2_user.email"]
+        );
+        assert!(format_missing_columns("v2_user", &[]).is_empty());
+    }
+
+    #[test]
+    fn preflight_report_is_clean_only_when_all_empty() {
+        let clean = PreflightReport {
+            drift: vec![],
+            pending: vec![],
+            missing_columns: vec![],
+        };
+        assert!(clean.is_clean());
+        assert_eq!(
+            clean.summary(),
+            "clean: no drift, no pending migrations, no missing columns"
+        );
+        for report in [
+            PreflightReport {
+                drift: vec!["001_schema".into()],
+                pending: vec![],
+                missing_columns: vec![],
+            },
+            PreflightReport {
+                drift: vec![],
+                pending: vec!["001_schema".into()],
+                missing_columns: vec![],
+            },
+            PreflightReport {
+                drift: vec![],
+                pending: vec![],
+                missing_columns: vec!["v2_user.id".into()],
+            },
+        ] {
+            assert!(!report.is_clean());
+            assert!(report.summary().starts_with("not clean"), "{}", report.summary());
+        }
+    }
+
+    #[test]
+    fn preflight_report_summary_lists_nonempty_sections() {
+        let report = PreflightReport {
+            drift: vec!["001_schema".into()],
+            pending: vec!["002_x".into()],
+            missing_columns: vec!["v2_user.id".into(), "v2_order.status".into()],
+        };
+        assert_eq!(
+            report.summary(),
+            "not clean; drift: 001_schema; pending: 002_x; missing_columns: v2_user.id,v2_order.status"
+        );
     }
 
     #[test]

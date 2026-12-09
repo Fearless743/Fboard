@@ -4,6 +4,7 @@ namespace App\Http\Controllers\V1\Guest;
 
 use App\Http\Controllers\Controller;
 use App\Models\Order;
+use App\Models\Payment;
 use App\Services\OrderService;
 use App\Services\PaymentService;
 use Illuminate\Http\Request;
@@ -16,6 +17,15 @@ class PaymentController extends Controller
     {
         HookManager::call('payment.notify.before', [$method, $uuid, $request]);
         try {
+            // method 必须与 uuid 所属支付行的 payment 字段一致：PaymentService 按 uuid
+            // 载入配置、按 method 选插件，两者未绑定时异种行配置会让目标插件以空密钥
+            // 验签，攻击者可自算签名伪造回调入账。
+            $paymentBinding = Payment::where('uuid', $uuid)->first();
+            if (!$paymentBinding || (string) $paymentBinding->payment !== (string) $method) {
+                Log::warning('payment notify: method/uuid mismatch', ['method' => $method]);
+                HookManager::call('payment.notify.failed', [$method, $uuid, $request]);
+                return $this->fail([422, 'verify error']);
+            }
             $paymentService = new PaymentService($method, null, $uuid);
             $verify = $paymentService->notify($request->input());
             if (!is_array($verify) || !isset($verify['trade_no'], $verify['callback_no'])) {

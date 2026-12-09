@@ -26,6 +26,26 @@ class CommController extends Controller
         if (!is_array($depositBonus)) {
             $depositBonus = [];
         }
+        // 结构化阶梯：与 OrderService::calculateDepositBonus 同口径（元→分 round*100、畸形项跳过，含 deposit_bounus 回退后的有效阶梯）
+        $depositBonusTiers = [];
+        foreach ($depositBonus as $tier) {
+            if (!is_string($tier) || !str_contains($tier, ':')) {
+                continue;
+            }
+            [$thresholdYuan, $bonusYuan] = array_pad(explode(':', $tier, 2), 2, 0);
+            if (!is_numeric($thresholdYuan) || !is_numeric($bonusYuan)) {
+                continue;
+            }
+            $thresholdCents = (int) round((float) $thresholdYuan * 100);
+            $bonusCents = (int) round((float) $bonusYuan * 100);
+            if ($thresholdCents < 0 || $bonusCents < 0) {
+                continue;
+            }
+            $depositBonusTiers[] = [
+                'threshold_cents' => $thresholdCents,
+                'bonus_cents' => $bonusCents,
+            ];
+        }
 
         $data = [
             'is_telegram' => (int)admin_setting('telegram_bot_enable', 0),
@@ -43,6 +63,10 @@ class CommController extends Controller
             'deposit_min_amount' => $depositMinAmount,
             'deposit_max_amount' => $depositMaxAmount,
             'deposit_bonus' => $depositBonus,
+            'deposit_bonus_tiers' => $depositBonusTiers,
+            'deposit_amount_unit' => 'cents',
+            'deposit_bonus_unit' => 'yuan_tiers',
+            'deposit_bonus_tiers_unit' => 'cents',
         ];
         return $this->success($data);
     }

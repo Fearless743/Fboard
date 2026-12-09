@@ -341,7 +341,10 @@ class OrderService
             case User::COMMISSION_TYPE_ONETIME:
                 // 首购 + 从未产生过佣金。佣金日志不随订单删除而消失，
                 // 即便历史订单被清理、is_first_purchase 被人工改回，也不会重复发佣。
-                $isCommission = $isFirstPurchase
+                // 充值单不计 ONETIME 佣金：其首购标记不消耗（:322），而日志要到发放时才建，
+                // 若充值也计佣，3 天确认窗口内可对多笔充值反复计佣。
+                $isCommission = !self::isDepositOrder($order)
+                    && $isFirstPurchase
                     && !CommissionLog::where('user_id', $user->id)->exists();
                 break;
         }

@@ -111,7 +111,7 @@ async fn serve(cfg: Config) -> anyhow::Result<()> {
     };
 
     let state = Arc::new(AppState {
-        db: pool,
+        db: pool.clone(),
         settings: tokio::sync::RwLock::new(loaded),
         cache: cache::MemoryCache::default(),
         plugin: plugin.clone(),
@@ -143,17 +143,18 @@ async fn serve(cfg: Config) -> anyhow::Result<()> {
         listener,
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(shutdown_signal(state.ws.clone()))
     .await;
     traffic_handle.abort();
     remind_handle.abort();
     let _ = traffic_handle.await;
     let _ = remind_handle.await;
+    pool.close().await;
     result?;
     Ok(())
 }
 
-async fn shutdown_signal() {
+async fn shutdown_signal(ws: Arc<ws::WsRegistry>) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -171,5 +172,6 @@ async fn shutdown_signal() {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
+    ws.close_all();
     tracing::info!("shutting down");
 }

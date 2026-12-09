@@ -1023,6 +1023,34 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// 解析 `/proc/self/status` 的 `VmRSS` 行（单位 kB）为字节；缺行/格式异常/溢出返回 None。
+fn parse_rss_bytes(status_text: &str) -> Option<u64> {
+    let line = status_text.lines().find(|l| l.starts_with("VmRSS:"))?;
+    let mut fields = line["VmRSS:".len()..].split_whitespace();
+    let kb: u64 = fields.next()?.parse().ok()?;
+    if let Some(unit) = fields.next() {
+        if unit != "kB" {
+            return None;
+        }
+    }
+    kb.checked_mul(1024)
+}
+
+/// 当前进程 RSS 字节数；非 Linux 或读不到 `/proc/self/status` 时为 0。
+fn current_rss_bytes() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| parse_rss_bytes(&s))
+            .unwrap_or(0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
 async fn metrics(State(state): State<SharedState>, headers: HeaderMap) -> Response {
     // 警告：未配置 metrics_token 时 /metrics 无鉴权公开暴露，生产环境应配置 token
     // 并仅通过内网/反向代理限制访问。
@@ -1061,7 +1089,16 @@ fboard_plugins_total {}\n\
 fboard_ws_connections {}\n\
 fboard_machines_recent_total {}\n\
 fboard_machines_stale_total {}\n\
-fboard_redis_enabled {}\n",
+fboard_redis_enabled {}\n\
+# HELP fboard_db_pool_size Current size of the MySQL connection pool.\n\
+# TYPE fboard_db_pool_size gauge\n\
+fboard_db_pool_size {}\n\
+# HELP fboard_db_pool_idle Idle connections in the MySQL connection pool.\n\
+# TYPE fboard_db_pool_idle gauge\n\
+fboard_db_pool_idle {}\n\
+# HELP fboard_process_rss_bytes Resident set size of the current process in bytes.\n\
+# TYPE fboard_process_rss_bytes gauge\n\
+fboard_process_rss_bytes {}\n",
         now_ts - state.started_at,
         if sqlx::query("SELECT 1").execute(&state.db).await.is_ok() {
             1
@@ -1074,6 +1111,9 @@ fboard_redis_enabled {}\n",
         machines_recent,
         machines_stale,
         if state.redis.is_some() { 1 } else { 0 },
+        state.db.size(),
+        state.db.num_idle(),
+        current_rss_bytes(),
     );
     (
         [(
@@ -1087,7 +1127,7 @@ fboard_redis_enabled {}\n",
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_machines, ct_eq, is_machine_recent, is_production_env};
+    use super::{classify_machines, ct_eq, is_machine_recent, is_production_env, parse_rss_bytes};
 
     const NOW: i64 = 1_700_000_000;
 
@@ -1170,6 +1210,32 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn parse_rss_normal_line() {
+        let status = "Name:\tfboard\nVmRSS:\t   20480 kB\nVmSize:\t 99999 kB\n";
+        assert_eq!(parse_rss_bytes(status), Some(20480 * 1024));
+    }
+
+    #[test]
+    fn parse_rss_missing_line_and_empty() {
+        assert_eq!(parse_rss_bytes("Name:\tfboard\nVmSize:\t 1024 kB\n"), None);
+        assert_eq!(parse_rss_bytes(""), None);
+    }
+
+    #[test]
+    fn parse_rss_abnormal_format() {
+        assert_eq!(parse_rss_bytes("VmRSS: abc kB\n"), None);
+        assert_eq!(parse_rss_bytes("VmRSS: -1 kB\n"), None);
+        assert_eq!(parse_rss_bytes("VmRSS:\n"), None);
+        assert_eq!(parse_rss_bytes("VmRSS: 1024 MB\n"), None);
+    }
+
+    #[test]
+    fn parse_rss_overflow() {
+        assert_eq!(parse_rss_bytes("VmRSS: 18446744073709551615 kB\n"), None);
+        assert_eq!(parse_rss_bytes("VmRSS: 99999999999999999999999 kB\n"), None);
     }
 
     #[test]

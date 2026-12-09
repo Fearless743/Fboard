@@ -201,14 +201,24 @@ docker compose -f rust/docker-compose.example.yml run --rm fboard migrate
 
 ## 生产替换上线手册
 
-将旧 Laravel 面板替换为 Rust 核心（同一 MariaDB、`v2_*` 表）时按本节操作；已覆盖的部署细节见「容器部署」「运维端点」，此处不重复。
+将旧 Laravel 面板替换为 Rust 核心（复用同一 MariaDB 的 `v2_*` 数据）时按本节操作；已覆盖的部署细节见「容器部署」「运维端点」，此处不重复。数据库有两种拓扑，命令不同，照抄前先对号入座：
+
+- **沿用现有外部 MariaDB**：Rust 进程直连旧库（路径 B，或路径 A 改指外部库，见第 3 节）。
+- **使用 compose 自带 MariaDB**：compose 里是新建空库，数据必须先把旧库 dump 导入进去（路径 A），否则用户/token/节点数据不会自动进来。
 
 ### 1. 前置：备份与维护窗
 
-先做一份可回滚的库备份（回滚点），并在低峰维护窗内停掉旧面板写入（停旧服务或打开维护页），等在途支付回调落库后再切流：
+先做一份可回滚的库备份（回滚点），并在低峰维护窗内停掉旧面板写入（停旧服务或打开维护页），等在途支付回调落库后再切流。外部库直连与 compose 内库二选一执行：
 
 ```bash
+# 外部 MariaDB（宿主机能直连 3306 时）
 mysqldump -h 127.0.0.1 -P 3306 -u fboard -p --single-transaction --routines --triggers fboard \
+  > "fboard-pre-rust-$(date +%Y%m%d%H%M%S).sql"
+
+# compose 自带 MariaDB（未发布 3306 端口，只能进容器 dumps）
+docker compose -f rust/docker-compose.example.yml up -d mariadb
+docker compose -f rust/docker-compose.example.yml exec -T mariadb \
+  mysqldump -u root -p"$MARIADB_ROOT_PASSWORD" --single-transaction --routines --triggers fboard \
   > "fboard-pre-rust-$(date +%Y%m%d%H%M%S).sql"
 ```
 
@@ -231,19 +241,31 @@ openssl rand -hex 32   # 填入 APP_KEY（仅全新安装）/ DB_PASSWORD / REDI
 两条路径最终都执行同一套 `migrate up`（`CREATE TABLE IF NOT EXISTS` 建表 + 在 `v2_rust_migrations` 记账）。对已有 Laravel 库是兼容的：既有表不重建，只补缺失表并写入账本；但列级差异不会自动调和，上线前须在备份库上先跑通 `migrate status` 与冒烟（见第 7 节）。
 
 ```bash
-# 路径 A：compose（FBOARD_AUTO_MIGRATE=1 时 serve 启动自动建表）
 cp rust/.env.example rust/.env   # 然后按第 2 节填必填项
-docker compose -f rust/docker-compose.example.yml config   # 先校验必填变量
+
+# 路径 A1：compose 连现有外部 MariaDB（FBOARD_AUTO_MIGRATE=1 时 serve 启动自动建表）
+# compose 示例把 DB_HOST 写死为自带 mariadb 服务、DB_DATABASE 写死为 fboard：
+# 先把示例复制为自己的 compose 文件，删掉 mariadb 服务及 fboard 的 depends_on，
+# 并把 DB_HOST/DB_PORT/DB_DATABASE 改成现有库地址后，再用该文件启动：
+cp rust/docker-compose.example.yml docker-compose.yml   # 改 DB_HOST 等后用 -f docker-compose.yml
+docker compose -f docker-compose.yml config   # 先校验必填变量
+docker compose -f docker-compose.yml up -d --build
+
+# 路径 A2：compose 自带 MariaDB——先导入旧库 dump，再启动（空库直接 up 不会有旧数据）
+docker compose -f rust/docker-compose.example.yml config
+docker compose -f rust/docker-compose.example.yml up -d mariadb
+docker compose -f rust/docker-compose.example.yml exec -T mariadb \
+  mysql -u root -p"$MARIADB_ROOT_PASSWORD" fboard < fboard-pre-rust-YYYYMMDDHHMMSS.sql
 docker compose -f rust/docker-compose.example.yml up -d --build
 
-# 路径 B：手动 migrate + serve（自动迁移关闭时用）
+# 路径 B：手动 migrate + serve 连现有外部 MariaDB（自动迁移关闭时用）
 set -a && . ./rust/.env && set +a
 cargo run --manifest-path rust/Cargo.toml -- migrate
 cargo run --manifest-path rust/Cargo.toml -- migrate status
 cargo run --manifest-path rust/Cargo.toml -- serve
 ```
 
-迁移有 checksum 漂移保护：已应用版本记录的 checksum 与当前迁移 SQL 不一致时，`migrate up`（含自动迁移）会在执行任何 SQL 前中止并报错，`migrate status` 输出 `DRIFT`。这表示账本记录与代码中的迁移文件对不上（迁移文件被改过，或库被其他版本初始化过）——处置见第 6 节，不要直接改账本蒙混。
+迁移有 checksum 漂移保护：已应用版本记录的 checksum 与当前迁移 SQL 不一致时，`migrate up`（含自动迁移）会在执行任何迁移 Up SQL 前中止并报错（账本表 `v2_rust_migrations` 的幂等 DDL 除外，它始终先执行），`migrate status` 输出 `DRIFT`。这表示账本记录与代码中的迁移文件对不上（迁移文件被改过，或库被其他版本初始化过）——处置见第 6 节，不要直接改账本蒙混。
 
 ### 4. 反向代理（仅示例，需替换证书与域名）
 
@@ -257,10 +279,10 @@ server {
     ssl_certificate     /etc/letsencrypt/live/panel.example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/panel.example.com/privkey.pem;
 
-    location /assets/admin/ {
+    # 只长缓存带哈希的静态资源；入口 index.html 走下面的 location /，不加 immutable
+    location ^~ /assets/admin/assets/ {
         proxy_pass http://127.0.0.1:7001;
-        expires 30d;
-        add_header Cache-Control "public, immutable";
+        add_header Cache-Control "public, max-age=2592000, immutable";
     }
 
     location = /metrics {
@@ -298,24 +320,30 @@ server {
 
 ### 6. 回滚
 
-切换前先给旧镜像留标签，并保留第 1 节的 DB 备份：
+切换前先给**旧 Laravel 镜像**留标签（或记录其版本/`git rev-parse HEAD`），并保留第 1 节的 DB 备份：
 
 ```bash
-docker tag fboard-rs:local fboard-rs:pre-rust-$(date +%Y%m%d%H%M%S)   # 或记录旧 Laravel 镜像/部署版本
+docker tag <旧Laravel镜像>:<标签> <旧Laravel镜像>:pre-rust-$(date +%Y%m%d%H%M%S)
 ```
 
-回滚步骤：停 Rust 核心 → 用备份恢复数据库（切流后 Rust 期间的新写入会丢失，先导出确认）→ 反代 upstream 指回旧面板 → 验证旧面板可用：
+此后 Rust 升级场景的回滚另行处理：先构建新镜像，成功后再把上一版本 Rust 镜像留标（如 `docker tag fboard-rs:local fboard-rs:pre-upgrade-$(date +%Y%m%d%H%M%S)`），不要在首次部署、镜像尚不存在时对新镜像打“旧镜像”标签。
+
+回滚步骤：停 Rust 核心 → 用备份恢复数据库（切流后 Rust 期间的新写入会丢失，先导出确认）→ 反代 upstream 指回旧面板 → 验证旧面板可用。恢复命令按拓扑二选一（外部库直连 / compose 内库）：
 
 ```bash
 docker compose -f rust/docker-compose.example.yml stop fboard
+# 外部 MariaDB：
 mysql -h 127.0.0.1 -P 3306 -u root -p fboard < fboard-pre-rust-YYYYMMDDHHMMSS.sql
+# compose 自带 MariaDB：
+docker compose -f rust/docker-compose.example.yml exec -T mariadb \
+  mysql -u root -p"$MARIADB_ROOT_PASSWORD" fboard < fboard-pre-rust-YYYYMMDDHHMMSS.sql
 ```
 
 checksum 漂移的处置：`migrate status` 显示 `DRIFT` 时，不要手工 UPDATE `v2_rust_migrations.checksum`。或恢复与账本一致的迁移文件版本，或用迁移前的 DB 备份恢复后重新执行迁移。
 
 ### 7. 运维
 
-四个端点的区别：`/healthz` 只报进程存活（不查库）；`/readyz` 查库（`SELECT 1`），失败 503——探活前者、流量就绪后者；`/metrics` 是 Prometheus 文本指标（见第 5 节 token）；`/version` 返回 JSON（含 `version`，构建时注入则含 `git_sha`），用于核对上线版本。
+四个端点的区别：`/healthz` 只报进程存活（不查库）；`/readyz` 查库（`SELECT 1`），失败 503——探活前者、流量就绪后者；`/metrics` 是 Prometheus 文本指标（见第 5 节 token）；`/version` 返回 JSON（恒含 `version` 与 `git_sha`；未在构建时注入 `FBOARD_GIT_SHA` 时 `git_sha` 为 `"unknown"`），用于核对上线版本。
 
 ```bash
 curl -fsS http://127.0.0.1:7001/healthz
@@ -324,7 +352,7 @@ curl -fsS http://127.0.0.1:7001/version
 curl -fsS http://127.0.0.1:7001/metrics -H "Authorization: Bearer $FBOARD_METRICS_TOKEN"
 ```
 
-日志级别由 `FBOARD_LOG` 控制（默认 `info`）。进程响应 SIGTERM/Ctrl-C 优雅停机（排空在途请求），`docker compose stop` 即可。备份建议：至少每日一份全量（第 1 节命令）+ 每次升级/迁移前一份，保留最近 7 份以上并定期验证可恢复。
+日志级别由 `FBOARD_LOG` 控制（默认 `info`）。进程响应 SIGTERM/Ctrl-C 优雅停机（排空在途请求），用 compose 时执行 `docker compose -f rust/docker-compose.example.yml stop` 即可。备份建议：至少每日一份全量（第 1 节命令）+ 每次升级/迁移前一份，保留最近 7 份以上并定期验证可恢复。
 
 ### 8. 已知限制清单
 

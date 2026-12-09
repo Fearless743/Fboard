@@ -14,7 +14,7 @@
 //!
 //! Plugins run in a restricted Lua state with only string/table/math/utf8/
 //! coroutine libraries. Host capabilities are exposed through `fboard` and are
-//! gated by the manifest `permissions` list (`http`, `crypto`, `*`).
+//! gated by the manifest `permissions` list (`http`, `db`, `*`).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -28,7 +28,9 @@ use mlua::{
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tokio::runtime::Handle;
 
+use crate::plugin::db;
 use crate::plugin::{NativePlugin, PluginContext, PluginKind, PluginMeta};
 use crate::util;
 
@@ -36,12 +38,22 @@ pub struct LuaPlugin {
     meta: PluginMeta,
     methods: Vec<String>,
     flags: Vec<String>,
+    allow_db: bool,
     timeout_ms: u64,
     lua: Arc<Mutex<Lua>>,
 }
 
 impl LuaPlugin {
-    fn invoke(lua: &Lua, method: &str, params: &Value, timeout_ms: u64) -> Result<Value> {
+    fn invoke(
+        lua: &Lua,
+        method: &str,
+        params: &Value,
+        timeout_ms: u64,
+        allow_db: bool,
+        db: Option<db::PluginDb>,
+        rt: Option<Handle>,
+    ) -> Result<Value> {
+        install_db(lua, allow_db, db, rt)?;
         let globals = lua.globals();
         let handle: Function = globals
             .get("handle")
@@ -68,6 +80,124 @@ impl LuaPlugin {
         lua.remove_hook();
         let value: Value = lua.from_value(result?)?;
         Ok(value)
+    }
+}
+
+/// Install `fboard.db` for this call. The pool is bound per call (tests build
+/// states without one), so the table is (re)created in `invoke` rather than
+/// captured by `build_state`.
+fn install_db(
+    lua: &Lua,
+    allow_db: bool,
+    db: Option<db::PluginDb>,
+    rt: Option<Handle>,
+) -> Result<()> {
+    let fboard = lua.globals().get::<Table>("fboard")?;
+    let db_table = lua.create_table()?;
+
+    let (query_db, query_rt) = (db.clone(), rt.clone());
+    db_table.set(
+        "query",
+        lua.create_function(move |lua, (sql, params): (String, Option<Table>)| {
+            if !allow_db {
+                return Err(mlua::Error::RuntimeError(
+                    "db permission denied by plugin.json".into(),
+                ));
+            }
+            let Some(db) = query_db.as_ref() else {
+                return Err(mlua::Error::RuntimeError("db not available".into()));
+            };
+            let rt = query_rt
+                .clone()
+                .ok_or_else(|| mlua::Error::RuntimeError("db runtime not available".into()))?;
+            let values = bind_params(params)?;
+            // Errors are forwarded as-is; db.rs messages never embed bound values.
+            let rows = rt
+                .block_on(db.query(&sql, &values))
+                .map_err(mlua::Error::external)?;
+            let out = lua.create_table()?;
+            for row in rows {
+                let row_table = lua.create_table()?;
+                for (name, value) in row {
+                    if matches!(value, db::PluginDbValue::Null) {
+                        continue;
+                    }
+                    row_table.set(name, db_value_to_lua(lua, &value)?)?;
+                }
+                out.push(row_table)?;
+            }
+            Ok(out)
+        })?,
+    )?;
+
+    let (execute_db, execute_rt) = (db.clone(), rt.clone());
+    db_table.set(
+        "execute",
+        lua.create_function(move |_lua, (sql, params): (String, Option<Table>)| {
+            if !allow_db {
+                return Err(mlua::Error::RuntimeError(
+                    "db permission denied by plugin.json".into(),
+                ));
+            }
+            let Some(db) = execute_db.as_ref() else {
+                return Err(mlua::Error::RuntimeError("db not available".into()));
+            };
+            let rt = execute_rt
+                .clone()
+                .ok_or_else(|| mlua::Error::RuntimeError("db runtime not available".into()))?;
+            let values = bind_params(params)?;
+            let affected = rt
+                .block_on(db.execute(&sql, &values))
+                .map_err(mlua::Error::external)?;
+            Ok(LuaValue::Integer(affected as i64))
+        })?,
+    )?;
+
+    fboard.set("db", db_table)?;
+    Ok(())
+}
+
+/// Lua array table (or nil) -> bound SQL parameters, in array order.
+///
+/// Follows Lua sequence semantics: iteration stops at the first nil, so
+/// trailing/explicit nil holes are not bound (a nil param is meaningless as
+/// the last placeholder anyway; mismatched counts fail at the driver level).
+fn bind_params(params: Option<Table>) -> mlua::Result<Vec<db::PluginDbValue>> {
+    let Some(params) = params else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for value in params.sequence_values::<LuaValue>() {
+        out.push(lua_value_to_db(value?)?);
+    }
+    Ok(out)
+}
+
+fn lua_value_to_db(value: LuaValue) -> mlua::Result<db::PluginDbValue> {
+    match value {
+        LuaValue::Nil => Ok(db::PluginDbValue::Null),
+        LuaValue::Boolean(v) => Ok(db::PluginDbValue::Bool(v)),
+        LuaValue::Integer(v) => Ok(db::PluginDbValue::Int(v)),
+        LuaValue::Number(v) => Ok(db::PluginDbValue::Float(v)),
+        LuaValue::String(v) => Ok(db::PluginDbValue::Text(v.to_str()?.to_owned())),
+        other => Err(mlua::Error::RuntimeError(format!(
+            "unsupported db parameter type: {other:?}"
+        ))),
+    }
+}
+
+/// PluginDbValue -> Lua value (Null -> nil; row builders skip nil keys).
+fn db_value_to_lua(lua: &Lua, value: &db::PluginDbValue) -> mlua::Result<LuaValue> {
+    match value {
+        db::PluginDbValue::Null => Ok(LuaValue::Nil),
+        db::PluginDbValue::Bool(v) => Ok(LuaValue::Boolean(*v)),
+        db::PluginDbValue::Int(v) => Ok(LuaValue::Integer(*v)),
+        db::PluginDbValue::UInt(v) => Ok(LuaValue::Integer(*v as i64)),
+        db::PluginDbValue::Text(v) => Ok(LuaValue::String(lua.create_string(v)?)),
+        db::PluginDbValue::Bytes(v) => Ok(LuaValue::String(
+            lua.create_string(String::from_utf8_lossy(v).as_ref())?,
+        )),
+        db::PluginDbValue::Float(v) => Ok(LuaValue::Number(*v)),
     }
 }
 
@@ -100,11 +230,16 @@ impl NativePlugin for LuaPlugin {
         let lua = self.lua.clone();
         let method = method.to_string();
         let timeout_ms = self.timeout_ms;
+        let allow_db = self.allow_db;
+        // Pool is cloned per call; the handle lets blocking-thread closures
+        // block_on the async db helpers.
+        let db = Some(db::PluginDb::new((*ctx.db).clone()));
+        let rt = Handle::current();
         tokio::task::spawn_blocking(move || {
             let lua = lua
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Lua state poisoned"))?;
-            Self::invoke(&lua, &method, &params, timeout_ms)
+            Self::invoke(&lua, &method, &params, timeout_ms, allow_db, db, Some(rt))
         })
         .await?
     }
@@ -208,6 +343,8 @@ fn load_one(dir: &Path) -> Result<Option<Arc<dyn NativePlugin>>> {
                 .collect()
         })
         .unwrap_or_default();
+    // `db` or `*` in the manifest enables `fboard.db` (enforced per call).
+    let allow_db = permissions.iter().any(|p| p == "db" || p == "*");
     let http_allowlist: Vec<String> = manifest
         .get("http_allowlist")
         .and_then(|v| v.as_array())
@@ -282,6 +419,7 @@ fn load_one(dir: &Path) -> Result<Option<Arc<dyn NativePlugin>>> {
         meta,
         methods,
         flags,
+        allow_db,
         timeout_ms,
         lua: Arc::new(Mutex::new(lua)),
     })))
@@ -446,6 +584,7 @@ fn build_state(permissions: &[String], http_allowlist: &[String]) -> Result<Lua>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sqlx::mysql::MySqlPoolOptions;
 
     fn write_plugin(root: &Path, script: &str) {
         let dir = root.join("demo");
@@ -503,7 +642,16 @@ mod tests {
             )
             .exec()
             .unwrap();
-        let result = LuaPlugin::invoke(&state, "echo", &json!({"value": 7}), 5_000).unwrap();
+        let result = LuaPlugin::invoke(
+            &state,
+            "echo",
+            &json!({"value": 7}),
+            5_000,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(result["value"], 7);
         assert_eq!(
             result["sha"],
@@ -524,7 +672,7 @@ mod tests {
             .load("function handle() while true do end end")
             .exec()
             .unwrap();
-        let err = LuaPlugin::invoke(&state, "loop", &json!({}), 20).unwrap_err();
+        let err = LuaPlugin::invoke(&state, "loop", &json!({}), 20, false, None, None).unwrap_err();
         assert!(err.to_string().contains("timeout"), "{err}");
     }
 
@@ -544,7 +692,8 @@ mod tests {
             )
             .exec()
             .unwrap();
-        let result = LuaPlugin::invoke(&state, "http", &json!({}), 5_000).unwrap();
+        let result =
+            LuaPlugin::invoke(&state, "http", &json!({}), 5_000, false, None, None).unwrap();
         assert_eq!(result["ok"], false);
         assert!(result["err"].as_str().unwrap().contains("allowlist"));
     }
@@ -572,5 +721,236 @@ mod tests {
         .unwrap();
         assert!(load(std::slice::from_ref(&root)).is_empty());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn db_calls_require_permission() {
+        let state = build_state(&[], &[]).unwrap();
+        state
+            .load(
+                r#"
+                function handle()
+                  local ok, err = pcall(function()
+                    return fboard.db.query("SELECT 1")
+                  end)
+                  return { ok = ok, err = tostring(err) }
+                end
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let result = LuaPlugin::invoke(&state, "db", &json!({}), 5_000, false, None, None).unwrap();
+        assert_eq!(result["ok"], false);
+        assert!(
+            result["err"].as_str().unwrap().contains("permission"),
+            "{:?}",
+            result["err"]
+        );
+    }
+
+    #[test]
+    fn db_reports_unbound_pool() {
+        let state = build_state(&["db".into()], &[]).unwrap();
+        state
+            .load(
+                r#"
+                function handle()
+                  local ok, err = pcall(function()
+                    return fboard.db.query("SELECT 1")
+                  end)
+                  return { ok = ok, err = tostring(err) }
+                end
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let result = LuaPlugin::invoke(&state, "db", &json!({}), 5_000, true, None, None).unwrap();
+        assert_eq!(result["ok"], false);
+        assert!(
+            result["err"].as_str().unwrap().contains("not available"),
+            "{:?}",
+            result["err"]
+        );
+    }
+
+    #[test]
+    fn db_execute_validates_statement_before_pool() {
+        // A lazy pool never connects: a DELETE must be rejected by the statement
+        // validator before any I/O (or connection) happens.
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let rt = runtime.handle().clone();
+        let pool = {
+            let _guard = runtime.enter();
+            MySqlPoolOptions::new()
+                .connect_lazy("mysql://fboard:fboard@127.0.0.1:3306/fboard")
+                .unwrap()
+        };
+        let state = build_state(&["db".into()], &[]).unwrap();
+        state
+            .load(
+                r#"
+                function handle()
+                  local ok, err = pcall(function()
+                    return fboard.db.execute("DELETE FROM x", nil)
+                  end)
+                  return { ok = ok, err = tostring(err) }
+                end
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let result = LuaPlugin::invoke(
+            &state,
+            "db",
+            &json!({}),
+            5_000,
+            true,
+            Some(db::PluginDb::new(pool)),
+            Some(rt),
+        )
+        .unwrap();
+        assert_eq!(result["ok"], false);
+        assert!(
+            result["err"].as_str().unwrap().contains("execute"),
+            "{:?}",
+            result["err"]
+        );
+    }
+
+    #[test]
+    fn db_rejects_unsupported_parameter_types() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let rt = runtime.handle().clone();
+        let pool = {
+            let _guard = runtime.enter();
+            MySqlPoolOptions::new()
+                .connect_lazy("mysql://fboard:fboard@127.0.0.1:3306/fboard")
+                .unwrap()
+        };
+        let state = build_state(&["db".into()], &[]).unwrap();
+        state
+            .load(
+                r#"
+                function handle()
+                  local ok, err = pcall(function()
+                    return fboard.db.query("SELECT ?", { { nested = true } })
+                  end)
+                  return { ok = ok, err = tostring(err) }
+                end
+                "#,
+            )
+            .exec()
+            .unwrap();
+        // bind_params runs before any I/O, so a lazy pool never gets touched.
+        let result = LuaPlugin::invoke(
+            &state,
+            "db",
+            &json!({}),
+            5_000,
+            true,
+            Some(db::PluginDb::new(pool)),
+            Some(rt),
+        )
+        .unwrap();
+        assert_eq!(result["ok"], false);
+        assert!(
+            result["err"].as_str().unwrap().contains("unsupported"),
+            "{:?}",
+            result["err"]
+        );
+    }
+
+    /// Env-gated live database round-trip through the Lua API; skips without
+    /// FBOARD_TEST_DATABASE_URL.
+    #[test]
+    fn db_live_roundtrip_through_lua() {
+        let Ok(url) = std::env::var("FBOARD_TEST_DATABASE_URL") else {
+            return; // no live DB configured; skip
+        };
+        if url.is_empty() {
+            return;
+        }
+
+        let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+        let pool = runtime
+            .block_on(async {
+                MySqlPoolOptions::new()
+                    .connect(&url)
+                    .await
+                    .expect("connect to test database")
+            })
+            .clone();
+        let rt = runtime.handle().clone();
+
+        // Unique table per run (pid + nanos) so parallel runs never collide.
+        let table = format!(
+            "fboard_plugin_lua_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        runtime.block_on(async {
+            sqlx::query(&format!(
+                "CREATE TABLE {table} (id INT PRIMARY KEY, name VARCHAR(32), flag BOOLEAN, amount DOUBLE)"
+            ))
+            .execute(&pool)
+            .await
+            .expect("create temp table");
+        });
+
+        let state = build_state(&["db".into()], &[]).unwrap();
+        state
+            .load(&format!(
+                r#"
+                function handle()
+                  local affected = fboard.db.execute(
+                    "INSERT INTO {table} (id, name, flag, amount) VALUES (?, ?, ?, ?)",
+                    {{ 1, "hello", true, 1.5 }}
+                  )
+                  local rows = fboard.db.query(
+                    "SELECT id, name, flag, amount FROM {table} WHERE id = ?",
+                    {{ 1 }}
+                  )
+                  fboard.db.execute("INSERT INTO {table} (id) VALUES (?)", {{ 2 }})
+                  local null_row = fboard.db.query(
+                    "SELECT id, name FROM {table} WHERE id = ?",
+                    {{ 2 }}
+                  )
+                  return {{ affected = affected, rows = rows, null_row = null_row }}
+                end
+                "#
+            ))
+            .exec()
+            .unwrap();
+        let result = LuaPlugin::invoke(
+            &state,
+            "db",
+            &json!({}),
+            10_000,
+            true,
+            Some(db::PluginDb::new(pool.clone())),
+            Some(rt),
+        )
+        .expect("live db roundtrip through Lua");
+
+        assert_eq!(result["affected"], 1);
+        assert_eq!(result["rows"][1]["name"], "hello");
+        assert_eq!(result["rows"][1]["flag"], json!(true));
+        assert_eq!(result["rows"][1]["amount"], 1.5);
+        assert_eq!(result["null_row"][1]["id"], 2);
+        // NULL column must be skipped by the row builder.
+        assert!(
+            result["null_row"][1].get("name").is_none(),
+            "NULL column should not set a key; got {:?}",
+            result["null_row"][1]
+        );
+
+        runtime.block_on(async {
+            sqlx::query(&format!("DROP TABLE {table}"))
+                .execute(&pool)
+                .await
+                .ok();
+        });
     }
 }

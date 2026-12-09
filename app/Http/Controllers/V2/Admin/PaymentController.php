@@ -122,7 +122,7 @@ class PaymentController extends Controller
 
             return $this->success(true);
         }
-        $params['uuid'] = Helper::randomChar(8);
+        $params['uuid'] = Helper::randomChar(16);
         $payment = Payment::create($params);
         if (!$payment) {
             return $this->fail([500, '保存失败']);
@@ -166,7 +166,7 @@ class PaymentController extends Controller
         }
 
         $copied = $payment->replicate();
-        $copied->uuid = Helper::randomChar(8);
+        $copied->uuid = Helper::randomChar(16);
         $copied->enable = false;
         if (!$copied->save()) {
             return $this->fail([500, '复制失败']);

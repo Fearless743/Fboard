@@ -1980,6 +1980,8 @@ pub async fn system_status(
         .fetch_one(&state.db)
         .await
         .unwrap_or((0,));
+    let last_runtime = state.cache.get("SCHEDULE_LAST_CHECK_AT").await;
+    let schedule_last_runtime = last_runtime.clone();
     Ok(ok(json!({
         "php_version": null,
         "laravel_version": null,
@@ -1990,31 +1992,47 @@ pub async fn system_status(
         "uptime": util::now() - state.started_at,
         "memory": null,
         "cpu": null,
-        "schedule": true,
+        "schedule": schedule_fresh(&schedule_last_runtime),
+        "schedule_last_runtime": schedule_last_runtime,
         "horizon": false,
     })))
+}
+
+/// PHP SystemController::getScheduleStatus：now - 120 < SCHEDULE_LAST_CHECK_AT。
+/// 缓存缺失或值不可解析时安全降级为 false（与 Laravel 拿 null 比较语义一致）。
+fn schedule_fresh(last_runtime: &Option<String>) -> bool {
+    let Ok(ts) = last_runtime.as_deref().unwrap_or_default().parse::<i64>() else {
+        return false;
+    };
+    util::now() - 120 < ts
 }
 
 pub async fn system_queue_stats(
     State(state): State<SharedState>,
     AdminUser(_admin): AdminUser,
 ) -> ApiResult<Response> {
+    let now = util::now();
     let failed: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM failed_jobs")
         .fetch_one(&state.db)
         .await
         .unwrap_or((0,));
-    // The Rust core does not run Laravel jobs, so the queue is always empty.
-    // Keep the Horizon-compatible shape used by the dashboard.
+    // Rust 核心不跑 Laravel jobs，没有 worker/处理指标；保持前端在用的 Horizon 形状。
+    let failed_recent: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM failed_jobs WHERE failed_at >= ?")
+            .bind(now - 7 * 86_400)
+            .fetch_one(&state.db)
+            .await
+            .unwrap_or((0,));
     Ok(ok(json!({
         "status": true,
         "wait": {},
         "processes": 0,
         "failedJobs": failed.0,
-        "recentJobs": 0,
+        "recentJobs": failed_recent.0,
         "jobsPerMinute": 0,
         "queueWithMaxRuntime": "",
         "queueWithMaxThroughput": "",
-        "periods": {"recentJobs": 1},
+        "periods": {"recentJobs": 1, "failedJobs": 10_080},
         "waiting": 0,
         "active": 0,
         "failed": failed.0,
@@ -2022,27 +2040,102 @@ pub async fn system_queue_stats(
     })))
 }
 
-pub async fn system_queue_workload(AdminUser(_admin): AdminUser) -> ApiResult<Response> {
-    Ok(ok(json!([])))
-}
-
-pub async fn system_failed_jobs(
+pub async fn system_queue_workload(
     State(state): State<SharedState>,
     AdminUser(_admin): AdminUser,
 ) -> ApiResult<Response> {
-    let rows: Vec<(i64, String, String, Option<String>, i64)> = sqlx::query_as(
-        "SELECT id, connection, queue, LEFT(exception, 500), failed_at FROM failed_jobs ORDER BY id DESC LIMIT 50",
+    let rows: Vec<QueueRow> = sqlx::query_as(
+        "SELECT connection, queue, COUNT(*) FROM failed_jobs GROUP BY connection, queue ORDER BY queue",
     )
     .fetch_all(&state.db)
     .await
     .unwrap_or_default();
     Ok(ok(Value::Array(
-        rows.into_iter()
-            .map(|(id, connection, queue, exception, failed_at)| {
-                json!({"id": id, "connection": connection, "queue": queue, "exception": exception, "failed_at": failed_at})
+        group_workload(&rows)
+            .into_iter()
+            .map(|(name, failed)| {
+                json!({
+                    "name": name,
+                    // Rust 核心无 Laravel 待处理 job，长度不可观测，如实标注为 0。
+                    "length": 0,
+                    "failed": failed,
+                    // worker 以前端消费核对：admin 只把 wait 当数字渲染，Horizon 是
+                    // worker 等待秒数；无 worker 指标，退化为队列 failed 计数（0 起步）。
+                    "wait": failed,
+                })
             })
             .collect(),
     )))
+}
+
+type QueueRow = (String, String, i64);
+
+/// 行 (queue@connection) -> 按 queue 名聚合的 failed 计数，BTreeMap 保证按 name 排序。
+fn group_workload(rows: &[(String, String, i64)]) -> Vec<(String, i64)> {
+    let mut by_queue: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+    for (_connection, queue, count) in rows {
+        *by_queue.entry(queue.clone()).or_insert(0) += count;
+    }
+    by_queue.into_iter().collect()
+}
+
+pub async fn system_failed_jobs(
+    State(state): State<SharedState>,
+    AdminUser(_admin): AdminUser,
+    Query(query): Query<HashMap<String, String>>,
+) -> ApiResult<Response> {
+    let (current, page_size) = failed_jobs_pagination(
+        query.get("current").map(|s| s.as_str()),
+        query.get("page_size").map(|s| s.as_str()),
+    );
+    let rows: Vec<FailedJobRow> = sqlx::query_as(
+        "SELECT id, connection, queue, LEFT(exception, 500), failed_at FROM failed_jobs ORDER BY failed_at DESC, id DESC LIMIT ? OFFSET ?",
+    )
+    .bind(page_size)
+    .bind((current - 1) * page_size)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    let total: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM failed_jobs")
+        .fetch_one(&state.db)
+        .await
+        .unwrap_or((0,));
+    let data: Vec<Value> = rows
+        .into_iter()
+        .map(|(id, connection, queue, exception, failed_at)| {
+            json!({"id": id, "connection": connection, "queue": queue, "exception": exception, "failed_at": failed_at})
+        })
+        .collect();
+    Ok(ok(failed_jobs_envelope(&data, total.0, current, page_size)))
+}
+
+type FailedJobRow = (i64, String, String, Option<String>, i64);
+
+/// PHP 信封 {data, total, current, page_size}，与 getHorizonFailedJobs 逐字段一致。
+fn failed_jobs_envelope(data: &[Value], total: i64, current: i64, page_size: i64) -> Value {
+    json!({
+        "data": data,
+        "total": total,
+        "current": current,
+        "page_size": page_size,
+    })
+}
+
+/// PHP 分页参数钳制：current >= 1（默认 1），page_size 钳制到 10..=100（默认 20）。
+/// 非数字按缺失处理，等价 PHP (int) 转换后的默认值语义。
+pub(crate) fn failed_jobs_pagination(
+    current_raw: Option<&str>,
+    page_size_raw: Option<&str>,
+) -> (i64, i64) {
+    let current = current_raw
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let page_size = page_size_raw
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(20)
+        .clamp(10, 100);
+    (current, page_size)
 }
 
 pub async fn system_audit_log(
@@ -3010,5 +3103,81 @@ mod plugin_upload_tests {
         assert!(!outside.join("newdir").exists());
         assert!(dest.join("Demo/ok.lua").is_file());
         let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(test)]
+mod system_queue_tests {
+    use super::{failed_jobs_envelope, failed_jobs_pagination, group_workload, schedule_fresh};
+    use serde_json::json;
+    use serde_json::Value;
+
+    #[test]
+    fn failed_jobs_pagination_defaults_and_bounds() {
+        // 缺省：current=1、page_size=20（与 PHP input('current', 1) / input('page_size', 20) 一致）
+        assert_eq!(failed_jobs_pagination(None, None), (1, 20));
+        // current 钳制到 >= 1
+        assert_eq!(failed_jobs_pagination(Some("0"), None), (1, 20));
+        assert_eq!(failed_jobs_pagination(Some("-5"), None), (1, 20));
+        assert_eq!(failed_jobs_pagination(Some("3"), None), (3, 20));
+        // page_size 钳制到 10..=100
+        assert_eq!(failed_jobs_pagination(None, Some("5")), (1, 10));
+        assert_eq!(failed_jobs_pagination(None, Some("101")), (1, 100));
+        assert_eq!(failed_jobs_pagination(None, Some("1000")), (1, 100));
+        assert_eq!(failed_jobs_pagination(None, Some("50")), (1, 50));
+        assert_eq!(failed_jobs_pagination(None, Some("10")), (1, 10));
+        // 非数字按缺失处理（PHP (int) "abc" = 0 → max(1,0)=1 / max(10,0)=10）
+        assert_eq!(failed_jobs_pagination(Some("abc"), Some("xyz")), (1, 10));
+        // 同时给定
+        assert_eq!(failed_jobs_pagination(Some("7"), Some("30")), (7, 30));
+    }
+
+    #[test]
+    fn failed_jobs_envelope_matches_php_shape() {
+        let data = vec![
+            json!({"id": 1, "connection": "redis", "queue": "stat", "exception": "boom", "failed_at": 1700000000}),
+        ];
+        let env = failed_jobs_envelope(&data, 42, 2, 20);
+        assert_eq!(env["data"], json!(data.as_slice()));
+        assert_eq!(env["total"], json!(42));
+        assert_eq!(env["current"], json!(2));
+        assert_eq!(env["page_size"], json!(20));
+        // 信封字段集合与 PHP getHorizonFailedJobs 一致，无多余字段
+        let mut keys: Vec<&str> = env
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|k| k.as_str())
+            .collect();
+        keys.sort();
+        assert_eq!(keys, vec!["current", "data", "page_size", "total"]);
+        // 空数据仍为信封而非裸数组
+        let empty: Value = failed_jobs_envelope(&[], 0, 1, 20);
+        assert!(empty["data"].is_array());
+    }
+
+    #[test]
+    fn group_workload_merges_connections_and_sorts_by_name() {
+        // 行序 (queue, connection, failed)，同名 queue 跨 connection 合并计数
+        let rows = vec![
+            ("stat".to_string(), "redis".to_string(), 3),
+            ("default".to_string(), "redis".to_string(), 1),
+            ("stat".to_string(), "sqs".to_string(), 2),
+        ];
+        let grouped = group_workload(&rows);
+        assert_eq!(grouped[0], ("default".to_string(), 1));
+        assert_eq!(grouped[1], ("stat".to_string(), 5));
+        // 按 name 升序（前端 sortBy('name') 等价）
+        let names: Vec<&str> = grouped.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, vec!["default", "stat"]);
+        // 空表降级为空数组而非报错
+        assert!(group_workload(&[]).is_empty());
+    }
+
+    #[test]
+    fn schedule_fresh_requires_parseable_cache() {
+        // 缺失键（X07 尚未写入）→ false 安全降级；不可解析同样 false
+        assert!(!schedule_fresh(&None));
+        assert!(!schedule_fresh(&Some("not-a-number".to_string())));
     }
 }

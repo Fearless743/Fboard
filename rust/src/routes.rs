@@ -920,6 +920,44 @@ fn handle_panic(err: Box<dyn std::any::Any + Send + 'static>) -> Response {
         .into_response()
 }
 
+/// readyz 的纯状态映射：ledger 为 None 表示账本查询失败或超时。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadyzState {
+    Ready,
+    DatabaseUnavailable,
+    /// 账本不干净：存在 drift 或 pending（ledger_clean 只查账本，不查 information_schema）。
+    MigrationLedgerNotClean,
+    MigrationLedgerUnavailable,
+}
+
+fn readyz_state(db_ok: bool, ledger_clean: Option<bool>) -> ReadyzState {
+    if !db_ok {
+        return ReadyzState::DatabaseUnavailable;
+    }
+    match ledger_clean {
+        Some(true) => ReadyzState::Ready,
+        Some(false) => ReadyzState::MigrationLedgerNotClean,
+        None => ReadyzState::MigrationLedgerUnavailable,
+    }
+}
+
+fn readyz_response(state: ReadyzState) -> (StatusCode, &'static str) {
+    match state {
+        ReadyzState::Ready => (StatusCode::OK, "ready\n"),
+        ReadyzState::DatabaseUnavailable => {
+            (StatusCode::SERVICE_UNAVAILABLE, "database unavailable\n")
+        }
+        ReadyzState::MigrationLedgerNotClean => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "migration ledger not clean: drift or pending\n",
+        ),
+        ReadyzState::MigrationLedgerUnavailable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "migration ledger unavailable\n",
+        ),
+    }
+}
+
 async fn readyz(State(state): State<SharedState>) -> Response {
     let db_ok = matches!(
         tokio::time::timeout(
@@ -929,11 +967,22 @@ async fn readyz(State(state): State<SharedState>) -> Response {
         .await,
         Ok(Ok(_))
     );
-    if db_ok {
-        (StatusCode::OK, "ready\n").into_response()
+    // DB 不可达时短路不查账本；可达后才查账本（轻量查询，不碰 information_schema）。
+    let ledger_clean = if db_ok {
+        match tokio::time::timeout(
+            Duration::from_secs(2),
+            crate::migrate::ledger_clean(&state.db),
+        )
+        .await
+        {
+            Ok(Ok(clean)) => Some(clean),
+            _ => None,
+        }
     } else {
-        (StatusCode::SERVICE_UNAVAILABLE, "database unavailable\n").into_response()
-    }
+        None
+    };
+    let (status, body) = readyz_response(readyz_state(db_ok, ledger_clean));
+    (status, body).into_response()
 }
 
 const MACHINE_RECENT_WINDOW_SECS: i64 = 300;
@@ -1053,5 +1102,50 @@ mod tests {
         let seen = [Some(NOW), Some(NOW - 300), Some(NOW - 301), None];
         assert_eq!(classify_machines(&seen, NOW), (2, 2));
         assert_eq!(classify_machines(&[], NOW), (0, 0));
+    }
+
+    #[test]
+    fn readyz_clean_ledger_is_200_ready() {
+        let state = super::readyz_state(true, Some(true));
+        assert_eq!(state, super::ReadyzState::Ready);
+        assert_eq!(
+            super::readyz_response(state),
+            (axum::http::StatusCode::OK, "ready\n")
+        );
+    }
+
+    #[test]
+    fn readyz_drift_or_pending_ledger_is_503_with_reason() {
+        let state = super::readyz_state(true, Some(false));
+        assert_eq!(state, super::ReadyzState::MigrationLedgerNotClean);
+        let (status, body) = super::readyz_response(state);
+        assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.contains("drift"), "body missing drift: {body}");
+        assert!(body.contains("pending"), "body missing pending: {body}");
+    }
+
+    #[test]
+    fn readyz_ledger_error_is_503() {
+        let state = super::readyz_state(true, None);
+        assert_eq!(state, super::ReadyzState::MigrationLedgerUnavailable);
+        assert_eq!(
+            super::readyz_response(state).0,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[test]
+    fn readyz_database_unavailable_is_503_regardless_of_ledger() {
+        for ledger in [Some(true), Some(false), None] {
+            let state = super::readyz_state(false, ledger);
+            assert_eq!(state, super::ReadyzState::DatabaseUnavailable);
+            assert_eq!(
+                super::readyz_response(state),
+                (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    "database unavailable\n"
+                )
+            );
+        }
     }
 }

@@ -86,16 +86,15 @@ fn verify_notify(config: &Value, raw_body: &str, headers: &Value) -> anyhow::Res
         "trade_no": trade_no,
         "callback_no": event_id,
     });
-    if let Some(amount) = payload
+    let amount = payload
         .pointer("/event/data/pricing/local/amount")
         .or_else(|| payload.pointer("/event/data/local_price/amount"))
         .and_then(|v| {
             v.as_f64()
                 .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
         })
-    {
-        result["paid_amount"] = json!((amount * 100.0).round() as i64);
-    }
+        .ok_or_else(|| anyhow::anyhow!("Coinbase payload missing or invalid amount"))?;
+    result["paid_amount"] = json!((amount * 100.0).round() as i64);
     Ok(result)
 }
 
@@ -175,5 +174,32 @@ mod tests {
         assert_eq!(result["paid_amount"], 1234);
         let headers = json!({"x-cc-webhook-signature": "bad"});
         assert!(verify_notify(&config, &body, &headers).is_err());
+    }
+
+    #[test]
+    fn rejects_missing_or_nonnumeric_amount_with_valid_signature() {
+        let config = json!({"coinbase_webhook_key": "secret"});
+        for data in [
+            json!({"metadata": {"outTradeNo": "T1"}}),
+            json!({
+                "metadata": {"outTradeNo": "T1"},
+                "pricing": {"local": {"amount": "not-a-number"}}
+            }),
+            json!({
+                "metadata": {"outTradeNo": "T1"},
+                "local_price": {"amount": true}
+            }),
+        ] {
+            let body = json!({
+                "event": {"id": "evt_1", "type": "charge:confirmed", "data": data}
+            })
+            .to_string();
+            let sig = hmac_sha256_hex("secret", body.as_bytes());
+            let headers = json!({"x-cc-webhook-signature": sig});
+            assert!(
+                verify_notify(&config, &body, &headers).is_err(),
+                "must reject body: {body}"
+            );
+        }
     }
 }

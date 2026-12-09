@@ -228,4 +228,69 @@ class EpayNotifyTest extends TestCase
         $this->assertSame(1, $result['type']);
         $this->assertSame('https://pay.example.com/pay/GW-200', $result['data']);
     }
+
+    public function test_notify_v2_verifies_rsa_signature_with_platform_public_key(): void
+    {
+        $plugin = $this->makePlugin('', [
+            'api_version' => 'v2',
+            'platform_public_key' => EpayTestKeys::PUBLIC_KEY,
+        ]);
+        $params = [
+            'pid' => '1000',
+            'trade_no' => 'gw-v2-1',
+            'out_trade_no' => 'ORDER-V2-1',
+            'type' => 'alipay',
+            'name' => 'ORDER-V2-1',
+            'money' => '100.00',
+            'trade_status' => 'TRADE_SUCCESS',
+            'timestamp' => '1721206072',
+        ];
+        $params['sign'] = EpayTestKeys::sign($params);
+        $params['sign_type'] = 'RSA';
+
+        $result = $plugin->notify($params);
+
+        $this->assertIsArray($result);
+        $this->assertSame('ORDER-V2-1', $result['trade_no']);
+        $this->assertSame('gw-v2-1', $result['callback_no']);
+        $this->assertSame(10000, $result['paid_amount']);
+    }
+
+    public function test_notify_v2_rejects_tampered_signature(): void
+    {
+        $plugin = $this->makePlugin('', [
+            'api_version' => 'v2',
+            'platform_public_key' => EpayTestKeys::PUBLIC_KEY,
+        ]);
+        $params = [
+            'pid' => '1000',
+            'trade_no' => 'gw-v2-2',
+            'out_trade_no' => 'ORDER-V2-2',
+            'money' => '100.00',
+            'trade_status' => 'TRADE_SUCCESS',
+            'timestamp' => '1721206072',
+        ];
+        $params['sign'] = EpayTestKeys::sign($params);
+        $params['sign_type'] = 'RSA';
+        $params['money'] = '0.01'; // 篡改金额使签名失效
+
+        $this->assertFalse($plugin->notify($params));
+    }
+
+    public function test_notify_v2_rejects_when_platform_public_key_missing(): void
+    {
+        $plugin = $this->makePlugin('', ['api_version' => 'v2']);
+        $params = [
+            'pid' => '1000',
+            'trade_no' => 'gw-v2-3',
+            'out_trade_no' => 'ORDER-V2-3',
+            'money' => '100.00',
+            'trade_status' => 'TRADE_SUCCESS',
+            'timestamp' => '1721206072',
+        ];
+        $params['sign'] = EpayTestKeys::sign($params);
+        $params['sign_type'] = 'RSA';
+
+        $this->assertFalse($plugin->notify($params));
+    }
 }

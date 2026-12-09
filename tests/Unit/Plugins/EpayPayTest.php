@@ -152,6 +152,40 @@ class EpayPayTest extends TestCase
         $this->assertSentToMapi(['clientip' => '203.0.113.7', 'sign' => $expectedSign]);
     }
 
+    public function test_pay_sends_return_url_by_default(): void
+    {
+        $this->fakeMapi(['code' => 1, 'payurl' => 'https://pay.example.com/pay/GW-1']);
+
+        $this->makePlugin()->pay($this->makeOrder());
+
+        $this->assertSentToMapi(['return_url' => 'https://panel.test/#/order/ORDER-100']);
+    }
+
+    public function test_pay_omits_return_url_and_skips_its_signature_when_disabled(): void
+    {
+        $this->fakeMapi(['code' => 1, 'payurl' => 'https://pay.example.com/pay/GW-1']);
+
+        $this->makePlugin(['return_url_enabled' => '0'])->pay($this->makeOrder());
+
+        Http::assertSent(function ($request) {
+            return !array_key_exists('return_url', $request->data());
+        });
+
+        $signed = [
+            'money' => 12.34,
+            'name' => 'ORDER-100',
+            'notify_url' => 'https://panel.test/api/v1/guest/payment/notify/abc',
+            'out_trade_no' => 'ORDER-100',
+            'pid' => '1000',
+            'type' => 'alipay',
+        ];
+        ksort($signed);
+        $expectedSign = md5(stripslashes(urldecode(http_build_query($signed))) . 'test-secret');
+        Http::assertSent(function ($request) use ($expectedSign) {
+            return $request['sign'] === $expectedSign;
+        });
+    }
+
     public function test_pay_throws_on_gateway_error(): void
     {
         $this->fakeMapi(['code' => 0, 'msg' => '商户不存在']);
@@ -170,6 +204,96 @@ class EpayPayTest extends TestCase
         $this->makePlugin()->pay($this->makeOrder());
     }
 
+    private function makeV2Plugin(array $config = []): Plugin
+    {
+        return $this->makePlugin(array_merge([
+            'api_version' => 'v2',
+            'private_key' => EpayTestKeys::PRIVATE_KEY,
+            'platform_public_key' => EpayTestKeys::PUBLIC_KEY,
+        ], $config));
+    }
+
+    public function test_pay_v2_posts_to_create_with_rsa_sign_and_returns_jump(): void
+    {
+        $resp = ['code' => 0, 'trade_no' => 'GW-1', 'pay_type' => 'jump', 'pay_info' => 'https://pay.example.com/pay/GW-1', 'timestamp' => '1721206072'];
+        $resp['sign'] = EpayTestKeys::sign($resp);
+        $resp['sign_type'] = 'RSA';
+        Http::fake(['pay.example.com/api/pay/create' => Http::response($resp)]);
+
+        $result = $this->makeV2Plugin()->pay($this->makeOrder(['client_ip' => '203.0.113.7']));
+
+        $this->assertSame(1, $result['type']);
+        $this->assertSame('https://pay.example.com/pay/GW-1', $result['data']);
+        Http::assertSent(function ($request) {
+            $data = $request->data();
+            if ($request->url() !== 'https://pay.example.com/api/pay/create'
+                || ($data['method'] ?? null) !== 'jump'
+                || ($data['sign_type'] ?? null) !== 'RSA'
+                || ($data['money'] ?? null) !== '12.34'
+                || ($data['clientip'] ?? null) !== '203.0.113.7'
+                || !isset($data['timestamp']) || !is_numeric($data['timestamp'])) {
+                return false;
+            }
+            return openssl_verify(
+                EpayTestKeys::signable($data),
+                base64_decode($data['sign']),
+                EpayTestKeys::PUBLIC_KEY,
+                OPENSSL_ALGO_SHA256
+            ) === 1;
+        });
+    }
+
+    public function test_pay_v2_qrcode_mode_uses_web_and_returns_qrcode(): void
+    {
+        Http::fake([
+            'pay.example.com/api/pay/create' => Http::response([
+                'code' => 0,
+                'trade_no' => 'GW-2',
+                'pay_type' => 'qrcode',
+                'pay_info' => 'weixin://wxpay/bizpayurl?pr=abc',
+            ]),
+        ]);
+
+        $result = $this->makeV2Plugin(['pay_mode' => 'qrcode'])->pay($this->makeOrder());
+
+        $this->assertSame(0, $result['type']);
+        $this->assertSame('weixin://wxpay/bizpayurl?pr=abc', $result['data']);
+        Http::assertSent(fn ($request) => $request->url() === 'https://pay.example.com/api/pay/create'
+            && $request->data()['method'] === 'web');
+    }
+
+    public function test_pay_v2_throws_when_private_key_missing(): void
+    {
+        Http::fake();
+
+        $this->expectException(ApiException::class);
+        $this->expectExceptionMessage('EPay V2 商户私钥未配置');
+        $this->makePlugin(['api_version' => 'v2'])->pay($this->makeOrder());
+    }
+
+    public function test_pay_v2_throws_on_gateway_error_code(): void
+    {
+        Http::fake([
+            'pay.example.com/api/pay/create' => Http::response(['code' => 1, 'msg' => '签名错误']),
+        ]);
+
+        $this->expectException(ApiException::class);
+        $this->expectExceptionMessage('签名错误');
+        $this->makeV2Plugin()->pay($this->makeOrder());
+    }
+
+    public function test_pay_v2_rejects_tampered_response_signature(): void
+    {
+        $resp = ['code' => 0, 'trade_no' => 'GW-1', 'pay_type' => 'jump', 'pay_info' => 'https://pay.example.com/pay/GW-1'];
+        $resp['sign'] = EpayTestKeys::sign($resp);
+        $resp['pay_info'] = 'https://evil.test/pay'; // 签名后篡改 pay_info，验签必须失败
+        Http::fake(['pay.example.com/api/pay/create' => Http::response($resp)]);
+
+        $this->expectException(ApiException::class);
+        $this->expectExceptionMessage('网关响应验签失败');
+        $this->makeV2Plugin()->pay($this->makeOrder());
+    }
+
     public function test_form_exposes_pay_mode_select(): void
     {
         $form = $this->makePlugin()->form();
@@ -178,5 +302,13 @@ class EpayPayTest extends TestCase
         $this->assertSame('select', $form['pay_mode']['type']);
         $this->assertSame('redirect', $form['pay_mode']['default']);
         $this->assertSame(['redirect', 'qrcode'], array_column($form['pay_mode']['options'], 'value'));
+        $this->assertSame('select', $form['return_url_enabled']['type']);
+        $this->assertSame('1', $form['return_url_enabled']['default']);
+        $this->assertSame(['1', '0'], array_column($form['return_url_enabled']['options'], 'value'));
+        $this->assertSame('select', $form['api_version']['type']);
+        $this->assertSame('v1', $form['api_version']['default']);
+        $this->assertSame(['v1', 'v2'], array_column($form['api_version']['options'], 'value'));
+        $this->assertArrayHasKey('private_key', $form);
+        $this->assertArrayHasKey('platform_public_key', $form);
     }
 }

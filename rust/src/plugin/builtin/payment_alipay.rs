@@ -327,9 +327,14 @@ mod tests {
         let private = RsaPrivateKey::new(&mut rng, 1024).unwrap();
         let public = RsaPublicKey::from(&private);
         let private_pem = private.to_pkcs1_pem(LineEnding::LF).unwrap().to_string();
-        let public_pem = public.to_public_key_pem(LineEnding::LF).unwrap().to_string();
-        let mut entries: Vec<(String, String)> =
-            extra.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let public_pem = public
+            .to_public_key_pem(LineEnding::LF)
+            .unwrap()
+            .to_string();
+        let mut entries: Vec<(String, String)> = extra
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         let data = entries
             .iter()
@@ -337,8 +342,10 @@ mod tests {
             .collect::<Vec<_>>()
             .join("&");
         let signature = sign(&data, &private_pem).unwrap();
-        let mut params: HashMap<String, Value> =
-            extra.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
+        let mut params: HashMap<String, Value> = extra
+            .iter()
+            .map(|(k, v)| (k.to_string(), json!(v)))
+            .collect();
         params.insert("sign".into(), json!(signature));
         (json!({"public_key": public_pem}), params)
     }

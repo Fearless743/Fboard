@@ -6,7 +6,6 @@ use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use once_cell::sync::Lazy;
 use regex::{Captures, Regex};
-use serde_json::{json, Value};
 use sqlx::MySqlPool;
 
 use crate::settings::Settings;
@@ -345,17 +344,6 @@ pub fn validate_content(name: &str, content: &str) -> Vec<String> {
         .collect()
 }
 
-/// Build SMTP-related public config (used by the admin test endpoint).
-pub fn smtp_snapshot(settings: &Settings) -> Value {
-    json!({
-        "host": config_str(settings, &["email_host", "mail_host"], ""),
-        "port": config_str(settings, &["email_port", "mail_port"], "465"),
-        "encryption": config_str(settings, &["email_encryption", "mail_encryption"], "ssl"),
-        "from_address": from_address(settings),
-        "from_name": from_name(settings),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,13 +391,5 @@ mod tests {
             validate_content("verify", "<p>no code</p>"),
             vec!["缺少必要占位符: {{code}}".to_string()]
         );
-    }
-
-    #[test]
-    fn parse_smtp_port_and_encryption() {
-        let settings = Settings::default();
-        let snapshot = smtp_snapshot(&settings);
-        assert_eq!(snapshot["port"], "465");
-        assert_eq!(snapshot["encryption"], "ssl");
     }
 }

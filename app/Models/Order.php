@@ -45,12 +45,55 @@ class Order extends Model
 {
     protected $table = 'v2_order';
     protected $dateFormat = 'U';
-    protected $guarded = ['id'];
+    // 白名单 = v2_order 全部列（迁移 2023_03_19 建表 + 2026_05_30 refund_amount→surplus_credit 改名）除自增 id。
+    // 覆盖现行全部批量写键：OrderService::createFromRequest / BalanceDepositController / AgentProgram 的 new Order([...])、
+    // 管理端 OrderController::update 的 commission_status；assign 为逐字段赋值不受影响；tests 全用 forceFill 不受白名单约束。
+    protected $fillable = [
+        'invite_user_id',
+        'user_id',
+        'plan_id',
+        'coupon_id',
+        'payment_id',
+        'type',
+        'period',
+        'trade_no',
+        'callback_no',
+        'total_amount',
+        'handling_amount',
+        'discount_amount',
+        'surplus_amount',
+        'surplus_credit',
+        'balance_amount',
+        'surplus_order_ids',
+        'status',
+        'commission_status',
+        'commission_balance',
+        'actual_commission_balance',
+        'paid_at',
+        'created_at',
+        'updated_at',
+    ];
     protected $casts = [
         'created_at' => 'timestamp',
         'updated_at' => 'timestamp',
         'surplus_order_ids' => 'array',
-        'handling_amount' => 'integer'
+        'user_id' => 'integer',
+        'plan_id' => 'integer',
+        'payment_id' => 'integer',
+        'coupon_id' => 'integer',
+        'invite_user_id' => 'integer',
+        'type' => 'integer',
+        'status' => 'integer',
+        'commission_status' => 'integer',
+        'total_amount' => 'integer',
+        'handling_amount' => 'integer',
+        'discount_amount' => 'integer',
+        'surplus_amount' => 'integer',
+        'surplus_credit' => 'integer',
+        'balance_amount' => 'integer',
+        'commission_balance' => 'integer',
+        'actual_commission_balance' => 'integer',
+        'paid_at' => 'integer',
     ];
 
     const STATUS_PENDING = 0; // 待支付

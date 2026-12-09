@@ -54,7 +54,7 @@ class PaymentController extends Controller
                 }
             }
             HookManager::call('payment.notify.verified', $verify);
-            if (!$this->handle($verify['trade_no'], $verify['callback_no'])) {
+            if (!$this->handle($verify['trade_no'], $verify['callback_no'], $paymentBinding->id)) {
                 return $this->fail([400, 'handle error']);
             }
             return (isset($verify['custom_result']) ? $verify['custom_result'] : 'success');
@@ -64,7 +64,7 @@ class PaymentController extends Controller
         }
     }
 
-    private function handle($tradeNo, $callbackNo): bool
+    private function handle($tradeNo, $callbackNo, $paymentId = null): bool
     {
         $order = Order::where('trade_no', $tradeNo)->first();
         if (!$order) {
@@ -73,8 +73,30 @@ class PaymentController extends Controller
             Log::warning('payment notify: order not found', ['trade_no' => $tradeNo]);
             return false;
         }
-        if ($order->status !== Order::STATUS_PENDING) {
-            return true;
+        if ($paymentId !== null && (int) ($order->payment_id ?? 0) !== (int) $paymentId) {
+            // 仅告警不拒绝：checkout 在 PENDING 期间可反复调用并覆盖 payment_id
+            // （V1/User/OrderController::checkout），换渠道后付旧渠道链接是合法
+            // 迟到支付，且回调已通过 method/uuid 绑定与网关验签。
+            Log::warning('payment notify: payment_id mismatch', [
+                'trade_no' => $tradeNo,
+                'order_payment_id' => $order->payment_id !== null ? (int) $order->payment_id : null,
+                'callback_payment_id' => (int) $paymentId,
+                'callback_no' => $callbackNo,
+            ]);
+        }
+        $status = (int) $order->status;
+        if ($status !== Order::STATUS_PENDING) {
+            // 与 OrderService::paid() 语义对齐：仅 PROCESSING/COMPLETED 算重复回调幂等成功；
+            // 已取消/已折抵订单收到迟到回调须告警并失败，让网关可见、运维可追。
+            if (in_array($status, [Order::STATUS_PROCESSING, Order::STATUS_COMPLETED], true)) {
+                return true;
+            }
+            Log::warning('payment notify: late callback on non-payable order', [
+                'trade_no' => $tradeNo,
+                'status' => $status,
+                'callback_no' => $callbackNo,
+            ]);
+            return false;
         }
         $orderService = new OrderService($order);
         if (!$orderService->paid($callbackNo)) {

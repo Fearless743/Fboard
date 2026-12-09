@@ -7,7 +7,7 @@ use axum::Json;
 use serde_json::{json, Value};
 
 use crate::api::guest::plan_json;
-use crate::api::subscribe::{app_config, build_servers, subscribe_url};
+use crate::api::subscribe::{build_servers, subscribe_url};
 use crate::error::{ApiError, ApiResult};
 use crate::models::{PlanRow, UserRow};
 use crate::plugin::PluginContext;
@@ -15,7 +15,30 @@ use crate::response::{ok, str_field};
 use crate::state::{AuthUser, SharedState};
 use crate::util;
 
-pub async fn info(State(state): State<SharedState>, AuthUser(user): AuthUser) -> ApiResult<Response> {
+type NoticeRow = (
+    i64,
+    Option<i64>,
+    String,
+    String,
+    Option<i64>,
+    String,
+    Option<String>,
+    Option<String>,
+    i64,
+    i64,
+);
+type KnowledgeRow = (i64, String, String, String, Option<i64>, i64, i64);
+type TicketRow = (i64, String, i64, i64, Option<i64>, i64, i64);
+type TicketMessageRow = (i64, i64, i64, String, i64, Option<i64>, Option<i64>, i64);
+type TicketListRow = (i64, String, i64, i64, i64, Option<i64>, i64, i64);
+type WithdrawalRow = (i64, String, String, i64, i64, Option<String>, i64, i64);
+type GiftHistoryRow = (i64, i64, i64, String, Option<Vec<u8>>, i64);
+type GiftDetailRow = (i64, i64, String, Option<String>, Option<Vec<u8>>, i64);
+
+pub async fn info(
+    State(state): State<SharedState>,
+    AuthUser(user): AuthUser,
+) -> ApiResult<Response> {
     let mut data = json!({
         "email": user.email,
         "transfer_enable": user.transfer_enable,
@@ -65,13 +88,15 @@ pub async fn update(
         .get("remind_traffic")
         .map(|v| v.as_i64().unwrap_or(1))
         .unwrap_or(user.remind_traffic.unwrap_or(1));
-    sqlx::query("UPDATE v2_user SET remind_expire = ?, remind_traffic = ?, updated_at = ? WHERE id = ?")
-        .bind(remind_expire)
-        .bind(remind_traffic)
-        .bind(util::now())
-        .bind(user.id)
-        .execute(&_state.db)
-        .await?;
+    sqlx::query(
+        "UPDATE v2_user SET remind_expire = ?, remind_traffic = ?, updated_at = ? WHERE id = ?",
+    )
+    .bind(remind_expire)
+    .bind(remind_traffic)
+    .bind(util::now())
+    .bind(user.id)
+    .execute(&_state.db)
+    .await?;
     Ok(ok(json!(true)))
 }
 
@@ -123,10 +148,12 @@ pub async fn reset_security(
         .bind(user.id)
         .execute(&state.db)
         .await?;
-    sqlx::query("DELETE FROM personal_access_tokens WHERE tokenable_id = ? AND tokenable_type LIKE '%User'")
-        .bind(user.id)
-        .execute(&state.db)
-        .await?;
+    sqlx::query(
+        "DELETE FROM personal_access_tokens WHERE tokenable_id = ? AND tokenable_type LIKE '%User'",
+    )
+    .bind(user.id)
+    .execute(&state.db)
+    .await?;
     let mut refreshed = user.clone();
     refreshed.token = token;
     Ok(ok(json!(subscribe_url(&state, &refreshed).await)))
@@ -173,7 +200,10 @@ pub fn reset_day(user: &UserRow) -> Option<i64> {
     Some(((next - now) as f64 / 86400.0).ceil() as i64)
 }
 
-pub async fn get_stat(State(state): State<SharedState>, AuthUser(user): AuthUser) -> ApiResult<Response> {
+pub async fn get_stat(
+    State(state): State<SharedState>,
+    AuthUser(user): AuthUser,
+) -> ApiResult<Response> {
     let pending_orders: (i64,) =
         sqlx::query_as("SELECT COUNT(*) FROM v2_order WHERE status = 0 AND user_id = ?")
             .bind(user.id)
@@ -261,10 +291,7 @@ pub async fn remove_session(
     AuthUser(user): AuthUser,
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
-    let id = body
-        .get("session_id")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
+    let id = body.get("session_id").and_then(|v| v.as_i64()).unwrap_or(0);
     sqlx::query("DELETE FROM personal_access_tokens WHERE id = ? AND tokenable_id = ?")
         .bind(id)
         .bind(user.id)
@@ -300,7 +327,10 @@ pub async fn plans(
     )))
 }
 
-pub async fn servers(State(state): State<SharedState>, AuthUser(user): AuthUser) -> ApiResult<Response> {
+pub async fn servers(
+    State(state): State<SharedState>,
+    AuthUser(user): AuthUser,
+) -> ApiResult<Response> {
     if !user.is_available() {
         return Ok(ok(json!({"data": []})));
     }
@@ -337,7 +367,7 @@ pub async fn notices(
     let total: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM v2_notice WHERE `show` = 1")
         .fetch_one(&state.db)
         .await?;
-    let rows: Vec<(i64, Option<i64>, String, String, Option<i64>, String, Option<String>, Option<String>, i64, i64)> =
+    let rows: Vec<NoticeRow> =
         sqlx::query_as(
             "SELECT id, sort, title, content, `show`, img_url, img_url, tags, created_at, updated_at FROM v2_notice WHERE `show` = 1 ORDER BY sort ASC, id DESC LIMIT ? OFFSET ?",
         )
@@ -347,24 +377,29 @@ pub async fn notices(
         .await?;
     let data: Vec<Value> = rows
         .into_iter()
-        .map(|(id, sort, title, content, show, img, _img2, tags, created, updated)| {
-            json!({
-                "id": id,
-                "sort": sort,
-                "title": title,
-                "content": content,
-                "show": show,
-                "img_url": img,
-                "tags": tags,
-                "created_at": created,
-                "updated_at": updated,
-            })
-        })
+        .map(
+            |(id, sort, title, content, show, img, _img2, tags, created, updated)| {
+                json!({
+                    "id": id,
+                    "sort": sort,
+                    "title": title,
+                    "content": content,
+                    "show": show,
+                    "img_url": img,
+                    "tags": tags,
+                    "created_at": created,
+                    "updated_at": updated,
+                })
+            },
+        )
         .collect();
     Ok(axum::Json(json!({"data": data, "total": total.0})).into_response())
 }
 
-pub async fn invite_fetch(State(state): State<SharedState>, AuthUser(user): AuthUser) -> ApiResult<Response> {
+pub async fn invite_fetch(
+    State(state): State<SharedState>,
+    AuthUser(user): AuthUser,
+) -> ApiResult<Response> {
     let settings = state.settings().await;
     let commission_rate = user
         .commission_rate
@@ -381,10 +416,11 @@ pub async fn invite_fetch(State(state): State<SharedState>, AuthUser(user): Auth
             json!({"id": id, "code": code, "status": status, "pv": pv, "created_at": created, "updated_at": updated})
         })
         .collect();
-    let registered: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM v2_user WHERE invite_user_id = ?")
-        .bind(user.id)
-        .fetch_one(&state.db)
-        .await?;
+    let registered: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM v2_user WHERE invite_user_id = ?")
+            .bind(user.id)
+            .fetch_one(&state.db)
+            .await?;
     let valid_commission: (i64,) = sqlx::query_as(
         "SELECT COALESCE(SUM(get_amount), 0) FROM v2_commission_log WHERE invite_user_id = ?",
     )
@@ -403,7 +439,10 @@ pub async fn invite_fetch(State(state): State<SharedState>, AuthUser(user): Auth
     })))
 }
 
-pub async fn invite_save(State(state): State<SharedState>, AuthUser(user): AuthUser) -> ApiResult<Response> {
+pub async fn invite_save(
+    State(state): State<SharedState>,
+    AuthUser(user): AuthUser,
+) -> ApiResult<Response> {
     let settings = state.settings().await;
     let count: (i64,) =
         sqlx::query_as("SELECT COUNT(*) FROM v2_invite_code WHERE user_id = ? AND status = 0")
@@ -458,17 +497,19 @@ pub async fn invite_details(
     .await?;
     let data: Vec<Value> = rows
         .into_iter()
-        .map(|(id, invite_user_id, user_id, trade_no, order_amount, get_amount, created_at)| {
-            json!({
-                "id": id,
-                "invite_user_id": invite_user_id,
-                "user_id": user_id,
-                "trade_no": trade_no,
-                "order_amount": order_amount,
-                "get_amount": get_amount,
-                "created_at": created_at,
-            })
-        })
+        .map(
+            |(id, invite_user_id, user_id, trade_no, order_amount, get_amount, created_at)| {
+                json!({
+                    "id": id,
+                    "invite_user_id": invite_user_id,
+                    "user_id": user_id,
+                    "trade_no": trade_no,
+                    "order_amount": order_amount,
+                    "get_amount": get_amount,
+                    "created_at": created_at,
+                })
+            },
+        )
         .collect();
     Ok(axum::Json(json!({"data": data, "total": total.0})).into_response())
 }
@@ -480,7 +521,7 @@ pub async fn knowledge(
 ) -> ApiResult<Response> {
     let language = query.get("language").cloned().unwrap_or_default();
     if let Some(id) = query.get("id").and_then(|v| v.parse::<i64>().ok()) {
-        let row: Option<(i64, String, String, String, Option<i64>, i64, i64)> = sqlx::query_as(
+        let row: Option<KnowledgeRow> = sqlx::query_as(
             "SELECT id, category, title, body, sort, `show`, updated_at FROM v2_knowledge WHERE id = ? AND `show` = 1",
         )
         .bind(id)
@@ -509,7 +550,7 @@ pub async fn knowledge(
     }
     sql.push_str(" ORDER BY sort ASC, id ASC");
     // Simpler: fetch all and filter in Rust (knowledge bases are small).
-    let rows: Vec<(i64, String, String, String, Option<i64>, i64, i64)> = sqlx::query_as(
+    let rows: Vec<KnowledgeRow> = sqlx::query_as(
         "SELECT id, category, title, body, sort, `show`, updated_at FROM v2_knowledge WHERE `show` = 1 ORDER BY sort ASC, id ASC",
     )
     .fetch_all(&state.db)
@@ -548,11 +589,11 @@ async fn process_knowledge_body(state: &SharedState, user: &UserRow, mut body: S
     let settings = state.settings().await;
     let url = subscribe_url(state, user).await;
     if !user.is_available() {
-        static RE: once_cell::sync::Lazy<regex::Regex> =
-            once_cell::sync::Lazy::new(|| {
-                regex::Regex::new(r"(?s)<!--access start-->(.*?)<!--access end-->").unwrap()
-            });
-        body = RE
+        static ACCESS_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        let re = ACCESS_RE.get_or_init(|| {
+            regex::Regex::new(r"(?s)<!--access start-->(.*?)<!--access end-->").unwrap()
+        });
+        body = re
             .replace_all(
                 &body,
                 "<div class=\"v2board-no-access\">您必须拥有有效的订阅才能查看此区域的内容</div>",
@@ -563,10 +604,7 @@ async fn process_knowledge_body(state: &SharedState, user: &UserRow, mut body: S
         .replace("{{siteName}}", &settings.str("app_name", "Fboard"))
         .replace("{{subscribeUrl}}", &url)
         .replace("{{urlEncodeSubscribeUrl}}", &urlencoding::encode(&url))
-        .replace(
-            "{{safeBase64SubscribeUrl}}",
-            &base64_url(&url),
-        );
+        .replace("{{safeBase64SubscribeUrl}}", &base64_url(&url));
     body
 }
 
@@ -575,7 +613,10 @@ fn base64_url(input: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(input.as_bytes())
 }
 
-pub async fn comm_config(State(state): State<SharedState>, AuthUser(_user): AuthUser) -> ApiResult<Response> {
+pub async fn comm_config(
+    State(state): State<SharedState>,
+    AuthUser(_user): AuthUser,
+) -> ApiResult<Response> {
     let s = state.settings().await;
     Ok(ok(json!({
         "is_telegram": s.i64("telegram_bot_enable", 0),
@@ -627,7 +668,7 @@ pub async fn ticket_fetch(
             .trim_start_matches("ticket_")
             .parse()
             .map_err(|_| ApiError::bad_request("参数错误"))?;
-        let ticket: Option<(i64, String, i64, i64, Option<i64>, i64, i64)> = sqlx::query_as(
+        let ticket: Option<TicketRow> = sqlx::query_as(
             "SELECT id, subject, level, status, last_reply_user_id, created_at, updated_at FROM v2_ticket WHERE id = ? AND user_id = ?",
         )
         .bind(id)
@@ -636,7 +677,7 @@ pub async fn ticket_fetch(
         .await?;
         let (id, subject, level, status, last_reply_user_id, created, updated) =
             ticket.ok_or_else(|| ApiError::bad_request("工单不存在"))?;
-        let messages: Vec<(i64, i64, i64, String, i64, Option<i64>, Option<i64>, i64)> = sqlx::query_as(
+        let messages: Vec<TicketMessageRow> = sqlx::query_as(
             "SELECT id, user_id, ticket_id, message, is_bot, recalled_at, edited_at, created_at FROM v2_ticket_message WHERE ticket_id = ? AND recalled_at IS NULL ORDER BY id ASC",
         )
         .bind(id)
@@ -644,13 +685,15 @@ pub async fn ticket_fetch(
         .await?;
         let messages: Vec<Value> = messages
             .into_iter()
-            .map(|(mid, uid, _tid, message, is_bot, recalled_at, edited_at, created_at)| {
-                json!({
-                    "id": mid, "user_id": uid, "message": message, "is_bot": is_bot,
-                    "is_me": uid == user.id, "recalled_at": recalled_at,
-                    "edited_at": edited_at, "created_at": created_at,
-                })
-            })
+            .map(
+                |(mid, uid, _tid, message, is_bot, recalled_at, edited_at, created_at)| {
+                    json!({
+                        "id": mid, "user_id": uid, "message": message, "is_bot": is_bot,
+                        "is_me": uid == user.id, "recalled_at": recalled_at,
+                        "edited_at": edited_at, "created_at": created_at,
+                    })
+                },
+            )
             .collect();
         return Ok(ok(json!({
             "id": format!("ticket_{id}"),
@@ -665,7 +708,7 @@ pub async fn ticket_fetch(
         })));
     }
 
-    let rows: Vec<(i64, String, i64, i64, i64, Option<i64>, i64, i64)> = sqlx::query_as(
+    let rows: Vec<TicketListRow> = sqlx::query_as(
         "SELECT id, subject, level, status, reply_status, last_reply_user_id, created_at, updated_at FROM v2_ticket WHERE user_id = ? ORDER BY created_at DESC",
     )
     .bind(user.id)
@@ -673,19 +716,21 @@ pub async fn ticket_fetch(
     .await?;
     let mut items: Vec<Value> = rows
         .into_iter()
-        .map(|(id, subject, level, status, reply_status, last_reply, created, updated)| {
-            json!({
-                "id": format!("ticket_{id}"),
-                "level": level,
-                "reply_status": reply_status,
-                "status": status,
-                "subject": subject,
-                "message": null,
-                "created_at": created,
-                "updated_at": updated,
-                "user_id": user.id,
-            })
-        })
+        .map(
+            |(id, subject, level, status, reply_status, _last_reply, created, updated)| {
+                json!({
+                    "id": format!("ticket_{id}"),
+                    "level": level,
+                    "reply_status": reply_status,
+                    "status": status,
+                    "subject": subject,
+                    "message": null,
+                    "created_at": created,
+                    "updated_at": updated,
+                    "user_id": user.id,
+                })
+            },
+        )
         .collect();
 
     let withdrawals: Vec<(i64, String, String, i64, i64, i64, i64)> = sqlx::query_as(
@@ -807,13 +852,18 @@ pub async fn ticket_close(
 ) -> ApiResult<Response> {
     let raw_id = str_field(&body, "id").unwrap_or_default();
     if raw_id.starts_with("withdrawal_") {
-        let id: i64 = raw_id.trim_start_matches("withdrawal_").parse().unwrap_or(0);
-        sqlx::query("UPDATE v2_withdrawal SET status = 2, updated_at = ? WHERE id = ? AND user_id = ?")
-            .bind(util::now())
-            .bind(id)
-            .bind(user.id)
-            .execute(&state.db)
-            .await?;
+        let id: i64 = raw_id
+            .trim_start_matches("withdrawal_")
+            .parse()
+            .unwrap_or(0);
+        sqlx::query(
+            "UPDATE v2_withdrawal SET status = 2, updated_at = ? WHERE id = ? AND user_id = ?",
+        )
+        .bind(util::now())
+        .bind(id)
+        .bind(user.id)
+        .execute(&state.db)
+        .await?;
         return Ok(ok(json!(true)));
     }
     let id: i64 = raw_id
@@ -833,7 +883,7 @@ pub async fn withdrawal_fetch(
     State(state): State<SharedState>,
     AuthUser(user): AuthUser,
 ) -> ApiResult<Response> {
-    let rows: Vec<(i64, String, String, i64, i64, Option<String>, i64, i64)> = sqlx::query_as(
+    let rows: Vec<WithdrawalRow> = sqlx::query_as(
         "SELECT id, withdraw_method, withdraw_account, amount, status, remark, created_at, updated_at FROM v2_withdrawal WHERE user_id = ? ORDER BY created_at DESC",
     )
     .bind(user.id)
@@ -841,13 +891,15 @@ pub async fn withdrawal_fetch(
     .await?;
     let data: Vec<Value> = rows
         .into_iter()
-        .map(|(id, method, account, amount, status, remark, created, updated)| {
-            json!({
-                "id": format!("withdrawal_{id}"), "withdraw_method": method,
-                "withdraw_account": account, "amount": amount, "status": status,
-                "remark": remark, "created_at": created, "updated_at": updated,
-            })
-        })
+        .map(
+            |(id, method, account, amount, status, remark, created, updated)| {
+                json!({
+                    "id": format!("withdrawal_{id}"), "withdraw_method": method,
+                    "withdraw_account": account, "amount": amount, "status": status,
+                    "remark": remark, "created_at": created, "updated_at": updated,
+                })
+            },
+        )
         .collect();
     Ok(ok(Value::Array(data)))
 }
@@ -859,7 +911,7 @@ pub async fn withdrawal_detail(
 ) -> ApiResult<Response> {
     let raw = str_field(&body, "id").unwrap_or_default();
     let id: i64 = raw.trim_start_matches("withdrawal_").parse().unwrap_or(0);
-    let row: Option<(i64, String, String, i64, i64, Option<String>, i64, i64)> = sqlx::query_as(
+    let row: Option<WithdrawalRow> = sqlx::query_as(
         "SELECT id, withdraw_method, withdraw_account, amount, status, remark, created_at, updated_at FROM v2_withdrawal WHERE id = ? AND user_id = ?",
     )
     .bind(id)
@@ -942,10 +994,11 @@ pub async fn withdrawal_create(
         ));
     }
     let mut tx = state.db.begin().await?;
-    let (balance,): (i64,) = sqlx::query_as("SELECT commission_balance FROM v2_user WHERE id = ? FOR UPDATE")
-        .bind(user.id)
-        .fetch_one(&mut *tx)
-        .await?;
+    let (balance,): (i64,) =
+        sqlx::query_as("SELECT commission_balance FROM v2_user WHERE id = ? FOR UPDATE")
+            .bind(user.id)
+            .fetch_one(&mut *tx)
+            .await?;
     if amount > balance {
         return Err(ApiError::bad_request("佣金余额不足"));
     }
@@ -980,10 +1033,6 @@ pub async fn withdrawal_create(
     Ok(ok(json!(true)))
 }
 
-pub async fn app_config_user(State(state): State<SharedState>) -> ApiResult<Response> {
-    app_config(State(state)).await
-}
-
 pub async fn gift_card_types(State(_state): State<SharedState>) -> ApiResult<Response> {
     Ok(ok(json!({
         "types": {
@@ -1012,7 +1061,6 @@ struct GiftCodeRow {
     template_id: i64,
     code: String,
     status: i64,
-    user_id: Option<i64>,
     expires_at: Option<i64>,
     actual_rewards: Option<Vec<u8>>,
     usage_count: i64,
@@ -1034,7 +1082,7 @@ async fn gift_template(state: &SharedState, id: u64) -> ApiResult<Option<GiftTem
 
 async fn gift_code(state: &SharedState, code: &str) -> ApiResult<Option<GiftCodeRow>> {
     Ok(sqlx::query_as(
-        "SELECT id, template_id, code, status, user_id, expires_at, actual_rewards, usage_count, max_usage FROM v2_gift_card_code WHERE code = ? LIMIT 1",
+        "SELECT id, template_id, code, status, expires_at, actual_rewards, usage_count, max_usage FROM v2_gift_card_code WHERE code = ? LIMIT 1",
     )
     .bind(code)
     .fetch_optional(&state.db)
@@ -1062,22 +1110,31 @@ fn gift_eligibility(
                 return Err("您还没有有效套餐".into());
             }
         }
-        2 => {
-            if user.is_available() {
-                return Err("该套餐礼品卡仅限无有效订阅的用户使用".into());
-            }
+        2 if user.is_available() => {
+            return Err("该套餐礼品卡仅限无有效订阅的用户使用".into());
         }
         _ => {}
     }
 
     let conditions = gift_json(&template.conditions);
-    if conditions.get("new_user_only").and_then(|v| v.as_bool()).unwrap_or(false) {
-        let max_days = conditions.get("new_user_max_days").and_then(|v| v.as_i64()).unwrap_or(7);
+    if conditions
+        .get("new_user_only")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        let max_days = conditions
+            .get("new_user_max_days")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(7);
         if user.created_at < now - max_days * 86400 {
             return Err("该礼品卡仅限新用户使用".into());
         }
     }
-    if conditions.get("paid_user_only").and_then(|v| v.as_bool()).unwrap_or(false) {
+    if conditions
+        .get("paid_user_only")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
         // Checked by the caller with a DB query.
     }
     if let Some(plans) = conditions.get("allowed_plans").and_then(|v| v.as_array()) {
@@ -1087,7 +1144,10 @@ fn gift_eligibility(
             }
         }
     }
-    if conditions.get("require_invite").and_then(|v| v.as_bool()).unwrap_or(false)
+    if conditions
+        .get("require_invite")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
         && user.invite_user_id.is_none()
     {
         return Err("该礼品卡需要邀请关系".into());
@@ -1151,8 +1211,14 @@ fn gift_actual_rewards(template: &GiftTemplateRow, now: i64) -> Value {
     }
     let special = gift_json(&template.special_config);
     if let Some(bonus) = special.get("festival_bonus").and_then(|v| v.as_f64()) {
-        let start = special.get("start_time").and_then(|v| v.as_i64()).unwrap_or(0);
-        let end = special.get("end_time").and_then(|v| v.as_i64()).unwrap_or(i64::MAX);
+        let start = special
+            .get("start_time")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let end = special
+            .get("end_time")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(i64::MAX);
         if bonus > 1.0 && now >= start && now <= end {
             if let Some(obj) = rewards.as_object_mut() {
                 for value in obj.values_mut() {
@@ -1171,7 +1237,8 @@ pub async fn gift_card_check(
     AuthUser(user): AuthUser,
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
-    let code_text = str_field(&body, "code").ok_or_else(|| ApiError::bad_request("兑换码不能为空"))?;
+    let code_text =
+        str_field(&body, "code").ok_or_else(|| ApiError::bad_request("兑换码不能为空"))?;
     let code = gift_code(&state, &code_text)
         .await?
         .ok_or_else(|| ApiError::bad_request("兑换码不存在"))?;
@@ -1201,7 +1268,8 @@ pub async fn gift_card_check(
     .bind(user.id)
     .fetch_optional(&state.db)
     .await?;
-    if let Err(reason) = gift_eligibility(&template, &user, usages.0, last_usage.map(|v| v.0), now) {
+    if let Err(reason) = gift_eligibility(&template, &user, usages.0, last_usage.map(|v| v.0), now)
+    {
         return Err(ApiError::bad_request(reason));
     }
     let rewards = gift_actual_rewards(&template, now);
@@ -1221,10 +1289,11 @@ pub async fn gift_card_redeem(
     AuthUser(user): AuthUser,
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
-    let code_text = str_field(&body, "code").ok_or_else(|| ApiError::bad_request("兑换码不能为空"))?;
+    let code_text =
+        str_field(&body, "code").ok_or_else(|| ApiError::bad_request("兑换码不能为空"))?;
     let mut tx = state.db.begin().await?;
     let code: Option<GiftCodeRow> = sqlx::query_as(
-        "SELECT id, template_id, code, status, user_id, expires_at, actual_rewards, usage_count, max_usage FROM v2_gift_card_code WHERE code = ? FOR UPDATE",
+        "SELECT id, template_id, code, status, expires_at, actual_rewards, usage_count, max_usage FROM v2_gift_card_code WHERE code = ? FOR UPDATE",
     )
     .bind(&code_text)
     .fetch_optional(&mut *tx)
@@ -1264,17 +1333,21 @@ pub async fn gift_card_redeem(
     .bind(user.id)
     .fetch_optional(&mut *tx)
     .await?;
-    if let Err(reason) = gift_eligibility(&template, &user, usages.0, last_usage.map(|v| v.0), now) {
+    if let Err(reason) = gift_eligibility(&template, &user, usages.0, last_usage.map(|v| v.0), now)
+    {
         return Err(ApiError::bad_request(reason));
     }
     let conditions = gift_json(&template.conditions);
-    if conditions.get("paid_user_only").and_then(|v| v.as_bool()).unwrap_or(false) {
-        let paid: (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM v2_order WHERE user_id = ? AND status = 3",
-        )
-        .bind(user.id)
-        .fetch_one(&mut *tx)
-        .await?;
+    if conditions
+        .get("paid_user_only")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        let paid: (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM v2_order WHERE user_id = ? AND status = 3")
+                .bind(user.id)
+                .fetch_one(&mut *tx)
+                .await?;
         if paid.0 == 0 {
             return Err(ApiError::bad_request("该礼品卡仅限付费用户使用"));
         }
@@ -1293,17 +1366,25 @@ pub async fn gift_card_redeem(
             .await?;
         applied.insert("balance".into(), json!(balance));
     }
-    let traffic = rewards.get("transfer_enable").and_then(|v| v.as_i64()).unwrap_or(0);
+    let traffic = rewards
+        .get("transfer_enable")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
     if traffic != 0 {
-        sqlx::query("UPDATE v2_user SET transfer_enable = transfer_enable + ?, updated_at = ? WHERE id = ?")
-            .bind(traffic)
-            .bind(now)
-            .bind(user.id)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "UPDATE v2_user SET transfer_enable = transfer_enable + ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(traffic)
+        .bind(now)
+        .bind(user.id)
+        .execute(&mut *tx)
+        .await?;
         applied.insert("transfer_enable".into(), json!(traffic));
     }
-    let devices = rewards.get("device_limit").and_then(|v| v.as_i64()).unwrap_or(0);
+    let devices = rewards
+        .get("device_limit")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
     if devices != 0 {
         sqlx::query("UPDATE v2_user SET device_limit = COALESCE(device_limit, 0) + ?, updated_at = ? WHERE id = ?")
             .bind(devices)
@@ -1313,7 +1394,10 @@ pub async fn gift_card_redeem(
             .await?;
         applied.insert("device_limit".into(), json!(devices));
     }
-    let expire_days = rewards.get("expire_days").and_then(|v| v.as_i64()).unwrap_or(0);
+    let expire_days = rewards
+        .get("expire_days")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
     if expire_days > 0 {
         let base = user.expired_at.unwrap_or_else(util::now).max(util::now());
         sqlx::query("UPDATE v2_user SET expired_at = ?, updated_at = ? WHERE id = ?")
@@ -1441,12 +1525,11 @@ pub async fn gift_card_redeem(
     })))
 }
 
-
 pub async fn gift_card_history(
     State(state): State<SharedState>,
     AuthUser(user): AuthUser,
 ) -> ApiResult<Response> {
-    let rows: Vec<(i64, i64, i64, String, Option<Vec<u8>>, i64)> = sqlx::query_as(
+    let rows: Vec<GiftHistoryRow> = sqlx::query_as(
         "SELECT CAST(u.id AS SIGNED), u.code_id, u.template_id, t.name, u.rewards_given, u.created_at FROM v2_gift_card_usage u LEFT JOIN v2_gift_card_template t ON t.id = u.template_id WHERE u.user_id = ? ORDER BY u.id DESC LIMIT 100",
     )
     .bind(user.id)
@@ -1470,8 +1553,11 @@ pub async fn gift_card_detail(
     AuthUser(user): AuthUser,
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult<Response> {
-    let id = query.get("id").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
-    let row: Option<(i64, i64, String, Option<String>, Option<Vec<u8>>, i64)> = sqlx::query_as(
+    let id = query
+        .get("id")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    let row: Option<GiftDetailRow> = sqlx::query_as(
         "SELECT CAST(c.id AS SIGNED), c.template_id, t.name, c.code, c.actual_rewards, c.used_at FROM v2_gift_card_code c LEFT JOIN v2_gift_card_template t ON t.id = c.template_id WHERE c.id = ? AND c.user_id = ?",
     )
     .bind(id)
@@ -1488,7 +1574,10 @@ pub async fn gift_card_detail(
     }))
 }
 
-pub async fn telegram_bot_info(State(state): State<SharedState>, AuthUser(_user): AuthUser) -> ApiResult<Response> {
+pub async fn telegram_bot_info(
+    State(state): State<SharedState>,
+    AuthUser(_user): AuthUser,
+) -> ApiResult<Response> {
     let s = state.settings().await;
     Ok(ok(json!({
         "enabled": s.bool("telegram_bot_enable", false),
@@ -1501,9 +1590,10 @@ pub async fn knowledge_categories(
     State(state): State<SharedState>,
     AuthUser(_user): AuthUser,
 ) -> ApiResult<Response> {
-    let rows: Vec<(String,)> = sqlx::query_as("SELECT DISTINCT category FROM v2_knowledge WHERE `show` = 1")
-        .fetch_all(&state.db)
-        .await?;
+    let rows: Vec<(String,)> =
+        sqlx::query_as("SELECT DISTINCT category FROM v2_knowledge WHERE `show` = 1")
+            .fetch_all(&state.db)
+            .await?;
     Ok(ok(Value::Array(
         rows.into_iter().map(|(c,)| Value::String(c)).collect(),
     )))

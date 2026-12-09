@@ -32,8 +32,12 @@ class BalanceDepositController extends Controller
         if ($amount <= 0) {
             return $this->fail([422, __('Invalid deposit amount')]);
         }
-        $minAmount = max(1, (int) admin_setting('deposit_min_amount', 100));
-        $maxAmount = max($minAmount, (int) admin_setting('deposit_max_amount', 999999900));
+        $minAmount = (int) admin_setting('deposit_min_amount', 100);
+        $maxAmount = (int) admin_setting('deposit_max_amount', 999999900);
+        // 配置异常（min<1 或 max<min）时 fail-closed：拒绝创建而不是把下限压到 1 分、或把配置上限抬高到下限
+        if ($minAmount < 1 || $maxAmount < $minAmount) {
+            return $this->fail([400, __('Deposit amount configuration is invalid, please contact the administrator')]);
+        }
 
         if ($amount < $minAmount) {
             return $this->fail([400, __('Deposit amount must be at least :amount cents', ['amount' => $minAmount])]);

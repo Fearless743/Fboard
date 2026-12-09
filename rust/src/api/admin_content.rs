@@ -1,5 +1,5 @@
-use std::collections::HashMap;
 use chrono::{Datelike, TimeZone};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use axum::extract::{Multipart, Query, State};
@@ -21,8 +21,16 @@ pub async fn notices_fetch(
     AdminUser(_admin): AdminUser,
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult<Response> {
-    let current = query.get("current").and_then(|v| v.parse::<i64>().ok()).unwrap_or(1).max(1);
-    let page_size = query.get("pageSize").and_then(|v| v.parse::<i64>().ok()).unwrap_or(10).max(1);
+    let current = query
+        .get("current")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let page_size = query
+        .get("pageSize")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(10)
+        .max(1);
     let total: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM v2_notice")
         .fetch_one(&state.db)
         .await?;
@@ -36,13 +44,15 @@ pub async fn notices_fetch(
         .await?;
     let data: Vec<Value> = rows
         .into_iter()
-        .map(|(id, sort, title, content, show, img, tags, created, updated)| {
-            json!({
-                "id": id, "sort": sort, "title": title, "content": content,
-                "show": show, "img_url": img, "tags": tags,
-                "created_at": created, "updated_at": updated,
-            })
-        })
+        .map(
+            |(id, sort, title, content, show, img, tags, created, updated)| {
+                json!({
+                    "id": id, "sort": sort, "title": title, "content": content,
+                    "show": show, "img_url": img, "tags": tags,
+                    "created_at": created, "updated_at": updated,
+                })
+            },
+        )
         .collect();
     Ok(paginate(data, total.0, current, page_size))
 }
@@ -52,7 +62,10 @@ pub async fn notice_detail(
     AdminUser(_admin): AdminUser,
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult<Response> {
-    let id = query.get("id").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+    let id = query
+        .get("id")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
     let row: Option<(i64, Option<i64>, String, String, i64, Option<String>, Option<String>, i64, i64)> =
         sqlx::query_as(
             "SELECT id, sort, title, content, `show`, img_url, tags, created_at, updated_at FROM v2_notice WHERE id = ?",
@@ -179,7 +192,9 @@ pub async fn tickets_fetch(
         .bind(id)
         .fetch_optional(&state.db)
         .await?;
-        let Some((id, user_id, subject, level, status, reply_status, last_reply, created, updated)) = ticket else {
+        let Some((id, user_id, subject, level, status, reply_status, last_reply, created, updated)) =
+            ticket
+        else {
             return Err(ApiError::not_found("工单不存在"));
         };
         let messages: Vec<(i64, i64, String, i64, Option<i64>, Option<i64>, i64)> = sqlx::query_as(
@@ -205,17 +220,29 @@ pub async fn tickets_fetch(
         })));
     }
 
-    let current = query.get("current").and_then(|v| v.parse::<i64>().ok()).unwrap_or(1).max(1);
-    let page_size = query.get("pageSize").and_then(|v| v.parse::<i64>().ok()).unwrap_or(10).max(1);
+    let current = query
+        .get("current")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let page_size = query
+        .get("pageSize")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(10)
+        .max(1);
     let status = query.get("status").and_then(|v| v.parse::<i64>().ok());
     let total: (i64,) = match status {
-        Some(status) => sqlx::query_as("SELECT COUNT(*) FROM v2_ticket WHERE status = ?")
-            .bind(status)
-            .fetch_one(&state.db)
-            .await?,
-        None => sqlx::query_as("SELECT COUNT(*) FROM v2_ticket")
-            .fetch_one(&state.db)
-            .await?,
+        Some(status) => {
+            sqlx::query_as("SELECT COUNT(*) FROM v2_ticket WHERE status = ?")
+                .bind(status)
+                .fetch_one(&state.db)
+                .await?
+        }
+        None => {
+            sqlx::query_as("SELECT COUNT(*) FROM v2_ticket")
+                .fetch_one(&state.db)
+                .await?
+        }
     };
     let rows: Vec<(i64, i64, String, i64, i64, i64, Option<i64>, i64, i64)> = match status {
         Some(status) => sqlx::query_as(
@@ -236,13 +263,15 @@ pub async fn tickets_fetch(
     };
     let data: Vec<Value> = rows
         .into_iter()
-        .map(|(id, user_id, subject, level, status, reply_status, last_reply, created, updated)| {
-            json!({
-                "id": format!("ticket_{id}"), "user_id": user_id, "subject": subject,
-                "level": level, "status": status, "reply_status": reply_status,
-                "last_reply_user_id": last_reply, "created_at": created, "updated_at": updated,
-            })
-        })
+        .map(
+            |(id, user_id, subject, level, status, reply_status, last_reply, created, updated)| {
+                json!({
+                    "id": format!("ticket_{id}"), "user_id": user_id, "subject": subject,
+                    "level": level, "status": status, "reply_status": reply_status,
+                    "last_reply_user_id": last_reply, "created_at": created, "updated_at": updated,
+                })
+            },
+        )
         .collect();
     Ok(paginate(data, total.0, current, page_size))
 }
@@ -294,11 +323,21 @@ pub async fn ticket_close(
 ) -> ApiResult<Response> {
     let ids: Vec<i64> = if let Some(ids) = body.get("ids").and_then(|v| v.as_array()) {
         ids.iter()
-            .filter_map(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim_start_matches("ticket_").parse().ok())))
+            .filter_map(|v| {
+                v.as_i64().or_else(|| {
+                    v.as_str()
+                        .and_then(|s| s.trim_start_matches("ticket_").parse().ok())
+                })
+            })
             .collect()
     } else {
         body.get("id")
-            .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim_start_matches("ticket_").parse().ok())))
+            .and_then(|v| {
+                v.as_i64().or_else(|| {
+                    v.as_str()
+                        .and_then(|s| s.trim_start_matches("ticket_").parse().ok())
+                })
+            })
             .into_iter()
             .collect()
     };
@@ -319,13 +358,15 @@ pub async fn ticket_message_update(
 ) -> ApiResult<Response> {
     let id = body.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
     let message = str_field(&body, "message").unwrap_or_default();
-    sqlx::query("UPDATE v2_ticket_message SET message = ?, edited_at = ?, updated_at = ? WHERE id = ?")
-        .bind(message)
-        .bind(util::now())
-        .bind(util::now())
-        .bind(id)
-        .execute(&state.db)
-        .await?;
+    sqlx::query(
+        "UPDATE v2_ticket_message SET message = ?, edited_at = ?, updated_at = ? WHERE id = ?",
+    )
+    .bind(message)
+    .bind(util::now())
+    .bind(util::now())
+    .bind(id)
+    .execute(&state.db)
+    .await?;
     Ok(ok(json!(true)))
 }
 
@@ -353,31 +394,55 @@ pub async fn coupons_fetch(
     AdminUser(_admin): AdminUser,
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult<Response> {
-    let current = query.get("current").and_then(|v| v.parse::<i64>().ok()).unwrap_or(1).max(1);
-    let page_size = query.get("pageSize").and_then(|v| v.parse::<i64>().ok()).unwrap_or(10).max(1);
+    let current = query
+        .get("current")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let page_size = query
+        .get("pageSize")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(10)
+        .max(1);
     let search = query.get("search").cloned().unwrap_or_default();
-    let (total, rows): (i64, Vec<(i64, String, String, i64, i64, i64, Option<i64>, Option<i64>, Option<String>, Option<String>, i64, i64, i64, i64)>) =
-        if search.is_empty() {
-            let total: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM v2_coupon")
-                .fetch_one(&state.db)
-                .await?;
-            let rows = sqlx::query_as(
+    let (total, rows): (
+        i64,
+        Vec<(
+            i64,
+            String,
+            String,
+            i64,
+            i64,
+            i64,
+            Option<i64>,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+            i64,
+            i64,
+            i64,
+            i64,
+        )>,
+    ) = if search.is_empty() {
+        let total: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM v2_coupon")
+            .fetch_one(&state.db)
+            .await?;
+        let rows = sqlx::query_as(
                 "SELECT id, code, name, type, value, `show`, limit_use, limit_use_with_user, limit_plan_ids, limit_period, started_at, ended_at, created_at, updated_at FROM v2_coupon ORDER BY id DESC LIMIT ? OFFSET ?",
             )
             .bind(page_size)
             .bind((current - 1) * page_size)
             .fetch_all(&state.db)
             .await?;
-            (total.0, rows)
-        } else {
-            let total: (i64,) = sqlx::query_as(
-                "SELECT COUNT(*) FROM v2_coupon WHERE code LIKE ? OR name LIKE ?",
-            )
-            .bind(util::like_pattern(&search))
-            .bind(util::like_pattern(&search))
-            .fetch_one(&state.db)
-            .await?;
-            let rows = sqlx::query_as(
+        (total.0, rows)
+    } else {
+        let total: (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM v2_coupon WHERE code LIKE ? OR name LIKE ?")
+                .bind(util::like_pattern(&search))
+                .bind(util::like_pattern(&search))
+                .fetch_one(&state.db)
+                .await?;
+        let rows = sqlx::query_as(
                 "SELECT id, code, name, type, value, `show`, limit_use, limit_use_with_user, limit_plan_ids, limit_period, started_at, ended_at, created_at, updated_at FROM v2_coupon WHERE code LIKE ? OR name LIKE ? ORDER BY id DESC LIMIT ? OFFSET ?",
             )
             .bind(util::like_pattern(&search))
@@ -386,8 +451,8 @@ pub async fn coupons_fetch(
             .bind((current - 1) * page_size)
             .fetch_all(&state.db)
             .await?;
-            (total.0, rows)
-        };
+        (total.0, rows)
+    };
     let data: Vec<Value> = rows
         .into_iter()
         .map(|(id, code, name, ty, value, show, limit, limit_user, plan_ids, period, started, ended, created, updated)| {
@@ -412,7 +477,11 @@ pub async fn coupon_generate(
     let name = str_field(&body, "name").unwrap_or_default();
     let r#type = body.get("type").and_then(|v| v.as_i64()).unwrap_or(1);
     let value = body.get("value").and_then(|v| v.as_i64()).unwrap_or(0);
-    let count = body.get("generate_count").and_then(|v| v.as_i64()).unwrap_or(1).clamp(1, 500);
+    let count = body
+        .get("generate_count")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(1)
+        .clamp(1, 500);
     let show = crate::api::admin::json_bool(body.get("show").unwrap_or(&Value::Bool(true))) as i64;
     let limit_use = body.get("limit_use").and_then(|v| v.as_i64());
     let limit_user = body.get("limit_use_with_user").and_then(|v| v.as_i64());
@@ -459,7 +528,10 @@ pub async fn coupon_drop(
     let ids: Vec<i64> = if let Some(ids) = body.get("ids").and_then(|v| v.as_array()) {
         ids.iter().filter_map(|v| v.as_i64()).collect()
     } else {
-        body.get("id").and_then(|v| v.as_i64()).into_iter().collect()
+        body.get("id")
+            .and_then(|v| v.as_i64())
+            .into_iter()
+            .collect()
     };
     for id in ids {
         sqlx::query("DELETE FROM v2_coupon WHERE id = ?")
@@ -546,8 +618,16 @@ pub async fn knowledge_fetch(
     AdminUser(_admin): AdminUser,
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult<Response> {
-    let current = query.get("current").and_then(|v| v.parse::<i64>().ok()).unwrap_or(1).max(1);
-    let page_size = query.get("pageSize").and_then(|v| v.parse::<i64>().ok()).unwrap_or(10).max(1);
+    let current = query
+        .get("current")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let page_size = query
+        .get("pageSize")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(10)
+        .max(1);
     let total: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM v2_knowledge")
         .fetch_one(&state.db)
         .await?;
@@ -560,13 +640,15 @@ pub async fn knowledge_fetch(
     .await?;
     let data: Vec<Value> = rows
         .into_iter()
-        .map(|(id, language, category, title, body, sort, show, created, updated)| {
-            json!({
-                "id": id, "language": language, "category": category, "title": title,
-                "body": body, "sort": sort, "show": show,
-                "created_at": created, "updated_at": updated,
-            })
-        })
+        .map(
+            |(id, language, category, title, body, sort, show, created, updated)| {
+                json!({
+                    "id": id, "language": language, "category": category, "title": title,
+                    "body": body, "sort": sort, "show": show,
+                    "created_at": created, "updated_at": updated,
+                })
+            },
+        )
         .collect();
     Ok(paginate(data, total.0, current, page_size))
 }
@@ -1016,7 +1098,10 @@ pub async fn gift_code_update(
     }
     sets.push("updated_at = ?");
     values.push(json!(util::now()));
-    let sql = format!("UPDATE v2_gift_card_code SET {} WHERE id = ?", sets.join(", "));
+    let sql = format!(
+        "UPDATE v2_gift_card_code SET {} WHERE id = ?",
+        sets.join(", ")
+    );
     let mut query = sqlx::query(&sql);
     for value in &values {
         query = bind_value(query, value);
@@ -1067,7 +1152,12 @@ pub async fn gift_codes_export(
             created
         ));
     }
-    Ok((axum::http::StatusCode::OK, [("content-type", "text/csv; charset=utf-8")], csv).into_response())
+    Ok((
+        axum::http::StatusCode::OK,
+        [("content-type", "text/csv; charset=utf-8")],
+        csv,
+    )
+        .into_response())
 }
 
 pub async fn gift_usages(
@@ -1140,13 +1230,11 @@ pub async fn gift_usages(
         let email: Option<String> = row.try_get(10).ok().flatten();
         let ip_address: Option<String> = row.try_get(11).ok().flatten();
         let invite_email: Option<String> = match invite_user_id {
-            Some(invite_id) => {
-                sqlx::query_as("SELECT email FROM v2_user WHERE id = ?")
-                    .bind(invite_id)
-                    .fetch_optional(&state.db)
-                    .await?
-                    .map(|(email,): (String,)| email)
-            }
+            Some(invite_id) => sqlx::query_as("SELECT email FROM v2_user WHERE id = ?")
+                .bind(invite_id)
+                .fetch_optional(&state.db)
+                .await?
+                .map(|(email,): (String,)| email),
             None => None,
         };
         let template_name_value = template_name.clone().unwrap_or_default();
@@ -1181,9 +1269,10 @@ pub async fn gift_statistics(
     let used: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM v2_gift_card_code WHERE status = 1")
         .fetch_one(&state.db)
         .await?;
-    let disabled: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM v2_gift_card_code WHERE status = 3")
-        .fetch_one(&state.db)
-        .await?;
+    let disabled: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM v2_gift_card_code WHERE status = 3")
+            .fetch_one(&state.db)
+            .await?;
     let usages: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM v2_gift_card_usage")
         .fetch_one(&state.db)
         .await?;
@@ -1201,7 +1290,6 @@ pub async fn gift_statistics(
     })))
 }
 
-
 pub async fn gift_types() -> ApiResult<Response> {
     Ok(ok(json!({
         "1": "余额", "2": "有效期", "3": "流量", "4": "重置包", "5": "套餐",
@@ -1218,17 +1306,29 @@ pub async fn withdrawals_fetch(
     AdminUser(_admin): AdminUser,
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult<Response> {
-    let current = query.get("current").and_then(|v| v.parse::<i64>().ok()).unwrap_or(1).max(1);
-    let page_size = query.get("pageSize").and_then(|v| v.parse::<i64>().ok()).unwrap_or(10).max(1);
+    let current = query
+        .get("current")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let page_size = query
+        .get("pageSize")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(10)
+        .max(1);
     let status = query.get("status").and_then(|v| v.parse::<i64>().ok());
     let total: (i64,) = match status {
-        Some(status) => sqlx::query_as("SELECT COUNT(*) FROM v2_withdrawal WHERE status = ?")
-            .bind(status)
-            .fetch_one(&state.db)
-            .await?,
-        None => sqlx::query_as("SELECT COUNT(*) FROM v2_withdrawal")
-            .fetch_one(&state.db)
-            .await?,
+        Some(status) => {
+            sqlx::query_as("SELECT COUNT(*) FROM v2_withdrawal WHERE status = ?")
+                .bind(status)
+                .fetch_one(&state.db)
+                .await?
+        }
+        None => {
+            sqlx::query_as("SELECT COUNT(*) FROM v2_withdrawal")
+                .fetch_one(&state.db)
+                .await?
+        }
     };
     let rows: Vec<(i64, i64, String, String, i64, i64, Option<String>, Option<i64>, i64, i64)> = match status {
         Some(status) => sqlx::query_as(
@@ -1249,14 +1349,16 @@ pub async fn withdrawals_fetch(
     };
     let data: Vec<Value> = rows
         .into_iter()
-        .map(|(id, user_id, method, account, amount, status, remark, operator, created, updated)| {
-            json!({
-                "id": id, "user_id": user_id, "withdraw_method": method,
-                "withdraw_account": account, "amount": amount, "status": status,
-                "remark": remark, "operator_id": operator,
-                "created_at": created, "updated_at": updated,
-            })
-        })
+        .map(
+            |(id, user_id, method, account, amount, status, remark, operator, created, updated)| {
+                json!({
+                    "id": id, "user_id": user_id, "withdraw_method": method,
+                    "withdraw_account": account, "amount": amount, "status": status,
+                    "remark": remark, "operator_id": operator,
+                    "created_at": created, "updated_at": updated,
+                })
+            },
+        )
         .collect();
     Ok(paginate(data, total.0, current, page_size))
 }
@@ -1267,12 +1369,14 @@ pub async fn withdrawal_confirm(
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
     let id = body.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-    sqlx::query("UPDATE v2_withdrawal SET status = 1, operator_id = ?, updated_at = ? WHERE id = ?")
-        .bind(admin.id)
-        .bind(util::now())
-        .bind(id)
-        .execute(&state.db)
-        .await?;
+    sqlx::query(
+        "UPDATE v2_withdrawal SET status = 1, operator_id = ?, updated_at = ? WHERE id = ?",
+    )
+    .bind(admin.id)
+    .bind(util::now())
+    .bind(id)
+    .execute(&state.db)
+    .await?;
     Ok(ok(json!(true)))
 }
 
@@ -1354,7 +1458,10 @@ fn start_of_day(now: i64) -> i64 {
 }
 
 fn local_month_start(now: i64, offset_months: i32) -> i64 {
-    let dt = chrono::Local.timestamp_opt(now, 0).single().unwrap_or_else(chrono::Local::now);
+    let dt = chrono::Local
+        .timestamp_opt(now, 0)
+        .single()
+        .unwrap_or_else(chrono::Local::now);
     let total = dt.year() * 12 + dt.month0() as i32 + offset_months;
     let year = total.div_euclid(12);
     let month = total.rem_euclid(12) as u32 + 1;
@@ -1365,11 +1472,7 @@ fn local_month_start(now: i64, offset_months: i32) -> i64 {
         .unwrap_or(now)
 }
 
-async fn traffic_sums(
-    state: &SharedState,
-    start: i64,
-    end: i64,
-) -> ApiResult<(i64, i64)> {
+async fn traffic_sums(state: &SharedState, start: i64, end: i64) -> ApiResult<(i64, i64)> {
     let row: (i64, i64) = sqlx::query_as(
         "SELECT CAST(COALESCE(SUM(u),0) AS SIGNED), CAST(COALESCE(SUM(d),0) AS SIGNED) FROM v2_stat_server WHERE record_at >= ? AND record_at < ?",
     )
@@ -1431,31 +1534,30 @@ async fn overview_data(state: &SharedState) -> ApiResult<Value> {
     let (month_u, month_d) = traffic_sums(state, month_start, now + 1).await?;
     let (total_u, total_d) = traffic_sums(state, 0, now + 1).await?;
 
-    let online_users: (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM v2_user WHERE t >= ?")
-            .bind(now - 600)
-            .fetch_one(&state.db)
-            .await
-            .unwrap_or((0,));
-    let online_devices: (i64,) =
-        sqlx::query_as("SELECT CAST(COALESCE(SUM(online_count),0) AS SIGNED) FROM v2_user WHERE t >= ?")
-            .bind(now - 600)
-            .fetch_one(&state.db)
-            .await
-            .unwrap_or((0,));
+    let online_users: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM v2_user WHERE t >= ?")
+        .bind(now - 600)
+        .fetch_one(&state.db)
+        .await
+        .unwrap_or((0,));
+    let online_devices: (i64,) = sqlx::query_as(
+        "SELECT CAST(COALESCE(SUM(online_count),0) AS SIGNED) FROM v2_user WHERE t >= ?",
+    )
+    .bind(now - 600)
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or((0,));
     let online_nodes = state.ws.connected_node_ids().len() as i64;
 
     let total_users: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM v2_user")
         .fetch_one(&state.db)
         .await
         .unwrap_or((0,));
-    let active_users: (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM v2_user WHERE expired_at >= ? OR expired_at IS NULL",
-    )
-    .bind(now)
-    .fetch_one(&state.db)
-    .await
-    .unwrap_or((0,));
+    let active_users: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM v2_user WHERE expired_at >= ? OR expired_at IS NULL")
+            .bind(now)
+            .fetch_one(&state.db)
+            .await
+            .unwrap_or((0,));
     let month_new: (i64,) =
         sqlx::query_as("SELECT COUNT(*) FROM v2_user WHERE created_at >= ? AND created_at < ?")
             .bind(month_start)
@@ -1711,7 +1813,10 @@ pub async fn stat_record(
     let now = util::now();
     let start = local_month_start(now, -1);
     let end = now + 1;
-    let ty = query.get("type").cloned().unwrap_or_else(|| "paid_total".into());
+    let ty = query
+        .get("type")
+        .cloned()
+        .unwrap_or_else(|| "paid_total".into());
     let rows: Vec<(String, i64, i64, i64)> = sqlx::query_as(
         "SELECT CAST(DATE(FROM_UNIXTIME(created_at)) AS CHAR) AS day, CAST(COALESCE(SUM(total_amount),0) AS SIGNED), COUNT(*), CAST(COALESCE(SUM(commission_balance),0) AS SIGNED) FROM v2_order WHERE created_at >= ? AND created_at < ? AND status = 3 GROUP BY day ORDER BY day ASC",
     )
@@ -1764,16 +1869,28 @@ pub async fn stat_user(
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult<Response> {
     let id = query.get("user_id").and_then(|v| v.parse::<i64>().ok());
-    let current = query.get("current").and_then(|v| v.parse::<i64>().ok()).unwrap_or(1).max(1);
-    let page_size = query.get("pageSize").and_then(|v| v.parse::<i64>().ok()).unwrap_or(10).max(1);
+    let current = query
+        .get("current")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let page_size = query
+        .get("pageSize")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(10)
+        .max(1);
     let total: (i64,) = match id {
-        Some(id) => sqlx::query_as("SELECT COUNT(*) FROM v2_stat_user WHERE user_id = ?")
-            .bind(id)
-            .fetch_one(&state.db)
-            .await?,
-        None => sqlx::query_as("SELECT COUNT(*) FROM v2_stat_user")
-            .fetch_one(&state.db)
-            .await?,
+        Some(id) => {
+            sqlx::query_as("SELECT COUNT(*) FROM v2_stat_user WHERE user_id = ?")
+                .bind(id)
+                .fetch_one(&state.db)
+                .await?
+        }
+        None => {
+            sqlx::query_as("SELECT COUNT(*) FROM v2_stat_user")
+                .fetch_one(&state.db)
+                .await?
+        }
     };
     let rows: Vec<(i64, i64, i64, f64, i64)> = match id {
         Some(id) => sqlx::query_as(
@@ -1800,7 +1917,6 @@ pub async fn stat_user(
         .collect();
     Ok(paginate(data, total.0, current, page_size))
 }
-
 
 // System
 // ---------------------------------------------------------------------------
@@ -1884,8 +2000,16 @@ pub async fn system_audit_log(
     AdminUser(_admin): AdminUser,
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult<Response> {
-    let current = query.get("current").and_then(|v| v.parse::<i64>().ok()).unwrap_or(1).max(1);
-    let page_size = query.get("pageSize").and_then(|v| v.parse::<i64>().ok()).unwrap_or(20).max(1);
+    let current = query
+        .get("current")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let page_size = query
+        .get("pageSize")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(20)
+        .max(1);
     let total: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM v2_admin_audit_log")
         .fetch_one(&state.db)
         .await
@@ -1919,8 +2043,16 @@ pub async fn traffic_reset_logs(
     AdminUser(_admin): AdminUser,
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult<Response> {
-    let current = query.get("current").and_then(|v| v.parse::<i64>().ok()).unwrap_or(1).max(1);
-    let page_size = query.get("pageSize").and_then(|v| v.parse::<i64>().ok()).unwrap_or(20).max(1);
+    let current = query
+        .get("current")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let page_size = query
+        .get("pageSize")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(20)
+        .max(1);
     let total: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM v2_traffic_reset_logs")
         .fetch_one(&state.db)
         .await
@@ -1934,13 +2066,15 @@ pub async fn traffic_reset_logs(
     .await?;
     let data: Vec<Value> = rows
         .into_iter()
-        .map(|(id, user_id, reset_type, reset_time, old_u, old_d, old_total, source)| {
-            json!({
-                "id": id, "user_id": user_id, "reset_type": reset_type,
-                "reset_time": reset_time, "old_upload": old_u, "old_download": old_d,
-                "old_total": old_total, "trigger_source": source,
-            })
-        })
+        .map(
+            |(id, user_id, reset_type, reset_time, old_u, old_d, old_total, source)| {
+                json!({
+                    "id": id, "user_id": user_id, "reset_type": reset_type,
+                    "reset_time": reset_time, "old_upload": old_u, "old_download": old_d,
+                    "old_total": old_total, "trigger_source": source,
+                })
+            },
+        )
         .collect();
     Ok(paginate(data, total.0, current, page_size))
 }
@@ -2100,15 +2234,22 @@ pub async fn plugins_list(
             continue;
         }
         let stored = db.get(&meta.code.to_ascii_lowercase());
-        let default_enabled =
-            meta.builtin && matches!(meta.kind, crate::plugin::PluginKind::Protocol | crate::plugin::PluginKind::Output);
+        let default_enabled = meta.builtin
+            && matches!(
+                meta.kind,
+                crate::plugin::PluginKind::Protocol | crate::plugin::PluginKind::Output
+            );
         let enabled = stored
             .map(|(enabled, _)| *enabled != 0)
             .unwrap_or(default_enabled);
         let config = stored
             .map(|(_, config)| config.clone())
             .unwrap_or_else(|| json!({}));
-        let path = meta.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+        let path = meta
+            .path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
         let has_static = meta
             .path
             .as_ref()
@@ -2356,6 +2497,7 @@ pub async fn plugin_upload(
     let Some(data) = data else {
         return Err(ApiError::bad_request("请选择插件压缩包"));
     };
+    ensure_plugin_upload_size(data.len())?;
     let dir = state
         .cfg
         .plugin_dirs
@@ -2368,23 +2510,69 @@ pub async fn plugin_upload(
         .await
         .map_err(|e| ApiError::server(format!("保存失败: {e}")))?;
 
-    let result = tokio::task::spawn_blocking({
+    let joined = tokio::task::spawn_blocking({
         let archive_path = archive_path.clone();
         let dir = dir.clone();
         move || extract_zip(&archive_path, &dir)
     })
-    .await
-    .map_err(|e| ApiError::server(format!("解压失败: {e}")))?;
+    .await;
     let _ = tokio::fs::remove_file(&archive_path).await;
+    let result = joined.map_err(|e| ApiError::server(format!("解压失败: {e}")))?;
     result.map_err(|e| ApiError::bad_request(format!("插件包无效: {e}")))?;
     state.plugin.reload();
     state.publish_invalidation("plugins.reloaded");
     Ok(ok(json!(true)))
 }
 
+fn ensure_plugin_upload_size(len: usize) -> ApiResult<()> {
+    if len as u64 > PLUGIN_UPLOAD_MAX_BYTES {
+        Err(ApiError::bad_request("插件包过大"))
+    } else {
+        Ok(())
+    }
+}
+
+const PLUGIN_UPLOAD_MAX_BYTES: u64 = 32 * 1024 * 1024;
+const EXTRACT_ENTRY_MAX_BYTES: u64 = 32 * 1024 * 1024;
+const EXTRACT_TOTAL_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// 创建目录前验证最近的已存在祖先（解析符号链接后）仍在 dest 内，
+/// 避免 create_dir_all 先跟随预置符号链接在 dest 外建目录再做检查。
+fn existing_ancestor_within(dest: &Path, dest_canon: &Path, target: &Path) -> bool {
+    let mut cur = target;
+    loop {
+        if std::fs::symlink_metadata(cur).is_ok() {
+            return cur
+                .canonicalize()
+                .map(|c| c.starts_with(dest_canon))
+                .unwrap_or(false);
+        }
+        if cur == dest {
+            return true;
+        }
+        match cur.parent() {
+            Some(parent) => cur = parent,
+            None => return false,
+        }
+    }
+}
+
 fn extract_zip(path: &PathBuf, dest: &PathBuf) -> anyhow::Result<()> {
+    extract_zip_with_limits(path, dest, EXTRACT_ENTRY_MAX_BYTES, EXTRACT_TOTAL_MAX_BYTES)
+}
+
+fn extract_zip_with_limits(
+    path: &Path,
+    dest: &Path,
+    entry_max: u64,
+    total_max: u64,
+) -> anyhow::Result<()> {
+    use std::io::Read;
+    std::fs::create_dir_all(dest)?;
+    let dest_canon = dest.canonicalize()?;
     let file = std::fs::File::open(path)?;
     let mut zip = zip::ZipArchive::new(file)?;
+    let mut total_written: u64 = 0;
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i)?;
         let Some(name) = entry.enclosed_name() else {
@@ -2394,24 +2582,49 @@ fn extract_zip(path: &PathBuf, dest: &PathBuf) -> anyhow::Result<()> {
         if name_str.contains("..") {
             continue;
         }
+        if entry.is_symlink() {
+            continue;
+        }
+        let out_path = dest.join(&name);
+        if entry.is_dir() {
+            if !existing_ancestor_within(dest, &dest_canon, &out_path) {
+                continue;
+            }
+            std::fs::create_dir_all(&out_path)?;
+            continue;
+        }
         let allowed = [
-            ".lua", ".json", ".js", ".css", ".html", ".htm", ".svg", ".png", ".jpg",
-            ".jpeg", ".gif", ".webp", ".woff", ".woff2", ".ttf", ".eot", ".md", ".txt",
-            ".yaml", ".yml", ".map", ".ico",
+            ".lua", ".json", ".js", ".css", ".html", ".htm", ".svg", ".png", ".jpg", ".jpeg",
+            ".gif", ".webp", ".woff", ".woff2", ".ttf", ".eot", ".md", ".txt", ".yaml", ".yml",
+            ".map", ".ico",
         ];
         if !allowed.iter().any(|ext| name_str.ends_with(ext)) {
             continue;
         }
-        let out_path = dest.join(&*name);
-        if entry.is_dir() {
-            std::fs::create_dir_all(&out_path)?;
+        if let Some(parent) = out_path.parent() {
+            if !existing_ancestor_within(dest, &dest_canon, parent) {
+                continue;
+            }
+            std::fs::create_dir_all(parent)?;
+            if !parent.canonicalize()?.starts_with(&dest_canon) {
+                continue;
+            }
+        }
+        if std::fs::symlink_metadata(&out_path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
             continue;
         }
-        if let Some(parent) = out_path.parent() {
-            std::fs::create_dir_all(parent)?;
+        // 按实际读取字节计数（声明的 entry.size() 可伪造），超限时整条目拒绝且不落盘。
+        let remaining = entry_max.min(total_max.saturating_sub(total_written));
+        let mut buf = Vec::new();
+        entry.by_ref().take(remaining + 1).read_to_end(&mut buf)?;
+        if buf.len() as u64 > remaining {
+            return Err(anyhow::anyhow!("解压条目超过大小限制"));
         }
-        let mut out = std::fs::File::create(&out_path)?;
-        std::io::copy(&mut entry, &mut out)?;
+        std::fs::write(&out_path, &buf)?;
+        total_written += buf.len() as u64;
     }
     Ok(())
 }
@@ -2497,13 +2710,7 @@ pub async fn plugin_static_files(
     Ok(ok(Value::Array(files)))
 }
 
-fn collect_static_files(
-    root: &Path,
-    dir: &Path,
-    code: &str,
-    out: &mut Vec<Value>,
-    depth: usize,
-) {
+fn collect_static_files(root: &Path, dir: &Path, code: &str, out: &mut Vec<Value>, depth: usize) {
     if depth > 4 {
         return;
     }
@@ -2557,7 +2764,10 @@ pub async fn gift_generate_codes(
     AdminUser(_admin): AdminUser,
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
-    let template_id = body.get("template_id").and_then(|v| v.as_i64()).unwrap_or(0);
+    let template_id = body
+        .get("template_id")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
     let count = body
         .get("count")
         .or_else(|| body.get("quantity"))
@@ -2565,7 +2775,11 @@ pub async fn gift_generate_codes(
         .unwrap_or(1)
         .clamp(1, 1000);
     let expires_at = body.get("expires_at").and_then(|v| v.as_i64());
-    let max_usage = body.get("max_usage").and_then(|v| v.as_i64()).unwrap_or(1).max(1);
+    let max_usage = body
+        .get("max_usage")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(1)
+        .max(1);
     let batch_id = util::random_chars(16);
     let now = util::now();
     let mut codes = Vec::new();
@@ -2588,13 +2802,34 @@ pub async fn gift_generate_codes(
     Ok(ok(json!({"codes": codes, "batch_id": batch_id})))
 }
 
-
-
-
 #[cfg(test)]
 mod plugin_upload_tests {
-    use super::extract_zip;
+    use super::{
+        ensure_plugin_upload_size, extract_zip, extract_zip_with_limits, EXTRACT_ENTRY_MAX_BYTES,
+        PLUGIN_UPLOAD_MAX_BYTES,
+    };
+    use std::io::Write;
+    use std::path::PathBuf;
     use zip::write::SimpleFileOptions;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "fboard-{tag}-{}-{}",
+            std::process::id(),
+            crate::util::random_chars(6)
+        ))
+    }
+
+    fn make_zip(archive: &PathBuf, entries: &[(&str, &[u8])]) {
+        let file = std::fs::File::create(archive).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+        for (name, content) in entries {
+            zip.start_file(*name, opts).unwrap();
+            zip.write_all(content).unwrap();
+        }
+        zip.finish().unwrap();
+    }
 
     #[test]
     fn extracts_lua_plugin_and_rejects_php() {
@@ -2612,7 +2847,8 @@ mod plugin_upload_tests {
             let opts = SimpleFileOptions::default();
             zip.start_file("Demo/plugin.json", opts).unwrap();
             use std::io::Write;
-            zip.write_all(br#"{"code":"demo","name":"Demo","type":"feature"}"#).unwrap();
+            zip.write_all(br#"{"code":"demo","name":"Demo","type":"feature"}"#)
+                .unwrap();
             zip.start_file("Demo/init.lua", opts).unwrap();
             zip.write_all(b"function handle() return true end").unwrap();
             zip.start_file("Demo/evil.php", opts).unwrap();
@@ -2623,6 +2859,106 @@ mod plugin_upload_tests {
         assert!(dest.join("Demo/plugin.json").is_file());
         assert!(dest.join("Demo/init.lua").is_file());
         assert!(!dest.join("Demo/evil.php").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn upload_size_limit_is_32mib() {
+        let limit = PLUGIN_UPLOAD_MAX_BYTES as usize;
+        assert_eq!(PLUGIN_UPLOAD_MAX_BYTES, 32 * 1024 * 1024);
+        assert!(ensure_plugin_upload_size(limit).is_ok());
+        assert!(ensure_plugin_upload_size(limit + 1).is_err());
+    }
+
+    #[test]
+    fn rejects_entry_over_limit_and_leaves_no_partial_file() {
+        let root = temp_root("zipbomb-entry");
+        let archive = root.join("plugin.zip");
+        let dest = root.join("plugins");
+        std::fs::create_dir_all(&dest).unwrap();
+        let big = vec![0u8; EXTRACT_ENTRY_MAX_BYTES as usize + 1];
+        make_zip(&archive, &[("Demo/big.lua", &big)]);
+        assert!(extract_zip(&archive, &dest).is_err());
+        assert!(!dest.join("Demo/big.lua").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rejects_cumulative_over_total_limit() {
+        let root = temp_root("zipbomb-total");
+        let archive = root.join("plugin.zip");
+        let dest = root.join("plugins");
+        std::fs::create_dir_all(&dest).unwrap();
+        let chunk = vec![b'x'; 800];
+        make_zip(
+            &archive,
+            &[
+                ("Demo/a.lua", &chunk),
+                ("Demo/b.lua", &chunk),
+                ("Demo/c.lua", &chunk),
+            ],
+        );
+        assert!(extract_zip_with_limits(&archive, &dest, 1024, 2048).is_err());
+        assert!(dest.join("Demo/a.lua").is_file());
+        assert!(!dest.join("Demo/c.lua").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_parent_escape_is_skipped() {
+        let root = temp_root("symlink-escape");
+        let archive = root.join("plugin.zip");
+        let dest = root.join("plugins");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, dest.join("link")).unwrap();
+        std::fs::write(outside.join("target.lua"), b"original").unwrap();
+        std::fs::create_dir_all(dest.join("Demo")).unwrap();
+        std::os::unix::fs::symlink(outside.join("target.lua"), dest.join("Demo/link.lua")).unwrap();
+        make_zip(
+            &archive,
+            &[
+                ("link/pwned.lua", b"pwned"),
+                ("link/sub/pwned2.lua", b"pwned"),
+                ("Demo/link.lua", b"pwned"),
+                ("Demo/ok.lua", b"return true"),
+            ],
+        );
+        extract_zip(&archive, &dest).unwrap();
+        assert!(!outside.join("pwned.lua").exists());
+        assert!(!outside.join("sub").exists());
+        assert_eq!(
+            std::fs::read(outside.join("target.lua")).unwrap(),
+            b"original"
+        );
+        assert!(dest.join("Demo/ok.lua").is_file());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_dir_entry_escape_is_skipped() {
+        let root = temp_root("symlink-dir-entry");
+        let archive = root.join("plugin.zip");
+        let dest = root.join("plugins");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, dest.join("link")).unwrap();
+        {
+            let file = std::fs::File::create(&archive).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            zip.add_directory("link/newdir", opts).unwrap();
+            zip.start_file("Demo/ok.lua", opts).unwrap();
+            zip.write_all(b"return true").unwrap();
+            zip.finish().unwrap();
+        }
+        extract_zip(&archive, &dest).unwrap();
+        assert!(!outside.join("newdir").exists());
+        assert!(dest.join("Demo/ok.lua").is_file());
         let _ = std::fs::remove_dir_all(root);
     }
 }

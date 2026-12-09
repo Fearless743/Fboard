@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
@@ -57,11 +55,7 @@ async fn create_charge(config: &Value, order: &Value) -> anyhow::Result<Value> {
     Ok(json!({"type": 1, "data": link}))
 }
 
-fn verify_notify(
-    config: &Value,
-    raw_body: &str,
-    headers: &Value,
-) -> anyhow::Result<Value> {
+fn verify_notify(config: &Value, raw_body: &str, headers: &Value) -> anyhow::Result<Value> {
     let key = config_str(config, "coinbase_webhook_key");
     if key.is_empty() {
         anyhow::bail!("Coinbase WEBHOOK KEY 未配置");
@@ -118,7 +112,8 @@ impl NativePlugin for CoinbasePlugin {
             builtin: true,
             path: None,
             config_fields: config_fields(),
-            readme: "# Coinbase\n\n通过 Coinbase Commerce 创建 Charge，并校验 Webhook HMAC。".into(),
+            readme: "# Coinbase\n\n通过 Coinbase Commerce 创建 Charge，并校验 Webhook HMAC。"
+                .into(),
         }
     }
 

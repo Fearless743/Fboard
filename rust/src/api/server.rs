@@ -18,7 +18,6 @@ use crate::util;
 #[derive(Clone)]
 struct NodeAuth {
     node: Option<ServerRow>,
-    machine: Option<(u64, String)>,
 }
 
 fn node_auth_params(
@@ -57,10 +56,16 @@ async fn authenticate(
         .fetch_optional(&state.db)
         .await?;
         let Some((id, db_token, is_active)) = machine else {
-            return Err(ApiError::new(StatusCode::UNAUTHORIZED, "Machine not found or invalid token"));
+            return Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "Machine not found or invalid token",
+            ));
         };
         if db_token != token {
-            return Err(ApiError::new(StatusCode::UNAUTHORIZED, "Machine not found or invalid token"));
+            return Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "Machine not found or invalid token",
+            ));
         }
         if is_active == 0 {
             return Err(ApiError::forbidden("Machine is disabled"));
@@ -79,15 +84,14 @@ async fn authenticate(
             }
             _ => None,
         };
-        let _ = sqlx::query("UPDATE v2_server_machine SET last_seen_at = ?, updated_at = NOW() WHERE id = ?")
-            .bind(util::now())
-            .bind(id)
-            .execute(&state.db)
-            .await;
-        return Ok(NodeAuth {
-            node,
-            machine: Some((id, token)),
-        });
+        let _ = sqlx::query(
+            "UPDATE v2_server_machine SET last_seen_at = ?, updated_at = NOW() WHERE id = ?",
+        )
+        .bind(util::now())
+        .bind(id)
+        .execute(&state.db)
+        .await;
+        return Ok(NodeAuth { node });
     }
 
     if token != settings.str("server_token", "") {
@@ -111,7 +115,7 @@ async fn authenticate(
         }
         _ => None,
     };
-    Ok(NodeAuth { node, machine: None })
+    Ok(NodeAuth { node })
 }
 
 pub(crate) fn touch_node(state: &SharedState, node: &ServerRow) {
@@ -147,8 +151,8 @@ pub async fn report(
     Query(query): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> ApiResult<Response> {
-    let body_json: Value = serde_json::from_slice(&body)
-        .map_err(|_| ApiError::bad_request("Invalid data format"))?;
+    let body_json: Value =
+        serde_json::from_slice(&body).map_err(|_| ApiError::bad_request("Invalid data format"))?;
     let params = node_auth_params(&query, Some(&body_json));
     let auth = authenticate(&state, &params, false).await?;
     let node = auth
@@ -162,7 +166,10 @@ pub async fn report(
                 .all(|c| c.is_ascii_alphanumeric() || "_.:-".contains(c))
                 || report_id.len() > 64
             {
-                return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "Invalid report_id"));
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Invalid report_id",
+                ));
             }
             let key = format!("server_report:{}:{}", node.id, report_id);
             if state.cache.get(&key).is_some() {
@@ -198,11 +205,7 @@ pub(crate) async fn apply_report(
     if let Some(metrics) = body_json.get("metrics") {
         if !metrics.is_null() {
             state.cache.put(
-                format!(
-                    "SERVER_{}_METRICS_{}",
-                    node.r#type.to_uppercase(),
-                    node.id
-                ),
+                format!("SERVER_{}_METRICS_{}", node.r#type.to_uppercase(), node.id),
                 metrics.to_string(),
                 3600,
             );
@@ -287,19 +290,31 @@ fn generic_node_config(node: &ServerRow, settings: &crate::settings::Settings) -
     if node.r#type == "snell" {
         config.insert(
             "snell_version".into(),
-            protocol_settings.get("version").cloned().unwrap_or_else(|| json!(5)),
+            protocol_settings
+                .get("version")
+                .cloned()
+                .unwrap_or_else(|| json!(5)),
         );
         config.insert(
             "snell_psk".into(),
-            protocol_settings.get("psk").cloned().unwrap_or_else(|| json!("")),
+            protocol_settings
+                .get("psk")
+                .cloned()
+                .unwrap_or_else(|| json!("")),
         );
         config.insert(
             "snell_obfs".into(),
-            protocol_settings.get("obfs").cloned().unwrap_or_else(|| json!("none")),
+            protocol_settings
+                .get("obfs")
+                .cloned()
+                .unwrap_or_else(|| json!("none")),
         );
         config.insert(
             "snell_v6_mode".into(),
-            protocol_settings.get("v6_mode").cloned().unwrap_or_else(|| json!("default")),
+            protocol_settings
+                .get("v6_mode")
+                .cloned()
+                .unwrap_or_else(|| json!("default")),
         );
     }
     if !node.route_ids().is_empty() {
@@ -384,7 +399,9 @@ pub async fn build_node_users(state: &SharedState, node: &ServerRow) -> ApiResul
 
     let mut out = Vec::new();
     for user in rows {
-        let Some(group_id) = user.group_id else { continue };
+        let Some(group_id) = user.group_id else {
+            continue;
+        };
         if !group_ids.contains(&group_id) {
             continue;
         }
@@ -406,7 +423,12 @@ pub async fn build_node_users(state: &SharedState, node: &ServerRow) -> ApiResul
     let ctx = PluginContext::new(&state.db, &settings, &app_url, json!({}));
     let result = state
         .plugin
-        .filter_hook("server.users.get", Value::Array(out), json!([node_json_for_plugin(node)]), &ctx)
+        .filter_hook(
+            "server.users.get",
+            Value::Array(out),
+            json!([node_json_for_plugin(node)]),
+            &ctx,
+        )
         .await;
     Ok(result)
 }
@@ -424,16 +446,24 @@ pub async fn push(
     let data: Value = serde_json::from_slice(&body)
         .map_err(|_| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "Invalid data format"))?;
     process_traffic(&state, &node, &data).await?;
-    Ok(Json(json!({"status": "success", "message": "操作成功", "data": true, "error": null}))
-        .into_response())
+    Ok(
+        Json(json!({"status": "success", "message": "操作成功", "data": true, "error": null}))
+            .into_response(),
+    )
 }
 
-pub(crate) async fn process_traffic(state: &SharedState, node: &ServerRow, traffic: &Value) -> ApiResult<()> {
+pub(crate) async fn process_traffic(
+    state: &SharedState,
+    node: &ServerRow,
+    traffic: &Value,
+) -> ApiResult<()> {
     let mut entries: Vec<(i64, i64, i64)> = Vec::new();
     match traffic {
         Value::Object(map) => {
             for (uid, value) in map {
-                let Ok(user_id) = uid.parse::<i64>() else { continue };
+                let Ok(user_id) = uid.parse::<i64>() else {
+                    continue;
+                };
                 if user_id <= 0 {
                     continue;
                 }
@@ -565,14 +595,20 @@ pub(crate) async fn process_traffic(state: &SharedState, node: &ServerRow, traff
     Ok(())
 }
 
-pub(crate) async fn process_alive(state: &SharedState, node: &ServerRow, alive: &Value) -> ApiResult<()> {
+pub(crate) async fn process_alive(
+    state: &SharedState,
+    node: &ServerRow,
+    alive: &Value,
+) -> ApiResult<()> {
     let Some(map) = alive.as_object() else {
         return Ok(());
     };
     let now = util::now();
     let mut devices: HashMap<i64, Vec<String>> = HashMap::new();
     for (uid, ips) in map {
-        let Ok(user_id) = uid.parse::<i64>() else { continue };
+        let Ok(user_id) = uid.parse::<i64>() else {
+            continue;
+        };
         if user_id <= 0 {
             continue;
         }
@@ -603,7 +639,11 @@ pub(crate) async fn process_alive(state: &SharedState, node: &ServerRow, alive: 
     Ok(())
 }
 
-pub(crate) async fn process_online(state: &SharedState, node: &ServerRow, online: &Value) -> ApiResult<()> {
+pub(crate) async fn process_online(
+    state: &SharedState,
+    node: &ServerRow,
+    online: &Value,
+) -> ApiResult<()> {
     let count = online
         .as_object()
         .map(|o| o.len() as i64)
@@ -617,7 +657,11 @@ pub(crate) async fn process_online(state: &SharedState, node: &ServerRow, online
     Ok(())
 }
 
-pub(crate) async fn process_status(state: &SharedState, node: &ServerRow, status: &Value) -> ApiResult<()> {
+pub(crate) async fn process_status(
+    state: &SharedState,
+    node: &ServerRow,
+    status: &Value,
+) -> ApiResult<()> {
     state.cache.put(
         keys::server_load_status(&node.r#type, node.id),
         status.to_string(),
@@ -632,15 +676,14 @@ pub async fn alive_list(
 ) -> ApiResult<Response> {
     let params = node_auth_params(&query, None);
     let auth = authenticate(&state, &params, false).await?;
-    let node = auth
+    let _node = auth
         .node
         .ok_or_else(|| ApiError::bad_request("node_id is required"))?;
-    let allowed: Vec<(i64,)> = sqlx::query_as(
-        "SELECT id FROM v2_user WHERE device_limit > 0 AND online_count > 0",
-    )
-    .fetch_all(&state.db)
-    .await
-    .unwrap_or_default();
+    let allowed: Vec<(i64,)> =
+        sqlx::query_as("SELECT id FROM v2_user WHERE device_limit > 0 AND online_count > 0")
+            .fetch_all(&state.db)
+            .await
+            .unwrap_or_default();
     let allowed: std::collections::HashSet<i64> = allowed.into_iter().map(|(id,)| id).collect();
     let devices = state.ws.active_devices();
     let mut map = Map::new();
@@ -693,12 +736,11 @@ pub async fn machine_nodes(
         .and_then(|v| v.as_u64())
         .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "machine_id required"))?;
     let token = str_field(&body, "token").unwrap_or_default();
-    let machine: Option<(u64, String, i64)> = sqlx::query_as(
-        "SELECT id, token, is_active FROM v2_server_machine WHERE id = ? LIMIT 1",
-    )
-    .bind(machine_id)
-    .fetch_optional(&state.db)
-    .await?;
+    let machine: Option<(u64, String, i64)> =
+        sqlx::query_as("SELECT id, token, is_active FROM v2_server_machine WHERE id = ? LIMIT 1")
+            .bind(machine_id)
+            .fetch_optional(&state.db)
+            .await?;
     let Some((id, db_token, is_active)) = machine else {
         return Err(ApiError::forbidden("Machine not found or disabled"));
     };
@@ -730,17 +772,13 @@ pub async fn machine_status(
     State(state): State<SharedState>,
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
-    let machine_id = body
-        .get("machine_id")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
+    let machine_id = body.get("machine_id").and_then(|v| v.as_u64()).unwrap_or(0);
     let token = str_field(&body, "token").unwrap_or_default();
-    let machine: Option<(u64, String, i64)> = sqlx::query_as(
-        "SELECT id, token, is_active FROM v2_server_machine WHERE id = ? LIMIT 1",
-    )
-    .bind(machine_id)
-    .fetch_optional(&state.db)
-    .await?;
+    let machine: Option<(u64, String, i64)> =
+        sqlx::query_as("SELECT id, token, is_active FROM v2_server_machine WHERE id = ? LIMIT 1")
+            .bind(machine_id)
+            .fetch_optional(&state.db)
+            .await?;
     let Some((id, db_token, is_active)) = machine else {
         return Err(ApiError::forbidden("Machine not found or disabled"));
     };
@@ -774,8 +812,14 @@ pub(crate) async fn apply_machine_status(
         .execute(&state.db)
         .await?;
 
-    let net_in = body.pointer("/net/in_speed").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let net_out = body.pointer("/net/out_speed").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let net_in = body
+        .pointer("/net/in_speed")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let net_out = body
+        .pointer("/net/out_speed")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
     let _ = sqlx::query(
         "INSERT INTO v2_server_machine_load_history (machine_id, cpu, mem_total, mem_used, disk_total, disk_used, net_in_speed, net_out_speed, recorded_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())",
     )
@@ -794,8 +838,9 @@ pub(crate) async fn apply_machine_status(
     Ok(())
 }
 
+#[allow(dead_code)] // 路由未接线前保留存根
 pub async fn node_status_map(
-    State(state): State<SharedState>,
+    State(_state): State<SharedState>,
     Query(query): Query<HashMap<String, String>>,
     _headers: HeaderMap,
 ) -> ApiResult<Response> {

@@ -5,7 +5,7 @@
 #   BASE=http://127.0.0.1:7001 \
 #   EMAIL=admin@example.com PASSWORD=admin12345 \
 #   SERVER_TOKEN=... SUBSCRIBE_TOKEN=... \
-#   MACHINE_ID=1 MACHINE_TOKEN=... ./rust/scripts/smoke.sh
+#   MACHINE_ID=1 MACHINE_TOKEN=... METRICS_TOKEN=... ./rust/scripts/smoke.sh
 set -euo pipefail
 
 BASE="${BASE:-http://127.0.0.1:7001}"
@@ -15,8 +15,31 @@ SERVER_TOKEN="${SERVER_TOKEN:-}"
 SUBSCRIBE_TOKEN="${SUBSCRIBE_TOKEN:-}"
 MACHINE_ID="${MACHINE_ID:-0}"
 MACHINE_TOKEN="${MACHINE_TOKEN:-}"
+METRICS_TOKEN="${METRICS_TOKEN:-}"
 
 say() { printf '\n== %s\n' "$1"; }
+
+say "healthz"
+curl -fsS "$BASE/healthz" >/dev/null
+
+say "readyz"
+curl -fsS "$BASE/readyz" >/dev/null
+
+say "version"
+curl -fsS "$BASE/version" | python3 -c 'import sys,json; d=json.load(sys.stdin); assert "version" in d, "missing version field"; print(d["version"])'
+
+if [ -n "$METRICS_TOKEN" ]; then
+  say "metrics auth"
+  CODE=$(curl -sS -o /dev/null -w '%{http_code}' "$BASE/metrics")
+  if [ "$CODE" != "401" ]; then
+    echo "FAIL: /metrics without token expected 401, got $CODE" >&2
+    exit 1
+  fi
+  curl -fsS "$BASE/metrics" -H "Authorization: Bearer $METRICS_TOKEN" >/dev/null
+else
+  say "metrics auth skipped"
+  echo "METRICS_TOKEN not set, skipping /metrics auth checks"
+fi
 
 say "guest config"
 curl -fsS "$BASE/api/v1/guest/comm/config" | head -c 300; echo

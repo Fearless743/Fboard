@@ -46,7 +46,7 @@
 | Redis 必达 | 已完成 | `FBOARD_REQUIRE_REDIS=1` 时 Redis 未配置/不可达以非零码退出，不降级单机 | 无 Redis 时 `FBOARD_REQUIRE_REDIS=1 cargo run --manifest-path rust/Cargo.toml -- serve` 退出码非 0 |
 | 生产中间件 | 已完成 | 安全头 `Content-Security-Policy`/`X-Content-Type-Options: nosniff`/`Referrer-Policy`/`Permissions-Policy`/`X-Frame-Options: DENY`；gzip；30s 超时（`/ws` 豁免）；`CatchPanic` 转 500 信封；`x-request-id`；请求体上限 `FBOARD_BODY_LIMIT_BYTES`（默认 2MiB，下限 1024） | `curl -I localhost:7001/` 查响应头；超限请求返回 413；`rust/scripts/smoke.sh` 的 `version` 段 |
 | CORS 白名单 | 已完成 | `FBOARD_CORS_ORIGINS` 精确 Origin 逗号分隔；留空不发 `Access-Control-Allow-Origin`，`*` 被过滤 | `cors_origins_parsing_trims_and_drops_empties`（`config.rs`） |
-| 版本与指标端点 | 已完成 | `GET /version`（含 `version`/`git_sha`，构建注入 `FBOARD_GIT_SHA`）；`GET /metrics` 配置 `FBOARD_METRICS_TOKEN` 后需 `Authorization: Bearer <token>`，无/错 token 401 | `docker build --build-arg GIT_SHA=<sha>` 后 `curl localhost:7001/version`；`smoke.sh` 的 `version`/`metrics auth` 段 |
+| 版本与指标端点 | 已完成 | `GET /version`（含 `version`/`git_sha`；`git_sha` 为编译期 `option_env!("FBOARD_GIT_SHA")`，未注入时为 `unknown`，Dockerfile builder 阶段在 `cargo build` 前以 `ARG GIT_SHA`→`ENV FBOARD_GIT_SHA` 注入）；`GET /metrics` 配置 `FBOARD_METRICS_TOKEN` 后需 `Authorization: Bearer <token>` 或 `x-metrics-token: <token>`（两种头任一正确均可），无/错 token 401 | `docker build -f rust/Dockerfile --build-arg GIT_SHA=<sha> -t fboard-rs .` 后 `curl localhost:7001/version` 的 `git_sha` 等于 `<sha>`；`rust/scripts/smoke.sh` 的 `version` 段断言 `version`/`git_sha` 字段存在且设 `FBOARD_EXPECT_GIT_SHA=<sha>` 时另断言相等，`metrics auth` 段断言无 token 401 且 Bearer 可访问 |
 | 迁移 checksum 漂移检测 | 已完成 | `migrate up`（含自动迁移）前校验账本 `v2_rust_migrations.checksum`，不一致中止且不执行后续迁移；`migrate status` 输出 `DRIFT` | `checksum_status_detects_drift`（`migrate.rs`） |
 | 缓存原子化与容量 | 已完成 | `MemoryCache::increment` 原子；上限 100000 条，超限拒绝新增但允许更新已存在项，先清理过期 | `increment_concurrent_is_exact`、`increment_of_expired_entry_restarts_at_one`、`capacity_rejects_new_key_but_allows_updates`、`purge_expired_keeps_live_entries_and_frees_capacity`（`cache.rs`） |
 | token 最后使用节流 | 已完成 | `last_used_at` 每小时至多更新 1 次（`should_touch_last_used`） | `should_touch_last_used_boundaries`（`state.rs`） |
@@ -56,8 +56,8 @@
 | WS pong 超时与消息守卫 | 已完成 | ping 55s，130s 未收到 pong 断连（`WS_PONG_TIMEOUT`）；入站消息上限 1MiB（`WS_MAX_MESSAGE_BYTES`） | `peer_stale_boundary`（`ws.rs`） |
 | Redis 重连退避 | 已完成 | pub/sub 重连指数退避 1s 起、封顶 60s | `backoff_delay_attempt_zero_is_one_second`、`backoff_delay_monotonic_non_decreasing_and_capped`（`ws_redis.rs`） |
 | 调度 panic 隔离 | 已完成 | traffic 流量重置、remind 提醒邮件单轮以 `tokio::spawn` 执行，panic 只记日志并继续下一轮 | traffic 见 `traffic.rs` spawn 等待 `JoinHandle` 分支；remind 见 `spawned_panic_is_join_error_and_next_pass_runs`（`remind.rs`） |
-| 容器与 compose 生产化 | 已完成 | Dockerfile `--locked` 构建、`GIT_SHA`→`FBOARD_GIT_SHA` 与 OCI labels、非 root、healthcheck；compose 密钥 `${VAR:?}` 必填、Redis `requirepass`、`read_only`+tmpfs、`no-new-privileges` | `docker build -f rust/Dockerfile --build-arg GIT_SHA=<sha> -t fboard-rs .` 后 `curl localhost:7001/version` 的 `git_sha` 一致；缺密钥时 `docker compose config` 报错 |
-| CI 门禁 | 已完成 | `.github/workflows/rust.yml` 顺序门禁：`cargo fmt --check` → `cargo clippy -- -D warnings` → `cargo audit` → MariaDB 11 service 下 `cargo test`（`FBOARD_TEST_DATABASE_URL`）→ release build；镜像触发含 `rust-rewrite` 分支并注入 `GIT_SHA` | workflow 文件与本地同命令序列可复跑（`rust/README.md`「测试」节） |
+| 容器与 compose 生产化 | 已完成 | Dockerfile `--locked` 构建、builder 阶段编译前注入 `GIT_SHA`→`ENV FBOARD_GIT_SHA`（供 `/version` 的 `option_env!` 烘焙正确 `git_sha`，runtime 阶段亦注入同名 ENV 并写入 OCI labels）、非 root、healthcheck；compose 密钥 `${VAR:?}` 必填、Redis `requirepass`、`read_only`+tmpfs、`no-new-privileges` | `docker build -f rust/Dockerfile --build-arg GIT_SHA=<sha> -t fboard-rs .` 后 `curl localhost:7001/version` 的 `git_sha` 等于传入 `<sha>`，且 `rust/scripts/smoke.sh` 的 `version` 段在设 `FBOARD_EXPECT_GIT_SHA=<sha>` 时断言相等；缺密钥时 `docker compose config` 报错 |
+| CI 门禁 | 已完成 | `.github/workflows/rust.yml` 顺序门禁：`cargo fmt --check` → `cargo clippy -- -D warnings` → `cargo audit` → `cargo test` → release build；预置 MariaDB 11 service 与 `FBOARD_TEST_DATABASE_URL`，但当前测试代码未读取该变量、仅预留集成测试接入；镜像触发含 `rust-rewrite` 分支并注入 `GIT_SHA` | 以 `.github/workflows/rust.yml` 本身为准（门禁顺序与命令如左、本地同命令序列可复跑）；`rust/README.md`「测试」节仅列 `cargo test`/`cargo check`，不含 fmt/clippy/audit 门禁 |
 
 ### 既有能力状态（非未完成项）
 
@@ -121,7 +121,7 @@ curl -s -X POST 'localhost:7001/api/v2/server/push?token=<server_token>&node_id=
 
 ## 直接替换上线检查清单
 
-替换旧 Laravel 面板时按本节逐项打勾；操作细节（命令、反代、回滚）以 `rust/README.md`「生产替换上线手册」第 1–8 节为准，本节只作索引不重复长文；README 手册第 8 节「已知限制清单」与下节未做项一致。
+替换旧 Laravel 面板时按本节逐项打勾。本节与 `rust/README.md`「生产替换上线手册」第 1–8 节互补、主题不同、互见，不重复长文：本节覆盖上线当下逐项核对（备份与维护窗、密钥、迁移状态、反代、多实例、回滚点、冒烟、不轮换 token），README 手册覆盖各步操作细节（命令、两种数据库拓扑与启动路径、反代示例、回滚步骤）；README 手册第 8 节「已知限制清单」与下节「未做项」亦主题不同——前者覆盖无自动 DB 备份、Lua 宿主 API 边界、单实例内存缓存不跨实例共享、`migrate down` 删表风险，后者覆盖远程节点 TTL 指标、Lua SDK/示例、admin SPA 新增页回归、schema 列级差异校验，两处互见、不要混为同一清单。
 
 - [ ] 已备份旧库并验证可恢复（README 第 1 节）
 - [ ] 维护窗内停旧面板写入，在途支付回调落库后再切流（第 1 节）
@@ -130,7 +130,7 @@ curl -s -X POST 'localhost:7001/api/v2/server/push?token=<server_token>&node_id=
 - [ ] 反代已终止 TLS、`/ws` 透传 Upgrade、`/metrics` 不对公网开放（第 4 节）
 - [ ] 多实例已配 `REDIS_URL` 与 `FBOARD_REQUIRE_REDIS=1`；已知登录限流/邮箱验证码等内存缓存不跨实例共享的限制已接受或只跑单实例（第 5 节）
 - [ ] 旧镜像已留回滚标签 + DB 备份回滚点（第 6 节）
-- [ ] 冒烟通过：`GET /healthz`、`/readyz`、`/version`、`GET /metrics`（配置 `FBOARD_METRICS_TOKEN` 时带 Bearer），订阅与节点 handshake 正常（第 7 节、`rust/scripts/smoke.sh`）
+- [ ] 冒烟通过：`GET /healthz`、`/readyz`、`/version`、`GET /metrics`（配置 `FBOARD_METRICS_TOKEN` 时带 `Authorization: Bearer <token>` 或 `x-metrics-token: <token>`），订阅与节点 handshake 正常（第 7 节、`rust/scripts/smoke.sh`）
 - [ ] 未轮换 token：Sanctum 兼容 `sha256(plain)`、节点/机器 token 沿用旧值，旧客户端无需改配置（第 1 节）
 
 ## 下一步建议（未做项）
@@ -139,5 +139,5 @@ curl -s -X POST 'localhost:7001/api/v2/server/push?token=<server_token>&node_id=
 
 1. 远程节点 TTL 监控指标——未做：本轮未扩展 `/metrics` 指标面，仍只有进程/WS/Redis 基础指标。
 2. Lua 插件 SDK/示例与更多订阅输出、加密兼容性测试——未做：不在本次生产基线任务范围。
-3. admin SPA 新增页面与写操作回归——未做：既有 21 页基础回归已记录，新增页面仍需人工 Playwright 覆盖（Lua 上传/启用流程已补单测，见上表）。
+3. admin SPA 新增页面与写操作回归——未做：既有 21 页基础回归已记录，新增页面仍需人工 Playwright 覆盖（Lua 上传/解压已补单测，启用流程未补，见上表上传解压上限行）。
 4. schema 列级差异校验——未做：当前仅账本 checksum 漂移检测，列级差异不自动调和，上线前须在备份库先跑 `migrate status` 与冒烟（README 第 3 节）。

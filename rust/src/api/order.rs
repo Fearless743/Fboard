@@ -558,9 +558,8 @@ pub async fn checkout(
             }
         });
     let notify_url = format!(
-        "{}/api/v1/guest/payment/notify/{}/{}",
+        "{}/api/v1/guest/payment/notify/{}",
         notify_base.trim_end_matches('/'),
-        payment.payment,
         payment.uuid
     );
     let return_url = format!(

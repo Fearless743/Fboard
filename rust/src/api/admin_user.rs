@@ -975,6 +975,19 @@ pub async fn order_bulk_commission(
 // Payments
 // ---------------------------------------------------------------------------
 
+fn payment_notify_url(app_url: &str, payment: &PaymentRow) -> String {
+    let base = payment
+        .notify_domain
+        .clone()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| app_url.to_string());
+    format!(
+        "{}/api/v1/guest/payment/notify/{}",
+        base.trim_end_matches('/'),
+        payment.uuid
+    )
+}
+
 pub async fn payments_fetch(
     State(state): State<SharedState>,
     AdminUser(_admin): AdminUser,
@@ -992,11 +1005,19 @@ pub async fn payments_fetch(
     .bind((current - 1) * page_size)
     .fetch_all(&state.db)
     .await?;
+    let settings = state.settings().await;
+    let app_url = if settings.str("app_url", "").is_empty() {
+        state.cfg.app_url.clone()
+    } else {
+        settings.str("app_url", "")
+    };
     let data: Vec<Value> = rows
         .into_iter()
         .map(|p| {
+            let notify_url = payment_notify_url(&app_url, &p);
             json!({
                 "id": p.id, "uuid": p.uuid, "payment": p.payment, "name": p.name,
+                "notify_url": notify_url,
                 "icon": p.icon, "config": p.config_value(), "notify_domain": p.notify_domain,
                 "handling_fee_fixed": p.handling_fee_fixed,
                 "handling_fee_percent": p.handling_fee_percent.as_ref().and_then(|v| v.to_string().parse::<f64>().ok()),
@@ -1150,6 +1171,34 @@ pub async fn payment_show(
         "handling_fee_percent": p.handling_fee_percent.as_ref().and_then(|v| v.to_string().parse::<f64>().ok()),
         "enable": p.enable != 0, "sort": p.sort,
     })))
+}
+
+pub async fn payment_reset_uuid(
+    State(state): State<SharedState>,
+    AdminUser(_admin): AdminUser,
+    Json(body): Json<Value>,
+) -> ApiResult<Response> {
+    let id = body.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+    let row: Option<PaymentRow> = sqlx::query_as("SELECT * FROM v2_payment WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await?;
+    let mut p = row.ok_or_else(|| ApiError::not_found("支付方式不存在"))?;
+    p.uuid = util::guid();
+    sqlx::query("UPDATE v2_payment SET uuid = ?, updated_at = ? WHERE id = ?")
+        .bind(&p.uuid)
+        .bind(util::now())
+        .bind(id)
+        .execute(&state.db)
+        .await?;
+    let settings = state.settings().await;
+    let app_url = if settings.str("app_url", "").is_empty() {
+        state.cfg.app_url.clone()
+    } else {
+        settings.str("app_url", "")
+    };
+    let notify_url = payment_notify_url(&app_url, &p);
+    Ok(ok(json!({"uuid": p.uuid, "notify_url": notify_url})))
 }
 
 pub async fn payment_sort(

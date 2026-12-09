@@ -61,7 +61,7 @@ pub fn build(state: SharedState) -> Router {
         .route("/api/v1/guest/plan/fetch", get(guest::plans))
         .route("/api/v1/guest/comm/config", get(guest::comm_config))
         .route(
-            "/api/v1/guest/payment/notify/{method}/{uuid}",
+            "/api/v1/guest/payment/notify/{uuid}",
             any(guest::payment_notify),
         )
         .route(
@@ -542,6 +542,7 @@ fn admin_router() -> Router<SharedState> {
         .route("/payment/copy", post(admin_user::payment_copy))
         .route("/payment/show", post(admin_user::payment_show))
         .route("/payment/sort", post(admin_user::payment_sort))
+        .route("/payment/resetUuid", post(admin_user::payment_reset_uuid))
         // system
         .route("/system/getSystemStatus", get(admin_content::system_status))
         .route(

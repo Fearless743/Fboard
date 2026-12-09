@@ -168,11 +168,12 @@ pub async fn comm_config(State(state): State<SharedState>) -> ApiResult<Response
     Ok(ok(if filtered.is_object() { filtered } else { data }))
 }
 
-/// Payment gateway callback. Signature verification happens in the native
-/// payment plugin (with the built-in ePay verifier as a fallback).
+/// Payment gateway callback. The URL carries only the payment uuid; the
+/// gateway is resolved from that row. Signature verification happens in the
+/// native payment plugin (with the built-in ePay verifier as a fallback).
 pub async fn payment_notify(
     State(state): State<SharedState>,
-    Path((method, uuid)): Path<(String, String)>,
+    Path(uuid): Path<String>,
     Query(query): Query<HashMap<String, String>>,
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
@@ -218,10 +219,6 @@ pub async fn payment_notify(
     if payment.enable == 0 {
         return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "gate is not enable"));
     }
-    if !payment.payment.eq_ignore_ascii_case(&method) {
-        return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "payment mismatch"));
-    }
-
     let config = payment.config_value();
     let settings = state.settings().await;
     let app_url = if settings.str("app_url", "").is_empty() {

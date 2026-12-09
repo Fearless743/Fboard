@@ -229,7 +229,15 @@ pub fn build(state: SharedState) -> Router {
         .route("/images/{*path}", get(public_image))
         .route("/locales/{*path}", get(admin_locale))
         .route("/plugins/{code}/{*path}", get(plugin_static))
-        .fallback(spa_index)
+        .fallback(spa_index);
+
+    // /assets/admin 静态资源必须在层栈之前注册：Router::layer 只作用于已注册路由，
+    // 否则 ServeDir 会绕过超时/限额/压缩/安全头/CORS/x-request-id 等中间件。
+    if state.cfg.admin_dist.exists() {
+        app = app.nest_service("/assets/admin", ServeDir::new(&state.cfg.admin_dist));
+    }
+
+    app = app
         // TimeoutLayer 只覆盖当前已注册路由；/ws 在其后 merge，故豁免 30s 超时
         //（WebSocket 为长连接，整体超时会中断握手后的长连接）。
         .layer(TimeoutLayer::with_status_code(
@@ -290,16 +298,9 @@ pub fn build(state: SharedState) -> Router {
         }
     }
 
-    let mut app = app
-        .layer(PropagateRequestIdLayer::x_request_id())
+    app.layer(PropagateRequestIdLayer::x_request_id())
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
-        .with_state(state.clone());
-
-    // Serve built admin assets under /assets/admin as well.
-    if state.cfg.admin_dist.exists() {
-        app = app.nest_service("/assets/admin", ServeDir::new(&state.cfg.admin_dist));
-    }
-    app
+        .with_state(state.clone())
 }
 
 fn admin_router() -> Router<SharedState> {
@@ -899,7 +900,14 @@ async fn version() -> axum::Json<serde_json::Value> {
     }))
 }
 
-fn handle_panic(_err: Box<dyn std::any::Any + Send + 'static>) -> Response {
+fn handle_panic(err: Box<dyn std::any::Any + Send + 'static>) -> Response {
+    if let Some(msg) = err.downcast_ref::<String>() {
+        tracing::error!(panic = %msg, "request handler panicked");
+    } else if let Some(msg) = err.downcast_ref::<&str>() {
+        tracing::error!(panic = %msg, "request handler panicked");
+    } else {
+        tracing::error!(panic = ?err, "request handler panicked");
+    }
     (
         StatusCode::INTERNAL_SERVER_ERROR,
         axum::Json(json!({
@@ -944,24 +952,21 @@ fn classify_machines(last_seen: &[Option<i64>], now_ts: i64) -> (i64, i64) {
 }
 
 async fn metrics(State(state): State<SharedState>, headers: HeaderMap) -> Response {
-    match &state.cfg.metrics_token {
-        Some(token) => {
-            let bearer_ok = headers
-                .get(axum::http::header::AUTHORIZATION)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.strip_prefix("Bearer "))
-                .is_some_and(|candidate| candidate == token);
-            let header_ok = headers
-                .get("x-metrics-token")
-                .and_then(|value| value.to_str().ok())
-                .is_some_and(|candidate| candidate == token);
-            if !bearer_ok && !header_ok {
-                return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
-            }
+    // 警告：未配置 metrics_token 时 /metrics 无鉴权公开暴露，生产环境应配置 token
+    // 并仅通过内网/反向代理限制访问。
+    if let Some(token) = &state.cfg.metrics_token {
+        let bearer_ok = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .is_some_and(|candidate| candidate == token);
+        let header_ok = headers
+            .get("x-metrics-token")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|candidate| candidate == token);
+        if !bearer_ok && !header_ok {
+            return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
         }
-        // 警告：未配置 metrics_token 时 /metrics 无鉴权公开暴露，生产环境应配置 token
-        // 并仅通过内网/反向代理限制访问。
-        None => {}
     }
     let users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM v2_user")
         .fetch_one(&state.db)
@@ -1033,6 +1038,14 @@ mod tests {
     #[test]
     fn machine_never_seen_is_stale() {
         assert!(!is_machine_recent(None, NOW));
+    }
+
+    #[test]
+    fn machine_extreme_timestamps_do_not_overflow() {
+        assert!(!is_machine_recent(Some(i64::MIN), 0));
+        assert!(is_machine_recent(Some(i64::MAX), 0));
+        assert!(!is_machine_recent(Some(i64::MIN), i64::MAX));
+        assert!(is_machine_recent(Some(i64::MAX), i64::MIN));
     }
 
     #[test]

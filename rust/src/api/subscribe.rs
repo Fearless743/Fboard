@@ -4,9 +4,8 @@ use sha2::Sha256;
 use std::collections::HashMap;
 
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use serde_json::{json, Map, Value};
 
 use crate::error::{ApiError, ApiResult};
@@ -15,6 +14,8 @@ use crate::plugin::PluginContext;
 use crate::response::ok;
 use crate::state::{require_client_user, SharedState};
 use crate::util;
+
+const TEXT_PLAIN_UTF8: HeaderValue = HeaderValue::from_static("text/plain; charset=utf-8");
 
 const VALID_TYPES: &[&str] = &[
     "shadowsocks",
@@ -42,13 +43,13 @@ pub async fn build_servers(state: &SharedState, user: &UserRow) -> ApiResult<Vec
     .fetch_all(&state.db)
     .await?;
 
-    let mut by_id: HashMap<u64, ServerRow> = rows.iter().cloned().map(|s| (s.id, s)).collect();
+    let by_id: HashMap<u64, ServerRow> = rows.iter().cloned().map(|s| (s.id, s)).collect();
     let now = util::now();
     let mut out = Vec::new();
 
     for row in rows {
         if let Some(group_id) = user.group_id {
-            if !row.group_ids().iter().any(|g| *g == group_id) {
+            if !row.group_ids().contains(&group_id) {
                 continue;
             }
         } else if !row.group_ids().is_empty() {
@@ -84,19 +85,19 @@ pub async fn build_servers(state: &SharedState, user: &UserRow) -> ApiResult<Vec
         let mut port = effective.port.clone();
         let mut ports: Option<String> = None;
         if port.contains('-') {
-            let parts: Vec<i64> = port
-                .split('-')
-                .filter_map(|p| p.parse().ok())
-                .collect();
+            let parts: Vec<i64> = port.split('-').filter_map(|p| p.parse().ok()).collect();
             if parts.len() == 2 && parts[1] >= parts[0] {
-                let chosen =
-                    parts[0] + (rand::random::<u64>() % ((parts[1] - parts[0] + 1) as u64)) as i64;
+                let chosen = parts[0].saturating_add(
+                    (rand::random::<u64>()
+                        % (parts[1].saturating_sub(parts[0]).saturating_add(1) as u64))
+                        as i64,
+                );
                 ports = Some(port.clone());
                 port = chosen.to_string();
             }
         }
 
-        let password = server_password(&effective, user);
+        let password = server_password_result(&effective, user)?;
         let mut settings = effective.settings();
         normalize_reality(&mut settings);
 
@@ -126,10 +127,7 @@ pub async fn build_servers(state: &SharedState, user: &UserRow) -> ApiResult<Vec
         item.insert("enabled".into(), json!(effective.enabled.unwrap_or(1) != 0));
         item.insert("show".into(), json!(effective.show != 0));
         item.insert("is_online".into(), json!(1));
-        item.insert(
-            "available_status".into(),
-            json!(2),
-        );
+        item.insert("available_status".into(), json!(2));
         item.insert("last_check_at".into(), json!(now));
         item.insert("last_push_at".into(), json!(now));
         item.insert("online".into(), json!(0));
@@ -143,7 +141,10 @@ fn normalize_reality(settings: &mut Value) {
     let Some(obj) = settings.as_object_mut() else {
         return;
     };
-    let Some(reality) = obj.get_mut("reality_settings").and_then(|v| v.as_object_mut()) else {
+    let Some(reality) = obj
+        .get_mut("reality_settings")
+        .and_then(|v| v.as_object_mut())
+    else {
         return;
     };
     for field in ["public_key", "private_key"] {
@@ -167,10 +168,22 @@ fn normalize_reality_key(key: &str) -> String {
 }
 
 pub fn server_password(server: &ServerRow, user: &UserRow) -> String {
+    // Keep the String signature for callers outside this file (api/server.rs);
+    // the request path in this file uses server_password_result with `?`.
+    server_password_result(server, user).unwrap_or_else(|err| {
+        tracing::error!(error = %err, "server_password failed");
+        user.uuid.clone()
+    })
+}
+
+fn server_password_result(server: &ServerRow, user: &UserRow) -> ApiResult<String> {
     let settings = server.settings();
     match server.r#type.as_str() {
         "shadowsocks" => {
-            let cipher = settings.get("cipher").and_then(|v| v.as_str()).unwrap_or("");
+            let cipher = settings
+                .get("cipher")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let size = match cipher {
                 "2022-blake3-aes-128-gcm" => Some(16),
                 "2022-blake3-aes-256-gcm" | "2022-blake3-chacha20-poly1305" => Some(32),
@@ -181,24 +194,24 @@ pub fn server_password(server: &ServerRow, user: &UserRow) -> String {
                     let server_key = server_key_with_len(server.created_ts(), size);
                     let user_key = base64::engine::general_purpose::STANDARD
                         .encode(&user.uuid.as_bytes()[..user.uuid.len().min(size)]);
-                    format!("{server_key}:{user_key}")
+                    Ok(format!("{server_key}:{user_key}"))
                 }
-                None => user.uuid.clone(),
+                None => Ok(user.uuid.clone()),
             }
         }
-        "masque" => user
+        "masque" => Ok(user
             .usque_device_public
             .clone()
             .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| user.uuid.clone()),
+            .unwrap_or_else(|| user.uuid.clone())),
         "snell" => {
             let psk = settings.get("psk").and_then(|v| v.as_str()).unwrap_or("");
             let mut mac = Hmac::<Sha256>::new_from_slice(psk.as_bytes())
-                .expect("HMAC accepts keys of any length");
+                .map_err(|_| ApiError::server("HMAC 初始化失败"))?;
             mac.update(user.uuid.as_bytes());
-            hex::encode(&mac.finalize().into_bytes()[..16])
+            Ok(hex::encode(&mac.finalize().into_bytes()[..16]))
         }
-        _ => user.uuid.clone(),
+        _ => Ok(user.uuid.clone()),
     }
 }
 
@@ -231,11 +244,7 @@ fn parse_requested_types(types: Option<&str>) -> Vec<String> {
     }
 }
 
-fn filter_servers(
-    servers: Vec<Value>,
-    allowed: &[String],
-    keywords: &[String],
-) -> Vec<Value> {
+fn filter_servers(servers: Vec<Value>, allowed: &[String], keywords: &[String]) -> Vec<Value> {
     servers
         .into_iter()
         .filter(|server| {
@@ -260,9 +269,9 @@ fn filter_servers(
                         .collect()
                 })
                 .unwrap_or_default();
-            keywords.iter().any(|kw| {
-                name.contains(kw) || tags.iter().any(|tag| tag.contains(kw))
-            })
+            keywords
+                .iter()
+                .any(|kw| name.contains(kw) || tags.iter().any(|tag| tag.contains(kw)))
         })
         .collect()
 }
@@ -324,24 +333,26 @@ async fn subscribe_response(
                     .unwrap_or_else(|| "长期有效".into())
             })
             .unwrap_or_else(|| "长期有效".into());
-        let base = servers[0].clone();
-        for name in [
-            format!("剩余流量：{remaining}"),
-            format!("套餐到期：{expired}"),
-        ] {
-            let mut info = base.clone();
+        if let Some(base) = servers.first().cloned() {
+            for name in [
+                format!("剩余流量：{remaining}"),
+                format!("套餐到期：{expired}"),
+            ] {
+                let mut info = base.clone();
+                if let Some(obj) = info.as_object_mut() {
+                    obj.insert("name".into(), json!(name));
+                }
+                servers.insert(0, info);
+            }
+        }
+    }
+    if rejected > 0 {
+        if let Some(mut info) = servers.first().cloned() {
             if let Some(obj) = info.as_object_mut() {
-                obj.insert("name".into(), json!(name));
+                obj.insert("name".into(), json!(format!("过滤掉{rejected}条线路")));
             }
             servers.insert(0, info);
         }
-    }
-    if rejected > 0 && !servers.is_empty() {
-        let mut info = servers[0].clone();
-        if let Some(obj) = info.as_object_mut() {
-            obj.insert("name".into(), json!(format!("过滤掉{rejected}条线路")));
-        }
-        servers.insert(0, info);
     }
 
     let flag = query
@@ -390,27 +401,23 @@ async fn subscribe_response(
                 .and_then(|v| v.as_str())
                 .unwrap_or("text/plain; charset=utf-8");
             let mut response = (StatusCode::OK, body.to_string()).into_response();
-            response.headers_mut().insert(
-                axum::http::header::CONTENT_TYPE,
-                content_type.parse().unwrap(),
-            );
+            let header_value =
+                HeaderValue::try_from(content_type).unwrap_or_else(|_| TEXT_PLAIN_UTF8.clone());
+            response
+                .headers_mut()
+                .insert(axum::http::header::CONTENT_TYPE, header_value);
             attach_subscription_headers(&mut response, user, state);
             return Ok(response);
         }
     }
 
     // Built-in fallback: general (base64) URI list.
-    let links = servers
-        .iter()
-        .map(build_link)
-        .collect::<Vec<_>>()
-        .join("");
+    let links = servers.iter().map(build_link).collect::<Vec<_>>().join("");
     let body = base64::engine::general_purpose::STANDARD.encode(links.as_bytes());
     let mut response = (StatusCode::OK, body).into_response();
-    response.headers_mut().insert(
-        axum::http::header::CONTENT_TYPE,
-        "text/plain; charset=utf-8".parse().unwrap(),
-    );
+    response
+        .headers_mut()
+        .insert(axum::http::header::CONTENT_TYPE, TEXT_PLAIN_UTF8.clone());
     attach_subscription_headers(&mut response, user, state);
     Ok(response)
 }
@@ -449,24 +456,58 @@ async fn load_templates(state: &SharedState) -> Value {
     // Match the Laravel migration: bundled defaults are used until an admin
     // saves a custom template.
     let defaults = [
-        ("clash", include_str!("../../../resources/rules/default.clash.yaml")),
-        ("clashmeta", include_str!("../../../resources/rules/default.clash.yaml")),
-        ("stash", include_str!("../../../resources/rules/default.clash.yaml")),
-        ("singbox", include_str!("../../../resources/rules/default.sing-box.json")),
-        ("surge", include_str!("../../../resources/rules/default.surge.conf")),
-        ("surfboard", include_str!("../../../resources/rules/default.surfboard.conf")),
+        (
+            "clash",
+            include_str!("../../../resources/rules/default.clash.yaml"),
+        ),
+        (
+            "clashmeta",
+            include_str!("../../../resources/rules/default.clash.yaml"),
+        ),
+        (
+            "stash",
+            include_str!("../../../resources/rules/default.clash.yaml"),
+        ),
+        (
+            "singbox",
+            include_str!("../../../resources/rules/default.sing-box.json"),
+        ),
+        (
+            "surge",
+            include_str!("../../../resources/rules/default.surge.conf"),
+        ),
+        (
+            "surfboard",
+            include_str!("../../../resources/rules/default.surfboard.conf"),
+        ),
     ];
     for (name, content) in defaults {
-        map.entry(name.to_string()).or_insert_with(|| json!(content));
+        map.entry(name.to_string())
+            .or_insert_with(|| json!(content));
     }
     Value::Object(map)
 }
 
 fn client_info(flag: &str) -> Value {
     let known = [
-        "clashmeta", "clash", "singbox", "sing-box", "loon", "quantumultx", "shadowrocket",
-        "stash", "surfboard", "surge", "v2rayn", "v2rayng", "passwall", "ssrplus", "sagernet",
-        "inhive", "general", "shadowsocks",
+        "clashmeta",
+        "clash",
+        "singbox",
+        "sing-box",
+        "loon",
+        "quantumultx",
+        "shadowrocket",
+        "stash",
+        "surfboard",
+        "surge",
+        "v2rayn",
+        "v2rayng",
+        "passwall",
+        "ssrplus",
+        "sagernet",
+        "inhive",
+        "general",
+        "shadowsocks",
     ];
     let mut name = "";
     for candidate in known.iter().rev() {
@@ -500,7 +541,11 @@ pub(crate) fn build_link(server: &Value) -> String {
     let host = server.get("host").and_then(|v| v.as_str()).unwrap_or("");
     let port = server
         .get("port")
-        .map(|v| v.as_str().map(|s| s.to_string()).unwrap_or_else(|| v.to_string()))
+        .map(|v| {
+            v.as_str()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| v.to_string())
+        })
         .unwrap_or_else(|| "0".into());
     let password = server
         .get("password")
@@ -516,7 +561,10 @@ pub(crate) fn build_link(server: &Value) -> String {
 
     match ty {
         "shadowsocks" => {
-            let cipher = settings.get("cipher").and_then(|v| v.as_str()).unwrap_or("aes-256-gcm");
+            let cipher = settings
+                .get("cipher")
+                .and_then(|v| v.as_str())
+                .unwrap_or("aes-256-gcm");
             let userinfo = base64::engine::general_purpose::URL_SAFE_NO_PAD
                 .encode(format!("{cipher}:{password}").as_bytes());
             let mut link = format!("ss://{userinfo}@{addr}:{port}");
@@ -731,7 +779,10 @@ pub(crate) fn build_link(server: &Value) -> String {
             format!("trojan://{password}@{addr}:{port}?{query}#{encoded_name}\r\n")
         }
         "hysteria" => {
-            let version = settings.get("version").and_then(|v| v.as_i64()).unwrap_or(2);
+            let version = settings
+                .get("version")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(2);
             let mut params: Vec<(String, String)> = Vec::new();
             if let Some(sni) = settings
                 .pointer("/tls/server_name")
@@ -794,17 +845,30 @@ pub(crate) fn build_link(server: &Value) -> String {
             )
         }
         "snell" => {
-            let version = settings.get("version").and_then(|v| v.as_i64()).unwrap_or(5);
+            let version = settings
+                .get("version")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(5);
             let psk = settings.get("psk").and_then(|v| v.as_str()).unwrap_or("");
-            let userinfo = format!("{}:{}", urlencoding::encode(psk), urlencoding::encode(&password));
+            let userinfo = format!(
+                "{}:{}",
+                urlencoding::encode(psk),
+                urlencoding::encode(&password)
+            );
             let mut params: Vec<(String, String)> = vec![("version".into(), version.to_string())];
             if version == 5 {
-                let obfs = settings.get("obfs").and_then(|v| v.as_str()).unwrap_or("none");
+                let obfs = settings
+                    .get("obfs")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("none");
                 if obfs != "none" && !obfs.is_empty() {
                     params.push(("obfs".into(), obfs.into()));
                 }
             } else {
-                let mode = settings.get("v6_mode").and_then(|v| v.as_str()).unwrap_or("default");
+                let mode = settings
+                    .get("v6_mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("default");
                 if mode != "default" && !mode.is_empty() {
                     params.push(("mode".into(), mode.into()));
                 }
@@ -839,20 +903,6 @@ pub async fn app_config(State(state): State<SharedState>) -> ApiResult<Response>
         "logo": s.str("logo", ""),
         "version": env!("CARGO_PKG_VERSION"),
     })))
-}
-
-pub async fn app_version() -> ApiResult<Response> {
-    Ok(Json(json!({
-        "status": "success",
-        "message": "操作成功",
-        "data": {
-            "version": env!("CARGO_PKG_VERSION"),
-            "channel": "rust"
-        },
-        "error": null
-    }))
-    .into_response())
-        .map_err(|e: ApiError| e)
 }
 
 pub async fn subscribe_url(state: &SharedState, user: &UserRow) -> String {

@@ -10,6 +10,7 @@ use App\Services\NodeSyncService;
 use App\Services\Plugin\HookManager;
 use App\Services\ProtocolDefinitionRegistry;
 use App\Services\TelegramService;
+use App\Support\Setting;
 use App\Utils\Dict;
 use App\Utils\Helper;
 use Illuminate\Http\Request;
@@ -230,10 +231,11 @@ class ConfigController extends Controller
                 'default_remind_traffic' => (bool) admin_setting('default_remind_traffic', 1),
                 'subscribe_path' => admin_setting('subscribe_path', 's'),
                 'deposit_enable' => (bool) admin_setting('deposit_enable', 1),
+                // 单位为分；无效配置原样下发便于后台识别修正（充值创建侧对无效配置 fail-closed）
                 'deposit_min_amount' => (int) admin_setting('deposit_min_amount', 100),
                 'deposit_max_amount' => (int) admin_setting('deposit_max_amount', 999999900),
                 'deposit_commission_enable' => (bool) admin_setting('deposit_commission_enable', 1),
-                'deposit_bonus' => admin_setting('deposit_bonus', admin_setting('deposit_bounus', [])),
+                'deposit_bonus' => $this->resolveDepositBonus(),
             ],
             'server' => [
                 'server_token' => admin_setting('server_token'),
@@ -303,6 +305,22 @@ class ConfigController extends Controller
     }
 
     /**
+     * 充值赠送阶梯：与 OrderService::calculateDepositBonus 的回退口径一致
+     * （deposit_bonus 非非空数组时才回退旧拼写 deposit_bounus），
+     * 避免后台显示值与实际到账赠送不一致。
+     *
+     * @return array<int, mixed>
+     */
+    private function resolveDepositBonus(): array
+    {
+        $tiers = admin_setting('deposit_bonus', []);
+        if (!is_array($tiers) || $tiers === []) {
+            $tiers = admin_setting('deposit_bounus', []);
+        }
+        return is_array($tiers) ? array_values($tiers) : [];
+    }
+
+    /**
      * @return array<string, string>
      */
     private function getAllSubscribeTemplateFields(): array
@@ -326,6 +344,24 @@ class ConfigController extends Controller
     public function save(ConfigSave $request)
     {
         $data = $request->validated();
+
+        if (array_key_exists('deposit_bonus', $data)) {
+            $data['deposit_bonus'] ??= [];
+        }
+
+        // 单位为分；FormRequest 校验外再做二次校验（缺省一侧取已存配置），
+        // 与充值创建侧口径一致：min<1 或 max<min 视为无效配置并拒绝保存。
+        if (array_key_exists('deposit_min_amount', $data) || array_key_exists('deposit_max_amount', $data)) {
+            $depositMin = array_key_exists('deposit_min_amount', $data)
+                ? (int) $data['deposit_min_amount']
+                : (int) admin_setting('deposit_min_amount', 100);
+            $depositMax = array_key_exists('deposit_max_amount', $data)
+                ? (int) $data['deposit_max_amount']
+                : (int) admin_setting('deposit_max_amount', 999999900);
+            if ($depositMin < 1 || $depositMax < $depositMin) {
+                return $this->fail([422, '最低充值金额不能大于最高充值金额']);
+            }
+        }
 
         HookManager::call('admin.config.save.before', [
             'data' => $data,
@@ -361,6 +397,12 @@ class ConfigController extends Controller
                 }
             }
             admin_setting([$k => $v]);
+        }
+
+        // deposit_bonus 已落库（含空数组=清空阶梯）：删除旧拼写键，
+        // 否则 OrderService 在 deposit_bonus 为空时回退旧键，已清空的赠送会复活。
+        if (array_key_exists('deposit_bonus', $data)) {
+            app(Setting::class)->remove('deposit_bounus');
         }
 
         // 指纹列表变更后重置协议定义缓存，下一次请求重新注入 options

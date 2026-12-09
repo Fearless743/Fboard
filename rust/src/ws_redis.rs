@@ -37,10 +37,6 @@ impl RedisBridge {
         }))
     }
 
-    pub fn instance_id(&self) -> &str {
-        &self.instance_id
-    }
-
     /// Acquire a short-lived distributed lock. Returns a token that must be
     /// passed to `unlock`. `None` means another instance owns the lock.
     pub async fn try_lock(&self, key: &str, ttl_seconds: u64) -> Option<String> {

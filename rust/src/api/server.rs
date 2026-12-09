@@ -119,15 +119,18 @@ async fn authenticate(
 }
 
 pub(crate) async fn touch_node(state: &SharedState, node: &ServerRow) {
-    state.cache.put(
-        &format!(
-            "SERVER_{}_LAST_CHECK_AT_{}",
-            node.r#type.to_uppercase(),
-            node.id
-        ),
-        &util::now().to_string(),
-        3600,
-    ).await;
+    state
+        .cache
+        .put(
+            &format!(
+                "SERVER_{}_LAST_CHECK_AT_{}",
+                node.r#type.to_uppercase(),
+                node.id
+            ),
+            &util::now().to_string(),
+            3600,
+        )
+        .await;
 }
 
 pub async fn handshake(
@@ -204,11 +207,14 @@ pub(crate) async fn apply_report(
     }
     if let Some(metrics) = body_json.get("metrics") {
         if !metrics.is_null() {
-            state.cache.put(
-                &format!("SERVER_{}_METRICS_{}", node.r#type.to_uppercase(), node.id),
-                &metrics.to_string(),
-                3600,
-            ).await;
+            state
+                .cache
+                .put(
+                    &format!("SERVER_{}_METRICS_{}", node.r#type.to_uppercase(), node.id),
+                    &metrics.to_string(),
+                    3600,
+                )
+                .await;
         }
     }
     Ok(())
@@ -504,16 +510,22 @@ pub(crate) async fn process_traffic(
         return Ok(());
     }
 
-    state.cache.put(
-        &keys::server_online_user(&node.r#type, node.id),
-        &entries.len().to_string(),
-        3600,
-    ).await;
-    state.cache.put(
-        &keys::server_last_push(&node.r#type, node.id),
-        &util::now().to_string(),
-        3600,
-    ).await;
+    state
+        .cache
+        .put(
+            &keys::server_online_user(&node.r#type, node.id),
+            &entries.len().to_string(),
+            3600,
+        )
+        .await;
+    state
+        .cache
+        .put(
+            &keys::server_last_push(&node.r#type, node.id),
+            &util::now().to_string(),
+            3600,
+        )
+        .await;
 
     let rate = node.current_rate();
     let rate = if rate > 0.0 { rate } else { 1.0 };
@@ -649,11 +661,14 @@ pub(crate) async fn process_online(
         .map(|o| o.len() as i64)
         .or_else(|| online.as_array().map(|a| a.len() as i64))
         .unwrap_or(0);
-    state.cache.put(
-        &keys::server_online_user(&node.r#type, node.id),
-        &count.to_string(),
-        3600,
-    ).await;
+    state
+        .cache
+        .put(
+            &keys::server_online_user(&node.r#type, node.id),
+            &count.to_string(),
+            3600,
+        )
+        .await;
     Ok(())
 }
 
@@ -662,11 +677,14 @@ pub(crate) async fn process_status(
     node: &ServerRow,
     status: &Value,
 ) -> ApiResult<()> {
-    state.cache.put(
-        &keys::server_load_status(&node.r#type, node.id),
-        &status.to_string(),
-        3600,
-    ).await;
+    state
+        .cache
+        .put(
+            &keys::server_load_status(&node.r#type, node.id),
+            &status.to_string(),
+            3600,
+        )
+        .await;
     Ok(())
 }
 

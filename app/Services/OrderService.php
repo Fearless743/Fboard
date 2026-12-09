@@ -147,6 +147,10 @@ class OrderService
 
             // 以锁后行数据判定，避免锁前快照与落库不一致
             if (self::isDepositOrder($order)) {
+                // 本金必须为正：防畸形单（total=0 且 surplus>0）经免费 checkout 只凭赠送入账
+                if ((int) $order->total_amount <= 0) {
+                    throw new \RuntimeException('充值金额无效');
+                }
                 // surplus_amount 在创建时冻结赠送金额；缺失时回退现算（兼容历史单）
                 $bonus = $order->surplus_amount !== null
                     ? max(0, (int) $order->surplus_amount)

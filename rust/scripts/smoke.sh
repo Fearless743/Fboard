@@ -26,7 +26,7 @@ say "readyz"
 curl -fsS "$BASE/readyz" >/dev/null
 
 say "version"
-curl -fsS "$BASE/version" | python3 -c 'import sys,json; d=json.load(sys.stdin); assert "version" in d, "missing version field"; print(d["version"])'
+curl -fsS "$BASE/version" | FBOARD_EXPECT_GIT_SHA="${FBOARD_EXPECT_GIT_SHA:-}" python3 -c 'import sys,os,json; d=json.load(sys.stdin); assert "version" in d, "missing version field"; assert "git_sha" in d, "missing git_sha field"; exp=os.environ.get("FBOARD_EXPECT_GIT_SHA",""); assert not exp or d["git_sha"]==exp, "git_sha mismatch: got %r want %r" % (d["git_sha"], exp); print(d["version"])'
 
 if [ -n "$METRICS_TOKEN" ]; then
   say "metrics auth"

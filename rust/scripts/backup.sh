@@ -95,8 +95,8 @@ do_backup() {
         printf "[dry-run] MYSQL_PWD='***' %q --single-transaction --routines --triggers -h %q -P %q -u %q %q | gzip > %q\n" \
             "$dump_bin" "$DB_HOST" "$DB_PORT" "$DB_USERNAME" "$DB_DATABASE" "$out"
         printf '[dry-run] (cd %q && sha256sum %q > %q)\n' "$BACKUP_DIR" "$(basename -- "$out")" "$(basename -- "$out").sha256"
-        printf '[dry-run] find %q -maxdepth 1 -type f \\( -name %q -o -name %q \\) -mmin +%s -delete\n' \
-            "$BACKUP_DIR" 'fboard-backup-*.sql.gz' 'fboard-backup-*.sql.gz.sha256' "$retain_min"
+        printf '[dry-run] find %q -maxdepth 1 -type f \\( -name %q -o -name %q \\) ! -name %q ! -name %q -mmin +%s -delete\n' \
+            "$BACKUP_DIR" 'fboard-backup-*.sql.gz' 'fboard-backup-*.sql.gz.sha256' "$(basename -- "$out")" "$(basename -- "$out").sha256" "$retain_min"
         return 0
     fi
 
@@ -114,9 +114,11 @@ do_backup() {
     fi
     (cd -- "$BACKUP_DIR" && sha256sum -- "$(basename -- "$out")" > "$(basename -- "$out").sha256")
 
-    # 清理超过保留天数的旧备份 (sql.gz 与其 .sha256)
+    # 清理超过保留天数的旧备份 (sql.gz 与其 .sha256); 排除本次刚生成的文件:
+    # BACKUP_RETENTION_DAYS=0 时 -mmin +0 亦匹配新建文件, 不排除会误删本次备份
     find "$BACKUP_DIR" -maxdepth 1 -type f \
         \( -name 'fboard-backup-*.sql.gz' -o -name 'fboard-backup-*.sql.gz.sha256' \) \
+        ! -name "$(basename -- "$out")" ! -name "$(basename -- "$out").sha256" \
         -mmin +"$retain_min" -delete
 
     echo "备份完成: $out"

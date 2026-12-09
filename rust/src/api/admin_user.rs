@@ -810,12 +810,41 @@ pub async fn order_update(
 
 pub async fn order_paid(
     State(state): State<SharedState>,
-    AdminUser(_admin): AdminUser,
+    AdminUser(admin): AdminUser,
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
     let trade_no =
         str_field(&body, "trade_no").ok_or_else(|| ApiError::bad_request("订单不存在"))?;
-    let callback = str_field(&body, "callback_no").unwrap_or_else(|| trade_no.clone());
+    // 先查订单行供充值单超级管理员/实付金额校验；查不到跳过校验交 mark 层返回 false（沿现状语义）。
+    let order: Option<OrderRow> =
+        sqlx::query_as("SELECT * FROM v2_order WHERE trade_no = ? LIMIT 1")
+            .bind(&trade_no)
+            .fetch_optional(&state.db)
+            .await?;
+    if let Some(order) = order.as_ref() {
+        // deposit 口径与 order.rs 的 PERIOD_DEPOSIT/TYPE_DEPOSIT 一致；PHP R10 超级管理员为
+        // id==1 且未封禁（OrderController.php:291-296），不用 super.admin 中间件的 id=1 或 is_admin=1 口径。
+        let is_deposit = order.period == "deposit" || order.r#type == 5;
+        let is_super_admin = admin.id == 1 && admin.banned != 1;
+        if is_deposit && !is_super_admin {
+            return Err(ApiError::forbidden(
+                "仅超级管理员可手动将充值订单标记为已支付",
+            ));
+        }
+        if let Some(paid) = body.get("paid_amount").filter(|v| !v.is_null()) {
+            let expected = order.total_amount + order.handling_amount.unwrap_or(0);
+            let paid_amount = paid
+                .as_i64()
+                .or_else(|| paid.as_str().and_then(|s| s.parse::<i64>().ok()));
+            if paid_amount != Some(expected) {
+                return Err(ApiError::new(
+                    axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                    "实付金额与订单应付金额不一致",
+                ));
+            }
+        }
+    }
+    let callback = format!("manual:{}:{}", admin.id, trade_no);
     let ok_paid = crate::api::order::mark_order_paid(&state, &trade_no, &callback).await?;
     Ok(ok(json!(ok_paid)))
 }

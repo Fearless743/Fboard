@@ -57,7 +57,7 @@ async fn create_invoice(config: &Value, order: &Value) -> anyhow::Result<Value> 
     Ok(json!({"type": 1, "data": link}))
 }
 
-async fn verify_notify(config: &Value, raw_body: &str, headers: &Value) -> anyhow::Result<Value> {
+fn verify_signature(config: &Value, raw_body: &str, headers: &Value) -> anyhow::Result<String> {
     let key = config_str(config, "btcpay_webhook_key");
     if key.is_empty() {
         anyhow::bail!("BTCPay WEBHOOK KEY 未配置");
@@ -75,18 +75,10 @@ async fn verify_notify(config: &Value, raw_body: &str, headers: &Value) -> anyho
     if invoice_id.is_empty() {
         anyhow::bail!("BTCPay payload missing invoiceId");
     }
-    let base = api_base(config);
-    let store = config_str(config, "btcpay_storeId");
-    let api_key = config_str(config, "btcpay_api_key");
-    let url = format!("{base}/api/v1/stores/{store}/invoices/{invoice_id}");
-    let invoice: Value = reqwest::Client::new()
-        .get(url)
-        .header("Authorization", format!("token {api_key}"))
-        .timeout(std::time::Duration::from_secs(30))
-        .send()
-        .await?
-        .json()
-        .await?;
+    Ok(invoice_id.to_string())
+}
+
+fn invoice_result(invoice: &Value, invoice_id: &str) -> anyhow::Result<Value> {
     let status = invoice
         .get("status")
         .and_then(|v| v.as_str())
@@ -103,13 +95,34 @@ async fn verify_notify(config: &Value, raw_body: &str, headers: &Value) -> anyho
         "trade_no": trade_no,
         "callback_no": invoice_id,
     });
-    if let Some(amount) = invoice.get("amount").and_then(|v| {
-        v.as_f64()
-            .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
-    }) {
-        result["paid_amount"] = json!((amount * 100.0).round() as i64);
-    }
+    // fail-closed：验签通过但金额缺失/非数值时不得省略 paid_amount，否则上层会跳过金额比对
+    let amount = invoice
+        .get("amount")
+        .and_then(|v| {
+            v.as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+        })
+        .filter(|a| a.is_finite())
+        .ok_or_else(|| anyhow::anyhow!("BTCPay invoice missing or invalid amount"))?;
+    result["paid_amount"] = json!((amount * 100.0).round() as i64);
     Ok(result)
+}
+
+async fn verify_notify(config: &Value, raw_body: &str, headers: &Value) -> anyhow::Result<Value> {
+    let invoice_id = verify_signature(config, raw_body, headers)?;
+    let base = api_base(config);
+    let store = config_str(config, "btcpay_storeId");
+    let api_key = config_str(config, "btcpay_api_key");
+    let url = format!("{base}/api/v1/stores/{store}/invoices/{invoice_id}");
+    let invoice: Value = reqwest::Client::new()
+        .get(url)
+        .header("Authorization", format!("token {api_key}"))
+        .timeout(std::time::Duration::from_secs(30))
+        .send()
+        .await?
+        .json()
+        .await?;
+    invoice_result(&invoice, &invoice_id)
 }
 
 #[async_trait]
@@ -175,5 +188,47 @@ mod tests {
             super::header(&headers, "btcpay-sig"),
             format!("sha256={}", hmac_sha256_hex(key, body.as_bytes()))
         );
+    }
+
+    fn signed_invoice_id() -> String {
+        let config = json!({"btcpay_webhook_key": "secret"});
+        let body = "{\"invoiceId\":\"inv1\"}";
+        let signature = format!("sha256={}", hmac_sha256_hex("secret", body.as_bytes()));
+        let headers = json!({"btcpay-sig": signature});
+        verify_signature(&config, body, &headers).unwrap()
+    }
+
+    #[test]
+    fn rejects_signed_invoice_missing_amount() {
+        let invoice_id = signed_invoice_id();
+        let invoice = json!({
+            "status": "Settled",
+            "metadata": {"orderId": "T1"}
+        });
+        assert!(invoice_result(&invoice, &invoice_id).is_err());
+    }
+
+    #[test]
+    fn rejects_signed_invoice_non_numeric_amount() {
+        let invoice_id = signed_invoice_id();
+        for amount in [json!("not-a-number"), json!(true), json!("NaN")] {
+            let invoice = json!({
+                "status": "Settled",
+                "metadata": {"orderId": "T1"},
+                "amount": amount
+            });
+            assert!(
+                invoice_result(&invoice, &invoice_id).is_err(),
+                "amount={amount} 应被拒"
+            );
+        }
+        // 合法路径金额与舍入不变
+        let invoice = json!({
+            "status": "Settled",
+            "metadata": {"orderId": "T1"},
+            "amount": "12.34"
+        });
+        let result = invoice_result(&invoice, &invoice_id).unwrap();
+        assert_eq!(result["paid_amount"], 1234);
     }
 }

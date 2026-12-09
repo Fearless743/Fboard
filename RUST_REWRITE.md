@@ -42,13 +42,19 @@
 | 区域 | 状态 | env / 端点 | 验证 |
 |------|------|------|------|
 | 生产强校验与连接池 | 已完成 | `FBOARD_ENV=production` 时 `DB_PASSWORD` 非空且 ≠`change-me`、`APP_KEY` ≥16、`APP_URL` 必须 `https://`；`FBOARD_DB_MAX_CONNECTIONS`（默认 20，钳制 1..=200）/`FBOARD_DB_MIN_CONNECTIONS`（默认 0，≤max）/`FBOARD_DB_ACQUIRE_TIMEOUT_SECS`（默认 10，钳制 1..=120） | `production_rejects_missing_db_password`、`production_rejects_change_me_db_password`、`production_rejects_short_app_key`、`production_rejects_non_https_app_url`、`production_accepts_valid_values`、`db_max_connections_is_clamped_to_1_to_200`（`config.rs`） |
+| 密钥文件回退 | 已完成 | `DB_PASSWORD_FILE`/`APP_KEY_FILE`/`REDIS_PASSWORD_FILE`/`FBOARD_METRICS_TOKEN_FILE`：对应直填 env 非空优先，未设或空时读文件（仅去尾随 CR/LF），不可读启动失败；生产强校验作用于解析后值 | `pick_secret_uses_file_when_direct_missing`、`pick_secret_uses_file_when_direct_empty`、`read_secret_file_strips_only_trailing_crlf`、`read_secret_file_missing_reports_var_name`（`config.rs`） |
+| DB/Redis 连接 TLS | 已完成 | `FBOARD_DB_SSL_MODE` 合法值 `disable`（默认）/`prefer`/`require`/`verify-ca`/`verify-full`（大小写不敏感），非法值启动报错；非 `disable` 时拼入自建 `DB_*` URL 的 `ssl-mode` 参数并映射 sqlx 方言（prefer→preferred、require→required、verify-ca→verify_ca、verify-full→verify_identity），整串 `FBOARD_DATABASE_URL` 不受影响；`REDIS_TLS=1/true` 时改用 `rediss://`（`REDIS_URL` 改写或拼装 scheme） | `db_ssl_mode_accepts_legal_set_and_defaults_to_disable`、`db_ssl_mode_rejects_illegal_values`、`build_database_url_appends_ssl_mode_only_when_not_disable`、`append_db_ssl_mode_param_handles_existing_query`、`build_database_url_ssl_mode_parses_with_sqlx`、`redis_tls_rewrites_redis_scheme_to_rediss`、`redis_url_from_parts_tls_uses_rediss_scheme`（`config.rs`） |
 | 容器自动迁移开关 | 已完成 | `FBOARD_AUTO_MIGRATE=1` 时 `serve` 启动先自动 `migrate up`（空库可建表启动）；compose 示例默认开启 | `main.rs` `cfg.auto_migrate` 分支；空库启动后 `curl -fsS localhost:7001/readyz` |
-| Redis 必达 | 已完成 | `FBOARD_REQUIRE_REDIS=1` 时 Redis 未配置/不可达以非零码退出，不降级单机 | 无 Redis 时 `FBOARD_REQUIRE_REDIS=1 cargo run --manifest-path rust/Cargo.toml -- serve` 退出码非 0 |
-| 生产中间件 | 已完成 | 安全头 `Content-Security-Policy`/`X-Content-Type-Options: nosniff`/`Referrer-Policy`/`Permissions-Policy`/`X-Frame-Options: DENY`；gzip；30s 超时（`/ws` 豁免）；`CatchPanic` 转 500 信封；`x-request-id`；请求体上限 `FBOARD_BODY_LIMIT_BYTES`（默认 2MiB，下限 1024） | `curl -I localhost:7001/` 查响应头；超限请求返回 413；`rust/scripts/smoke.sh` 的 `version` 段 |
+| Redis 必达 | 已完成 | `FBOARD_REQUIRE_REDIS=1` 时 Redis 未配置/不可达以非零码退出，不降级单机；`FBOARD_REQUIRE_REDIS=1` 且桥接成功但共享缓存后端建连失败时同样退出（见共享缓存行） | 无 Redis 时 `FBOARD_REQUIRE_REDIS=1 cargo run --manifest-path rust/Cargo.toml -- serve` 退出码非 0；`main.rs` 共享缓存接线分支 |
+| 生产中间件 | 已完成 | 安全头 `Content-Security-Policy`/`X-Content-Type-Options: nosniff`/`Referrer-Policy`/`Permissions-Policy`/`X-Frame-Options: DENY`；gzip；30s 超时（`/ws` 豁免）；`CatchPanic` 转 500 信封；`x-request-id`；生产环境（`FBOARD_ENV=production`）追加 `Strict-Transport-Security: max-age=31536000; includeSubDomains`；请求体上限 `FBOARD_BODY_LIMIT_BYTES`（默认 2MiB，下限 1024） | `curl -I localhost:7001/` 查响应头；超限请求返回 413；`production_env_only_matches_production`（`routes.rs`）；`rust/scripts/smoke.sh` 的 `version` 段 |
 | CORS 白名单 | 已完成 | `FBOARD_CORS_ORIGINS` 精确 Origin 逗号分隔；留空不发 `Access-Control-Allow-Origin`，`*` 被过滤 | `cors_origins_parsing_trims_and_drops_empties`（`config.rs`） |
-| 版本与指标端点 | 已完成 | `GET /version`（含 `version`/`git_sha`；`git_sha` 为编译期 `option_env!("FBOARD_GIT_SHA")`，未注入时为 `unknown`，Dockerfile builder 阶段在 `cargo build` 前以 `ARG GIT_SHA`→`ENV FBOARD_GIT_SHA` 注入）；`GET /metrics` 配置 `FBOARD_METRICS_TOKEN` 后需 `Authorization: Bearer <token>` 或 `x-metrics-token: <token>`（两种头任一正确均可），无/错 token 401 | `docker build -f rust/Dockerfile --build-arg GIT_SHA=<sha> -t fboard-rs .` 后 `curl localhost:7001/version` 的 `git_sha` 等于 `<sha>`；`rust/scripts/smoke.sh` 的 `version` 段断言 `version`/`git_sha` 字段存在且设 `FBOARD_EXPECT_GIT_SHA=<sha>` 时另断言相等，`metrics auth` 段断言无 token 401 且 Bearer 可访问 |
-| 迁移 checksum 漂移检测 | 已完成 | `migrate up`（含自动迁移）前校验账本 `v2_rust_migrations.checksum`，不一致中止且不执行后续迁移；`migrate status` 输出 `DRIFT` | `checksum_status_detects_drift`（`migrate.rs`） |
-| 缓存原子化与容量 | 已完成 | `MemoryCache::increment` 原子；上限 100000 条，超限拒绝新增但允许更新已存在项，先清理过期 | `increment_concurrent_is_exact`、`increment_of_expired_entry_restarts_at_one`、`capacity_rejects_new_key_but_allows_updates`、`purge_expired_keeps_live_entries_and_frees_capacity`（`cache.rs`） |
+| 版本与指标端点 | 已完成 | `GET /version`（含 `version`/`git_sha`；`git_sha` 为编译期 `option_env!("FBOARD_GIT_SHA")`，未注入时为 `unknown`，Dockerfile builder 阶段在 `cargo build` 前以 `ARG GIT_SHA`→`ENV FBOARD_GIT_SHA` 注入）；`GET /metrics` 配置 `FBOARD_METRICS_TOKEN` 后需 `Authorization: Bearer <token>` 或 `x-metrics-token: <token>`（两种头任一正确均可），无/错 token 401（常量时间比较）；指标含 `fboard_db_pool_size`/`fboard_db_pool_idle`（连接池 size/num_idle）、`fboard_process_rss_bytes`（Linux 读 `/proc/self/status` 的 VmRSS，非 Linux 或读不到为 0）、`fboard_machines_recent_total`/`fboard_machines_stale_total`（`v2_server_machine.last_seen_at` 300s 窗口） | `docker build -f rust/Dockerfile --build-arg GIT_SHA=<sha> -t fboard-rs .` 后 `curl localhost:7001/version` 的 `git_sha` 等于 `<sha>`；`rust/scripts/smoke.sh` 的 `version` 段断言 `version`/`git_sha` 字段存在且设 `FBOARD_EXPECT_GIT_SHA=<sha>` 时另断言相等，`metrics auth` 段断言无 token 401 且 Bearer 可访问；`ct_eq_equal_and_empty`、`ct_eq_unequal_same_length`、`ct_eq_different_lengths`、`parse_rss_normal_line`、`parse_rss_missing_line_and_empty`、`parse_rss_abnormal_format`、`parse_rss_overflow`、`classify_machines_counts_recent_and_stale`、`machine_stale_just_beyond_window`（`routes.rs`） |
+| 迁移 checksum 漂移检测 | 已完成 | `migrate up`（含自动迁移）前校验账本 `v2_rust_migrations.checksum`，不一致中止且不执行后续迁移；`migrate status` 输出 `DRIFT` 且另报告关键列缺失（期望列集与实际列比对、输出为表名加列名），仅检测不自动改表 | `checksum_status_detects_drift`、`missing_columns_detects_missing_in_expected_order`、`format_missing_columns_uses_table_dot_col`（`migrate.rs`） |
+| 启动预检与就绪探针 | 已完成 | `PreflightReport{drift,pending,missing_columns}` 加 `migration_state`（全量含关键列）与 `ledger_clean`（只查账本 drift/pending）；`serve` 在自动迁移后跑预检，`FBOARD_ENV=production` 且不干净时列 `summary` 失败退出、非生产仅 warn 继续；`GET /readyz` 账本不干净、账本查询失败或 DB 不可达均 503、干净才 200，仍不自动改表 | `preflight_report_is_clean_only_when_all_empty`、`preflight_report_summary_lists_nonempty_sections`（`migrate.rs`）；`readyz_clean_ledger_is_200_ready`、`readyz_drift_or_pending_ledger_is_503_with_reason`、`readyz_ledger_error_is_503`、`readyz_database_unavailable_is_503_regardless_of_ledger`（`routes.rs`） |
+| 活库迁移回归 | 已完成 | `FBOARD_TEST_DATABASE_URL` 未设或空时跳过（平凡通过）；已设时 `migrate up` 双跑幂等、账本无 `DRIFT`、schema 全部表与关键列存在 | `live_migrate_is_idempotent`（`migrate.rs`）；CI 的 `rust.yml` MariaDB 11 service 已设置该变量（见 CI 行） |
+| 共享缓存双后端 | 已完成 | `MemoryCache::increment` 原子、上限 100000 条不变（超限拒绝新增但允许更新已存在项、先清理过期）；`SharedCache::Memory/Redis` 统一 async `get/put/forget/increment` 加 sync `purge_expired`（Redis 后端 no-op），Redis 用 `GET`/`SET+EX`/`DEL` 与 Lua 原子递增（每次刷新过期、`ttl<=0` 时 `PERSIST`、非数值旧值按 0 覆盖为 1，与内存语义对齐），初始建连限时 10s；错误 fail-open（warn 后 get 未命中、put/forget 不落库、increment 返回 0）；`AppState.cache` 为 `SharedCache`，auth/remind/server/ws 缓存调用均已改 async（admin 的 cache.get 亦已补 .await）；`serve` 接线在桥接成功且同一 `redis_url` 建后端成功时用 Redis 共享（日志 `cache backend: redis (shared across instances)`），`FBOARD_REQUIRE_REDIS=1` 时建后端失败退出、非 require 时 warn 回退内存，无 Redis 时单机内存行为不变 | `increment_concurrent_is_exact`、`increment_of_expired_entry_restarts_at_one`、`capacity_rejects_new_key_but_allows_updates`、`purge_expired_keeps_live_entries_and_frees_capacity`、`shared_memory_async_get_put_forget_increment`、`shared_memory_async_expired_entry_restarts_increment`、`shared_memory_increment_sliding_ttl_and_edges`、`shared_cache_fail_open_on_unreachable_redis`、`from_redis_url_unreachable_refused_returns_err_within_limit`、`shared_redis_async_get_put_forget_increment` 与 `shared_redis_matches_memory_sequence_and_ttl`（`FBOARD_TEST_REDIS_URL` 未设时跳过）（`cache.rs`）；`state.rs` 的 `cache: SharedCache` 字段；`main.rs` 接线分支 |
+| 充值 INT32 双检 | 已完成 | 建单期与入账开单前均校验 `balance+amount+bonus ≤ 2147483647`（`deposit_exceeds_int32_balance_limit`，求和溢出亦判超限），超限拒绝建单或拒绝入账 | `deposit_balance_limit_boundaries`（`api/order.rs`，恰上限过、超 1 拒） |
+| 支付回调金额与入账加固 | 已完成 | EPay/AlipayF2F/BTCPay/Coinbase/CoinPayments/MGate 在验签通过但金额缺失或非数值时一律拒绝（不省略金额让上层跳过比对）；`mark_order_paid` 按单状态决策：PENDING 且 callback_no 非空并在他单已存在拒绝（空 callback_no 不按重复拒绝、兼容 Lua 插件）、PROCESSING 重放再次开通、CANCELLED 拒绝、COMPLETED/DISCOUNTED 幂等成功；管理员手动置付 callback_no 恒为 `manual:{admin_id}:{trade_no}` 且充值单仅超级管理员（`id==1` 且未封禁）可置付 | `notify_rejects_missing_or_non_numeric_money`（EPay）、`rejects_missing_total_amount` 与 `rejects_non_numeric_total_amount`（AlipayF2F/MGate）、`rejects_signed_invoice_missing_amount` 与 `rejects_signed_invoice_non_numeric_amount`（BTCPay）、`rejects_missing_or_nonnumeric_amount_with_valid_signature`（Coinbase）、`rejects_signed_ipn_missing_amount` 与 `rejects_signed_ipn_non_numeric_amount`（CoinPayments）、`callback_decision_full_matrix` 与 `empty_callback_no_never_rejected_as_duplicate`（`api/order.rs`）；手动置付口径见 `api/admin_user.rs` 置付分支 |
 | token 最后使用节流 | 已完成 | `last_used_at` 每小时至多更新 1 次（`should_touch_last_used`） | `should_touch_last_used_boundaries`（`state.rs`） |
 | Settings 严格加载 | 已完成 | `FBOARD_ENV=production` 时用 `Settings::load_strict`，库不可达启动失败而非静默空配置 | `load_strict_errors_when_db_unreachable`（`settings.rs`） |
 | 插件注册表中毒恢复 | 已完成 | `PluginRegistry` RwLock 中毒后 `reload` 可恢复，不传染 panic | `recovers_from_poisoned_lua_lock`（`plugin/mod.rs`） |
@@ -56,15 +62,19 @@
 | WS pong 超时与消息守卫 | 已完成 | ping 55s，130s 未收到 pong 断连（`WS_PONG_TIMEOUT`）；入站消息上限 1MiB（`WS_MAX_MESSAGE_BYTES`） | `peer_stale_boundary`（`ws.rs`） |
 | Redis 重连退避 | 已完成 | pub/sub 重连指数退避 1s 起、封顶 60s | `backoff_delay_attempt_zero_is_one_second`、`backoff_delay_monotonic_non_decreasing_and_capped`（`ws_redis.rs`） |
 | 调度 panic 隔离 | 已完成 | traffic 流量重置、remind 提醒邮件单轮以 `tokio::spawn` 执行，panic 只记日志并继续下一轮 | traffic 见 `traffic.rs` spawn 等待 `JoinHandle` 分支；remind 见 `spawned_panic_is_join_error_and_next_pass_runs`（`remind.rs`） |
+| 优雅停机与 WS 全关 | 已完成 | `WsRegistry::close_all` 清空本地与远端连接映射并 drop 发送端关闭长连接；SIGTERM/Ctrl-C 信号路径调用 `close_all`，axum `serve` 返回后关闭 DB 连接池 | `close_all_clears_local_and_remote_connections`（`ws.rs`，断言 `connection_count()==0`）；`main.rs` 的 `shutdown_signal` 与 serve 收尾代码 |
+| JSON 结构化日志 | 已完成 | `FBOARD_LOG_FORMAT=json`（大小写不敏感）时 tracing 输出 JSON，缺省与其他值保持文本输出，日志级别仍由 `FBOARD_LOG` 控制 | `main.rs` 日志格式分支；`rust/.env.example` 的 `FBOARD_LOG_FORMAT` 示例 |
+| release 溢出响亮失败 | 已完成 | `rust/Cargo.toml` 的 `[profile.release]` 设 `overflow-checks = true`，金额等整数溢出在 release 构建响亮 panic 而非静默回绕 | `grep -n 'overflow-checks = true' rust/Cargo.toml`；`cargo test --manifest-path rust/Cargo.toml` |
+| 备份脚本与裸机部署 | 已完成 | `rust/scripts/backup.sh` 提供 `backup`（mysqldump 或 mariadb-dump 导出 gzip 加 sha256、`umask 077`、按 `BACKUP_RETENTION_DAYS` 清理且不删本次新建文件、无客户端明确报错）、`verify`（仅 `gzip -t` 加 `sha256sum -c` 不连库）、`restore`（先校验、须 `FBOARD_ALLOW_DESTRUCTIVE=1` 且目标库名等于 `DB_DATABASE`），`BACKUP_DRY_RUN=1` 时只打印命令；脚本本身不装定时器，自动备份靠外部计划任务触发；`rust/deploy/fboard.service` 为 systemd 生产单元（`Restart=on-failure`、`ProtectSystem=strict` 且仅放行 `plugins` 与 `storage/app`、`NoNewPrivileges`、`TimeoutStopSec=30` 与优雅停机呼应） | `bash -n rust/scripts/backup.sh`；`rust/scripts/backup.sh verify <备份文件>` 与 `BACKUP_DRY_RUN=1 rust/scripts/backup.sh backup`（用法见 `rust/README.md` 第 7 节）；`rust/deploy/fboard.service` 单元文件与 `rust/README.md`「裸机部署（systemd）」节 |
 | 容器与 compose 生产化 | 已完成 | Dockerfile `--locked` 构建、builder 阶段编译前注入 `GIT_SHA`→`ENV FBOARD_GIT_SHA`（供 `/version` 的 `option_env!` 烘焙正确 `git_sha`，runtime 阶段亦注入同名 ENV 并写入 OCI labels）、非 root、healthcheck；compose 密钥 `${VAR:?}` 必填、Redis `requirepass`、`read_only`+tmpfs、`no-new-privileges` | `docker build -f rust/Dockerfile --build-arg GIT_SHA=<sha> -t fboard-rs .` 后 `curl localhost:7001/version` 的 `git_sha` 等于传入 `<sha>`，且 `rust/scripts/smoke.sh` 的 `version` 段在设 `FBOARD_EXPECT_GIT_SHA=<sha>` 时断言相等；缺密钥时 `docker compose config` 报错 |
-| CI 门禁 | 已完成 | `.github/workflows/rust.yml` 顺序门禁：`cargo fmt --check` → `cargo clippy -- -D warnings` → `cargo audit` → `cargo test` → release build；预置 MariaDB 11 service 与 `FBOARD_TEST_DATABASE_URL`，但当前测试代码未读取该变量、仅预留集成测试接入；镜像触发含 `rust-rewrite` 分支并注入 `GIT_SHA` | 以 `.github/workflows/rust.yml` 本身为准（门禁顺序与命令如左、本地同命令序列可复跑）；`rust/README.md`「测试」节仅列 `cargo test`/`cargo check`，不含 fmt/clippy/audit 门禁 |
+| CI 门禁与发布 | 已完成 | `.github/workflows/rust.yml` 顺序门禁：`cargo fmt --check` → `cargo clippy -- -D warnings` → `cargo audit` → 预置 MariaDB 11 service 并设 `FBOARD_TEST_DATABASE_URL` 后 `cargo test`（已被活库集成测试读取，未设该变量时测试跳过）→ release build；镜像任务先 checkout `Fearless743/Fboard-admin@main` 以 bun 构建新鲜 admin SPA 并断言产物后，再以注入的 `GIT_SHA` docker build；`.github/workflows/release.yml` 在 `v*` tag 时构建 GHCR 语义化镜像并产出 SBOM、provenance 与 attestation（权限 `contents: read`、`packages: write`、`id-token: write`、`attestations: write`） | 以 `.github/workflows/rust.yml` 与 `.github/workflows/release.yml` 两份文件本身为准（门禁顺序、变量注入、触发与权限如左，本地同命令序列可复跑）；`live_migrate_is_idempotent`（`migrate.rs`）在 CI 设变量后实跑、本地未设变量时走跳过路径 |
 
 ### 既有能力状态（非未完成项）
 
 | 区域 | 状态 | 说明 |
 |------|------|------|
 | WebSocket 实时同步 | 已实现（单实例 + 可选 Redis） | 机器/节点握手、全量同步、设备广播、内核操作与日志；Redis pub/sub 跨实例下发/同步/ack |
-| 多实例协调 | 已实现 | Redis 分布式锁用于流量重置/提醒邮件；配置与插件失效广播；提醒去重跨实例 |
+| 多实例协调 | 已实现 | Redis 分布式锁用于流量重置/提醒邮件；配置与插件失效广播；提醒去重跨实例；共享缓存接 Redis 后端时跨实例共享（见基线表共享缓存行，未接 Redis 时仍为单机内存） |
 | 管理端统计排行/队列面板 | 已实现 | 统计接口返回真实聚合；队列面板返回 Horizon 兼容结构（Rust 核心不跑 Laravel 队列） |
 | 机器升级/重启/日志 | 已实现 | 通过 WebSocket 下发内核启停/重启/升级并回传 ack/日志；离线机器返回明确错误 |
 | 礼品卡复杂规则 | 已实现 | 余额/流量/设备/有效期/套餐/重置包、盲盒、节日加成、邀请返利、使用限制 |
@@ -86,7 +96,7 @@ cargo run --manifest-path rust/Cargo.toml -- migrate status
 FBOARD_ALLOW_DESTRUCTIVE=1 cargo run --manifest-path rust/Cargo.toml -- migrate down
 ```
 
-迁移带 checksum 漂移保护：已应用版本与当前迁移 SQL 不一致时 `migrate up` 中止（不执行后续迁移），`migrate status` 显示 `DRIFT`；处置见 `rust/README.md` 生产手册第 6 节，不要手改账本 checksum。`FBOARD_AUTO_MIGRATE=1` 时 `serve` 启动自动迁移（见上表）。`/healthz`、`/readyz`、`/metrics`、`/version` 分别用于存活、就绪、Prometheus 基础指标与版本核对。
+迁移带 checksum 漂移保护：已应用版本与当前迁移 SQL 不一致时 `migrate up` 中止（不执行后续迁移），`migrate status` 显示 `DRIFT`；处置见 `rust/README.md` 生产手册第 6 节，不要手改账本 checksum。`FBOARD_AUTO_MIGRATE=1` 时 `serve` 启动自动迁移（见上表）。`migrate status` 另报告关键列缺失（仅检测、不自动改表）；生产 `serve` 启动预检不干净时失败退出（见基线表）。`/healthz`、`/readyz`、`/metrics`、`/version` 分别用于存活、就绪、Prometheus 基础指标与版本核对。
 
 ## 运行
 
@@ -121,23 +131,23 @@ curl -s -X POST 'localhost:7001/api/v2/server/push?token=<server_token>&node_id=
 
 ## 直接替换上线检查清单
 
-替换旧 Laravel 面板时按本节逐项打勾。本节与 `rust/README.md`「生产替换上线手册」第 1–8 节互补、主题不同、互见，不重复长文：本节覆盖上线当下逐项核对（备份与维护窗、密钥、迁移状态、反代、多实例、回滚点、冒烟、不轮换 token），README 手册覆盖各步操作细节（命令、两种数据库拓扑与启动路径、反代示例、回滚步骤）；README 手册第 8 节「已知限制清单」与下节「未做项」亦主题不同——前者覆盖无自动 DB 备份、Lua 宿主 API 边界、单实例内存缓存不跨实例共享、`migrate down` 删表风险，后者覆盖远程节点 TTL 指标、Lua SDK/示例、admin SPA 新增页回归、schema 列级差异校验，两处互见、不要混为同一清单。
+替换旧 Laravel 面板时按本节逐项打勾。本节与 `rust/README.md`「生产替换上线手册」第 1–8 节互补、主题不同、互见，不重复长文：本节覆盖上线当下逐项核对（备份与维护窗、密钥、迁移状态与预检、反代、多实例与共享缓存、裸机 systemd、回滚点、冒烟、不轮换 token），README 手册覆盖各步操作细节（命令、两种数据库拓扑与启动路径、反代示例、回滚步骤）；README 手册第 8 节「已知限制清单」与下节「未做项」亦主题不同——前者覆盖无内置自动备份调度（`backup.sh` 靠外部计划任务触发）、Lua 宿主 API 边界、共享缓存条件（未接 Redis 时单机内存、接 Redis 后共享但错误 fail-open）、`migrate down` 删表风险，后者覆盖远程节点 TTL 指标、Lua SDK/示例、admin SPA 新增页回归，两处互见、不要混为同一清单。
 
-- [ ] 已备份旧库并验证可恢复（README 第 1 节）
+- [ ] 已备份旧库并验证可恢复：外部库按第 1 节命令，上线后日常备份可用 `rust/scripts/backup.sh backup` 生成并以 `verify` 校验（无客户端时脚本明确报错，见第 7 节）；脚本不装定时器，自动备份以外部计划任务触发
 - [ ] 维护窗内停旧面板写入，在途支付回调落库后再切流（第 1 节）
-- [ ] 密钥就绪：`DB_PASSWORD`/`FBOARD_METRICS_TOKEN` 强口令、`APP_KEY` 沿用旧面板值；`FBOARD_ENV=production` 强校验通过；用 compose 时 `MARIADB_ROOT_PASSWORD`/`MARIADB_PASSWORD`/`REDIS_PASSWORD` 齐全（第 2 节、`rust/.env.example`）
-- [ ] `migrate status` 无 `DRIFT`；首次启动已二选一执行显式 `migrate` 或开 `FBOARD_AUTO_MIGRATE=1`（第 3 节）
+- [ ] 密钥就绪：`DB_PASSWORD`/`FBOARD_METRICS_TOKEN` 强口令、`APP_KEY` 沿用旧面板值；`FBOARD_ENV=production` 强校验通过；用 compose 时 `MARIADB_ROOT_PASSWORD`/`MARIADB_PASSWORD`/`REDIS_PASSWORD` 齐全；跨机连库时按需设 `FBOARD_DB_SSL_MODE` 与 `REDIS_TLS=1`；密钥也可经 `DB_PASSWORD_FILE`/`APP_KEY_FILE` 等 `*_FILE` 文件注入（直填非空优先）（第 2 节、`rust/.env.example`）
+- [ ] `migrate status` 无 `DRIFT` 且无关键列缺失报告（仅检测、不自动改表，缺列须先补齐再上线）；首次启动已二选一执行显式 `migrate` 或开 `FBOARD_AUTO_MIGRATE=1`，且知晓生产启动预检不干净时 `serve` 直接失败退出、`/readyz` 在账本不干净时返回 503（第 3 节）
 - [ ] 反代已终止 TLS、`/ws` 透传 Upgrade、`/metrics` 不对公网开放（第 4 节）
-- [ ] 多实例已配 `REDIS_URL` 与 `FBOARD_REQUIRE_REDIS=1`；已知登录限流/邮箱验证码等内存缓存不跨实例共享的限制已接受或只跑单实例（第 5 节）
-- [ ] 旧镜像已留回滚标签 + DB 备份回滚点（第 6 节）
-- [ ] 冒烟通过：`GET /healthz`、`/readyz`、`/version`、`GET /metrics`（配置 `FBOARD_METRICS_TOKEN` 时带 `Authorization: Bearer <token>` 或 `x-metrics-token: <token>`），订阅与节点 handshake 正常（第 7 节、`rust/scripts/smoke.sh`）
+- [ ] 多实例已配 `REDIS_URL` 与 `FBOARD_REQUIRE_REDIS=1`，并确认启动日志为 `cache backend: redis (shared across instances)`（共享缓存已接 Redis 后端）；未接 Redis 后端时登录限流/邮箱验证码仍为单机内存、须只跑单实例或接受限制，Redis 后端错误为 fail-open（第 5 节）
+- [ ] 旧镜像已留回滚标签 + DB 备份回滚点，恢复可用 `backup.sh restore`（须 `FBOARD_ALLOW_DESTRUCTIVE=1` 且目标库名与当前库一致，见第 7 节）（第 6 节）
+- [ ] 冒烟通过：`GET /healthz`、`/readyz`、`/version`、`GET /metrics`（配置 `FBOARD_METRICS_TOKEN` 时带 `Authorization: Bearer <token>` 或 `x-metrics-token: <token>`），订阅与节点 handshake 正常；`/readyz` 在账本漂移或有待执行迁移时应为 503 而非 200，`/metrics` 可见连接池与 RSS 指标（第 7 节、`rust/scripts/smoke.sh`）
+- [ ] 部署形态已二选一：容器 compose，或裸机 systemd（`rust/deploy/fboard.service`，步骤见 README「裸机部署（systemd）」节）；日志接入需要时设 `FBOARD_LOG_FORMAT=json`
 - [ ] 未轮换 token：Sanctum 兼容 `sha256(plain)`、节点/机器 token 沿用旧值，旧客户端无需改配置（第 1 节）
 
 ## 下一步建议（未做项）
 
-本次已覆盖从本节删除：容器自动 `migrate` 开关、checksum 漂移检测、CI fmt/clippy/audit 门禁、Redis 重连退避、调度 panic 隔离均已完成（见上表）。
+本次已覆盖从本节删除：容器自动 `migrate` 开关、checksum 漂移检测、CI fmt/clippy/audit 门禁、Redis 重连退避、调度 panic 隔离、关键列缺失检测与启动预检均已完成（见上表；关键列仅检测并在生产启动时失败告警，仍不自动改表）。
 
-1. 远程节点 TTL 监控指标——未做：本轮未扩展 `/metrics` 指标面，仍只有进程/WS/Redis 基础指标。
+1. 远程节点 TTL 监控指标——未做：`/metrics` 已有机器陈旧度（`fboard_machines_recent_total`/`fboard_machines_stale_total`，按 `v2_server_machine.last_seen_at` 300s 窗口）与连接池/RSS 指标，但无节点（`v2_server`）last_seen/TTL 类指标，本轮亦未新增。
 2. Lua 插件 SDK/示例与更多订阅输出、加密兼容性测试——未做：不在本次生产基线任务范围。
 3. admin SPA 新增页面与写操作回归——未做：既有 21 页基础回归已记录，新增页面仍需人工 Playwright 覆盖（Lua 上传/解压已补单测，启用流程未补，见上表上传解压上限行）。
-4. schema 列级差异校验——未做：当前仅账本 checksum 漂移检测，列级差异不自动调和，上线前须在备份库先跑 `migrate status` 与冒烟（README 第 3 节）。

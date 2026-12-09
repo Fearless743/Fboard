@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::time::Duration;
 
 use lettre::message::header::ContentType;
 use lettre::transport::smtp::authentication::Credentials;
@@ -285,7 +286,7 @@ async fn deliver(settings: &Settings, to: &str, subject: &str, html: &str) -> an
         "none" | "" => AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&host),
         _ => AsyncSmtpTransport::<Tokio1Executor>::relay(&host)?,
     };
-    let mut builder = builder.port(port);
+    let mut builder = builder.port(port).timeout(Some(Duration::from_secs(30)));
     if !username.is_empty() {
         builder = builder.credentials(Credentials::new(username, password));
     }

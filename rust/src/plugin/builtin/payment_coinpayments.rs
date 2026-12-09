@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use super::payment_util::{
-    config_str, constant_time_eq, field, header, hmac_sha512_hex, form_query,
+    config_str, constant_time_eq, field, form_query, header, hmac_sha512_hex,
 };
 use crate::plugin::{NativePlugin, PluginContext, PluginKind, PluginMeta};
 
@@ -57,7 +57,10 @@ fn pay_url(config: &Value, order: &Value) -> anyhow::Result<Value> {
         ("item_number".to_string(), trade_no.to_string()),
         ("want_shipping".to_string(), "0".to_string()),
         ("currency".to_string(), currency),
-        ("amountf".to_string(), format!("{:.2}", amount as f64 / 100.0)),
+        (
+            "amountf".to_string(),
+            format!("{:.2}", amount as f64 / 100.0),
+        ),
         ("success_url".to_string(), success_url),
         ("cancel_url".to_string(), return_url.to_string()),
         ("ipn_url".to_string(), notify_url.to_string()),
@@ -94,7 +97,9 @@ fn verify_notify(
         .get("status")
         .and_then(|v| {
             v.as_i64().or_else(|| {
-                v.as_str().and_then(|s| s.parse::<f64>().ok()).map(|f| f as i64)
+                v.as_str()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .map(|f| f as i64)
             })
         })
         .unwrap_or(0);

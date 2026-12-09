@@ -351,7 +351,8 @@ async fn connection_node(state: SharedState, socket: WebSocket, node: ServerRow)
         .publish(json!({"kind": "node_online", "id": node_id}));
     state
         .cache
-        .put(format!("node_ws_alive:{node_id}"), "1", 86400);
+        .put(&format!("node_ws_alive:{node_id}"), "1", 86400)
+        .await;
 
     let socket = socket;
     let send = |value: Value| {
@@ -375,7 +376,7 @@ async fn connection_node(state: SharedState, socket: WebSocket, node: ServerRow)
         .ws
         .publish(json!({"kind": "node_offline", "id": node_id}));
     state.ws.remove_node_devices(node_id);
-    state.cache.put(format!("node_ws_alive:{node_id}"), "0", 60);
+    state.cache.put(&format!("node_ws_alive:{node_id}"), "0", 60).await;
 }
 
 async fn connection_machine(
@@ -395,7 +396,7 @@ async fn connection_machine(
     state.ws.machine_nodes.insert(machine_id, node_ids.clone());
     for id in &node_ids {
         state.ws.nodes.insert(*id, tx.clone());
-        state.cache.put(format!("node_ws_alive:{id}"), "1", 86400);
+        state.cache.put(&format!("node_ws_alive:{id}"), "1", 86400).await;
     }
     let settings = state.settings().await;
     let _ = tx.send(json!({
@@ -426,7 +427,7 @@ async fn connection_machine(
         state.ws.nodes.remove(&id);
         state.ws.publish(json!({"kind": "node_offline", "id": id}));
         state.ws.remove_node_devices(id);
-        state.cache.put(format!("node_ws_alive:{id}"), "0", 60);
+        state.cache.put(&format!("node_ws_alive:{id}"), "0", 60).await;
     }
 }
 
@@ -550,7 +551,7 @@ async fn handle_event(
     match event.as_str() {
         "pong" => {
             if let Some(id) = resolved_node {
-                state.cache.put(format!("node_ws_alive:{id}"), "1", 86400);
+                state.cache.put(&format!("node_ws_alive:{id}"), "1", 86400).await;
             }
         }
         "node.status" => {

@@ -38,6 +38,7 @@ where
     tokio::spawn(fut).await
 }
 
+#[derive(sqlx::FromRow)]
 struct ReminderUser {
     id: i64,
     email: String,
@@ -58,7 +59,7 @@ pub async fn run_once(state: &SharedState) -> anyhow::Result<(usize, usize)> {
         return Ok((0, 0));
     }
 
-    let rows: Vec<(i64, String, Option<i64>, i64, i64, i64, i64, i64)> = sqlx::query_as(
+    let users: Vec<ReminderUser> = sqlx::query_as(
         "SELECT id, email, expired_at, transfer_enable, u, d, remind_expire, remind_traffic \
          FROM v2_user \
          WHERE banned = 0 AND email IS NOT NULL AND email <> '' \
@@ -67,24 +68,6 @@ pub async fn run_once(state: &SharedState) -> anyhow::Result<(usize, usize)> {
     )
     .fetch_all(&state.db)
     .await?;
-
-    let users: Vec<ReminderUser> = rows
-        .into_iter()
-        .map(
-            |(id, email, expired_at, transfer_enable, u, d, remind_expire, remind_traffic)| {
-                ReminderUser {
-                    id,
-                    email,
-                    expired_at,
-                    transfer_enable,
-                    u,
-                    d,
-                    remind_expire,
-                    remind_traffic,
-                }
-            },
-        )
-        .collect();
 
     let now = util::now();
     let app_name = settings.str("app_name", "Fboard");

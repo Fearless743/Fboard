@@ -12,7 +12,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::mail;
 use crate::models::UserRow;
 use crate::response::{ok, str_field};
-use crate::state::{SharedState, load_user_by_token};
+use crate::state::{load_user_by_token, SharedState};
 use crate::util;
 
 pub(crate) fn client_ip(headers: &HeaderMap, connect: Option<&std::net::SocketAddr>) -> String {
@@ -104,7 +104,10 @@ pub async fn register(
 
     let invite_code = str_field(&body, "invite_code").unwrap_or_default();
     if settings.bool("invite_force", false) && invite_code.is_empty() {
-        return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "必须使用邀请码注册"));
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "必须使用邀请码注册",
+        ));
     }
 
     let email_code = str_field(&body, "email_code").unwrap_or_default();
@@ -131,20 +134,21 @@ pub async fn register(
 
     // Invite code (optional unless forced).
     let invite_user_id = if !invite_code.is_empty() {
-        let row: Option<(i64, i64, i64)> = sqlx::query_as(
-            "SELECT id, user_id, status FROM v2_invite_code WHERE code = ? LIMIT 1",
-        )
-        .bind(&invite_code)
-        .fetch_optional(&state.db)
-        .await?;
+        let row: Option<(i64, i64, i64)> =
+            sqlx::query_as("SELECT id, user_id, status FROM v2_invite_code WHERE code = ? LIMIT 1")
+                .bind(&invite_code)
+                .fetch_optional(&state.db)
+                .await?;
         match row {
             Some((id, user_id, 0)) => {
                 if !settings.bool("invite_never_expire", false) {
-                    sqlx::query("UPDATE v2_invite_code SET status = 1, updated_at = ? WHERE id = ?")
-                        .bind(util::now())
-                        .bind(id)
-                        .execute(&state.db)
-                        .await?;
+                    sqlx::query(
+                        "UPDATE v2_invite_code SET status = 1, updated_at = ? WHERE id = ?",
+                    )
+                    .bind(util::now())
+                    .bind(id)
+                    .execute(&state.db)
+                    .await?;
                 }
                 Some(user_id)
             }
@@ -187,7 +191,9 @@ pub async fn register(
     let user_id = result.last_insert_id() as i64;
 
     apply_tryout_plan(&state, user_id, &settings).await?;
-    crate::traffic::refresh_next_reset(&state.db, user_id).await.ok();
+    crate::traffic::refresh_next_reset(&state.db, user_id)
+        .await
+        .ok();
 
     record_login(&state, user_id, &ip, &user_agent(&headers), "register").await;
 
@@ -196,7 +202,9 @@ pub async fn register(
     }
     if settings.bool("register_limit_by_ip_enable", false) {
         let ttl = settings.i64("register_limit_expire", 60) * 60;
-        state.cache.increment(&keys::register_ip_rate(&ip), ttl.max(60));
+        state
+            .cache
+            .increment(&keys::register_ip_rate(&ip), ttl.max(60));
     }
 
     let user = fetch_user(&state, user_id).await?;
@@ -213,11 +221,10 @@ async fn apply_tryout_plan(
     if plan_id <= 0 {
         return Ok(());
     }
-    let plan: Option<crate::models::PlanRow> =
-        sqlx::query_as("SELECT * FROM v2_plan WHERE id = ?")
-            .bind(plan_id)
-            .fetch_optional(&state.db)
-            .await?;
+    let plan: Option<crate::models::PlanRow> = sqlx::query_as("SELECT * FROM v2_plan WHERE id = ?")
+        .bind(plan_id)
+        .fetch_optional(&state.db)
+        .await?;
     let Some(plan) = plan else { return Ok(()) };
     let days = settings.i64("try_out_hour", 1).max(1);
     let expired = util::now() + days * 3600;
@@ -309,11 +316,10 @@ pub async fn login(
         }
     }
 
-    let user: Option<UserRow> =
-        sqlx::query_as("SELECT * FROM v2_user WHERE email = ? LIMIT 1")
-            .bind(&email)
-            .fetch_optional(&state.db)
-            .await?;
+    let user: Option<UserRow> = sqlx::query_as("SELECT * FROM v2_user WHERE email = ? LIMIT 1")
+        .bind(&email)
+        .fetch_optional(&state.db)
+        .await?;
 
     let Some(user) = user else {
         if limit_enabled {
@@ -340,33 +346,23 @@ pub async fn login(
 
     state.cache.forget(&ip_key);
 
-    sqlx::query("UPDATE v2_user SET last_login_at = ?, last_login_ip = ?, updated_at = ? WHERE id = ?")
-        .bind(util::now())
-        .bind(&ip)
-        .bind(util::now())
-        .bind(user.id)
-        .execute(&state.db)
-        .await?;
-    record_login(
-        &state,
-        user.id,
-        &ip,
-        &user_agent(&headers),
-        "password",
+    sqlx::query(
+        "UPDATE v2_user SET last_login_at = ?, last_login_ip = ?, updated_at = ? WHERE id = ?",
     )
-    .await;
+    .bind(util::now())
+    .bind(&ip)
+    .bind(util::now())
+    .bind(user.id)
+    .execute(&state.db)
+    .await?;
+    record_login(&state, user.id, &ip, &user_agent(&headers), "password").await;
 
     let user = fetch_user(&state, user.id).await?;
     let auth = issue_token(&state, &user).await?;
     Ok(ok(auth))
 }
 
-fn record_password_failure(
-    state: &SharedState,
-    email_key: &str,
-    ip_key: &str,
-    limit_expire: i64,
-) {
+fn record_password_failure(state: &SharedState, email_key: &str, ip_key: &str, limit_expire: i64) {
     let ttl = 60 * limit_expire.max(1);
     state.cache.increment(email_key, ttl);
     state.cache.increment(ip_key, ttl);
@@ -395,11 +391,10 @@ pub async fn forget(
         return Err(ApiError::too_many("重置失败，请稍后再试"));
     }
 
-    let user: Option<UserRow> =
-        sqlx::query_as("SELECT * FROM v2_user WHERE email = ? LIMIT 1")
-            .bind(&email)
-            .fetch_optional(&state.db)
-            .await?;
+    let user: Option<UserRow> = sqlx::query_as("SELECT * FROM v2_user WHERE email = ? LIMIT 1")
+        .bind(&email)
+        .fetch_optional(&state.db)
+        .await?;
     let Some(user) = user else {
         return Err(ApiError::bad_request("该邮箱尚未注册"));
     };
@@ -421,10 +416,12 @@ pub async fn forget(
         .bind(user.id)
         .execute(&state.db)
         .await?;
-    sqlx::query("DELETE FROM personal_access_tokens WHERE tokenable_id = ? AND tokenable_type LIKE '%User'")
-        .bind(user.id)
-        .execute(&state.db)
-        .await?;
+    sqlx::query(
+        "DELETE FROM personal_access_tokens WHERE tokenable_id = ? AND tokenable_type LIKE '%User'",
+    )
+    .bind(user.id)
+    .execute(&state.db)
+    .await?;
     state.cache.forget(&keys::email_verify_code(&email));
     Ok(ok(json!(true)))
 }
@@ -475,8 +472,12 @@ pub async fn send_email_verify(
         delivered = false;
     }
 
-    state.cache.put(keys::email_verify_code(&recipient), code, 300);
-    state.cache.put(cooldown_key, util::now().to_string(), cooldown);
+    state
+        .cache
+        .put(keys::email_verify_code(&recipient), code, 300);
+    state
+        .cache
+        .put(cooldown_key, util::now().to_string(), cooldown);
 
     if !delivered
         && settings.str("email_host", "").is_empty()
@@ -487,10 +488,7 @@ pub async fn send_email_verify(
     Ok(ok(json!(true)))
 }
 
-pub async fn pv(
-    State(state): State<SharedState>,
-    Json(body): Json<Value>,
-) -> ApiResult<Response> {
+pub async fn pv(State(state): State<SharedState>, Json(body): Json<Value>) -> ApiResult<Response> {
     if let Some(code) = str_field(&body, "invite_code") {
         if !code.is_empty() {
             sqlx::query("UPDATE v2_invite_code SET pv = pv + 1, updated_at = ? WHERE code = ?")
@@ -642,13 +640,7 @@ pub async fn token2login(
     Ok(ok(auth))
 }
 
-pub async fn record_login(
-    state: &SharedState,
-    user_id: i64,
-    ip: &str,
-    ua: &str,
-    method: &str,
-) {
+pub async fn record_login(state: &SharedState, user_id: i64, ip: &str, ua: &str, method: &str) {
     let now = util::now();
     let _ = sqlx::query(
         "INSERT INTO v2_user_login_log (user_id, ip, user_agent, method, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",

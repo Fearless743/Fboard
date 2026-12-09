@@ -613,11 +613,58 @@ fn base64_url(input: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(input.as_bytes())
 }
 
+/// 「门槛元:赠送元」字符串数组 → (threshold_cents, bonus_cents)，与
+/// OrderService::calculateDepositBonus 同口径：元→分 round*100，畸形项跳过。
+fn deposit_bonus_tiers(bonus: &Value) -> Vec<(i64, i64)> {
+    let Some(items) = bonus.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|tier| {
+            let tier = tier.as_str()?;
+            let (threshold_yuan, bonus_yuan) = tier.split_once(':')?;
+            let threshold: f64 = threshold_yuan.parse().ok()?;
+            let bonus: f64 = bonus_yuan.parse().ok()?;
+            let threshold_cents = (threshold * 100.0).round() as i64;
+            let bonus_cents = (bonus * 100.0).round() as i64;
+            if threshold_cents < 0 || bonus_cents < 0 {
+                return None;
+            }
+            Some((threshold_cents, bonus_cents))
+        })
+        .collect()
+}
+
+/// 空/非数组时回退历史拼写键；回退值非数组时归一为 []。
+fn deposit_bonus_value(primary: Value, fallback: Value) -> Value {
+    if !primary.is_array() || primary.as_array().unwrap().is_empty() {
+        return fallback;
+    }
+    primary
+}
+
 pub async fn comm_config(
     State(state): State<SharedState>,
     AuthUser(_user): AuthUser,
 ) -> ApiResult<Response> {
     let s = state.settings().await;
+    // 充值上下限单位为分；配置无效（min<1 或 max<min）时与 create 同样 fail-closed，下发 deposit_enable=0
+    let deposit_min_amount = s.i64("deposit_min_amount", 100);
+    let deposit_max_amount = s.i64("deposit_max_amount", 999999900);
+    let deposit_enable = if deposit_min_amount < 1 || deposit_max_amount < deposit_min_amount {
+        0
+    } else {
+        s.i64("deposit_enable", 1)
+    };
+    // 空/非数组时回退历史拼写 key，再归一非数组为 []
+    let deposit_bonus = deposit_bonus_value(s.value("deposit_bonus"), s.value("deposit_bounus"));
+    let deposit_bonus = if deposit_bonus.is_array() {
+        deposit_bonus
+    } else {
+        json!([])
+    };
+    let deposit_bonus_tiers: Vec<(i64, i64)> = deposit_bonus_tiers(&deposit_bonus);
     Ok(ok(json!({
         "is_telegram": s.i64("telegram_bot_enable", 0),
         "telegram_discuss_link": s.value("telegram_discuss_link"),
@@ -630,10 +677,22 @@ pub async fn comm_config(
         "commission_distribution_l1": s.value("commission_distribution_l1"),
         "commission_distribution_l2": s.value("commission_distribution_l2"),
         "commission_distribution_l3": s.value("commission_distribution_l3"),
-        "deposit_enable": s.i64("deposit_enable", 1),
-        "deposit_min_amount": s.i64("deposit_min_amount", 100),
-        "deposit_max_amount": s.i64("deposit_max_amount", 999999900),
-        "deposit_bonus": s.value("deposit_bonus"),
+        "deposit_enable": deposit_enable,
+        "deposit_min_amount": deposit_min_amount,
+        "deposit_max_amount": deposit_max_amount,
+        "deposit_bonus": deposit_bonus,
+        "deposit_bonus_tiers": deposit_bonus_tiers
+            .iter()
+            .map(|(threshold_cents, bonus_cents)| {
+                json!({
+                    "threshold_cents": threshold_cents,
+                    "bonus_cents": bonus_cents,
+                })
+            })
+            .collect::<Vec<_>>(),
+        "deposit_amount_unit": "cents",
+        "deposit_bonus_unit": "yuan_tiers",
+        "deposit_bonus_tiers_unit": "cents",
     })))
 }
 
@@ -1597,4 +1656,63 @@ pub async fn knowledge_categories(
     Ok(ok(Value::Array(
         rows.into_iter().map(|(c,)| Value::String(c)).collect(),
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deposit_bonus_tiers_normal() {
+        assert_eq!(
+            deposit_bonus_tiers(&json!(["10:1", "100:15", "500:100"])),
+            vec![(1000, 100), (10000, 1500), (50000, 10000)]
+        );
+    }
+
+    #[test]
+    fn deposit_bonus_tiers_yuan_rounding() {
+        // 元→分 round*100
+        assert_eq!(
+            deposit_bonus_tiers(&json!(["10.5:1.25", "2.5:0.5"])),
+            vec![(1050, 125), (250, 50)]
+        );
+    }
+
+    #[test]
+    fn deposit_bonus_empty_falls_back_to_old_key() {
+        // deposit_bonus 空/非数组 → 回退 deposit_bounus，回退值非数组归一 []
+        assert_eq!(
+            deposit_bonus_value(json!([]), json!(["30:3"])),
+            json!(["30:3"])
+        );
+        assert_eq!(deposit_bonus_value(json!(5), json!(["30:3"])), json!(["30:3"]));
+        assert_eq!(deposit_bonus_value(json!(["1:1"]), json!(null)), json!(["1:1"]));
+        assert_eq!(deposit_bonus_value(json!([]), json!(null)), json!(null));
+    }
+
+    #[test]
+    fn deposit_bonus_tiers_after_fallback() {
+        // 回退后的有效阶梯内容
+        assert_eq!(
+            deposit_bonus_tiers(&json!(["30:3", "50:5"])),
+            vec![(3000, 300), (5000, 500)]
+        );
+    }
+
+    #[test]
+    fn deposit_bonus_tiers_skips_malformed() {
+        // 无冒号 / 非数值 / 负值 / 非字符串
+        assert!(deposit_bonus_tiers(&json!([
+            "no_colon", "1:abc", "-5:10", "5:-2", 42
+        ]))
+        .is_empty());
+        // 非数组输入
+        assert!(deposit_bonus_tiers(&json!(5)).is_empty());
+    }
+
+    #[test]
+    fn deposit_bonus_tiers_empty_array() {
+        assert!(deposit_bonus_tiers(&json!([])).is_empty());
+    }
 }

@@ -217,6 +217,146 @@ class OrderDepositTest extends TestCase
         $this->assertLessThanOrEqual(10000, (int) $upgrade->surplus_amount);
     }
 
+    public function test_deposit_create_rejects_when_deposit_disabled(): void
+    {
+        admin_setting([
+            'deposit_enable' => 0,
+            'deposit_min_amount' => 100,
+            'deposit_max_amount' => 999999900,
+        ]);
+
+        $user = $this->makeUser(balance: 0, emailPrefix: 'off');
+        $res = $this->postDepositCreate($user, 10000);
+
+        $res->assertStatus(400);
+        $this->assertSame('fail', $res->json('status'));
+        $this->assertSame(0, Order::where('user_id', $user->id)->count());
+    }
+
+    public function test_deposit_create_enforces_min_max_bounds(): void
+    {
+        admin_setting([
+            'deposit_enable' => 1,
+            'deposit_min_amount' => 1000,
+            'deposit_max_amount' => 5000,
+        ]);
+
+        // min-1 拒绝（每例换新用户：成功的创建会留下 PENDING 单并阻塞下一次创建）
+        $belowMin = $this->makeUser(balance: 0, emailPrefix: 'bmin');
+        $res = $this->postDepositCreate($belowMin, 999);
+        $res->assertStatus(400);
+        $this->assertSame('fail', $res->json('status'));
+        $this->assertSame(0, Order::where('user_id', $belowMin->id)->count());
+
+        // min 通
+        $atMin = $this->makeUser(balance: 0, emailPrefix: 'amin');
+        $res = $this->postDepositCreate($atMin, 1000);
+        $res->assertOk();
+        $this->assertSame('success', $res->json('status'));
+        $this->assertNotEmpty($res->json('data.data'));
+        $this->assertSame(1000, (int) Order::where('trade_no', $res->json('data.data'))->value('total_amount'));
+
+        // max 通
+        $atMax = $this->makeUser(balance: 0, emailPrefix: 'amax');
+        $res = $this->postDepositCreate($atMax, 5000);
+        $res->assertOk();
+        $this->assertSame('success', $res->json('status'));
+        $this->assertSame(5000, (int) Order::where('trade_no', $res->json('data.data'))->value('total_amount'));
+
+        // max+1 拒绝
+        $aboveMax = $this->makeUser(balance: 0, emailPrefix: 'bmax');
+        $res = $this->postDepositCreate($aboveMax, 5001);
+        $res->assertStatus(400);
+        $this->assertSame('fail', $res->json('status'));
+        $this->assertSame(0, Order::where('user_id', $aboveMax->id)->count());
+    }
+
+    public function test_deposit_create_rejects_when_max_less_than_min_fail_closed(): void
+    {
+        admin_setting([
+            'deposit_enable' => 1,
+            'deposit_min_amount' => 5000,
+            'deposit_max_amount' => 1000,
+        ]);
+
+        // 金额介于 max 与 min 之间：配置异常时必须整体拒绝，不得把上限抬高到下限或压低门槛放行
+        $user = $this->makeUser(balance: 0, emailPrefix: 'inv-cfg');
+        $res = $this->postDepositCreate($user, 3000);
+
+        $res->assertStatus(400);
+        $this->assertSame('fail', $res->json('status'));
+        $this->assertSame(0, Order::where('user_id', $user->id)->count());
+    }
+
+    public function test_onetime_inviter_deposit_no_commission_then_first_plan_order_commissions(): void
+    {
+        admin_setting([
+            'invite_commission' => 10,
+            'deposit_enable' => 1,
+            'deposit_min_amount' => 100,
+            'deposit_max_amount' => 999999900,
+            'deposit_commission_enable' => 1,
+            'plan_change_enable' => 1,
+            'surplus_enable' => 0,
+        ]);
+
+        $inviter = $this->makeUser(balance: 0, emailPrefix: 'ot-inv');
+        $inviter->forceFill(['commission_type' => User::COMMISSION_TYPE_ONETIME])->save();
+        $buyer = $this->makeUser(balance: 0, inviteUserId: $inviter->id, emailPrefix: 'ot-buy');
+
+        $res = $this->postDepositCreate($buyer, 5000);
+        $res->assertOk();
+        $deposit = Order::where('trade_no', $res->json('data.data'))->first();
+        $this->assertNotNull($deposit);
+        // 充值单记录邀请人但不计 ONETIME 佣金，且不消耗首购标记（方案 A）
+        $this->assertSame($inviter->id, (int) $deposit->invite_user_id);
+        $this->assertSame(0, (int) $deposit->commission_balance);
+        $this->assertTrue((bool) $buyer->refresh()->is_first_purchase);
+
+        // 充值完成（与既有 completed 充值单造数一致）
+        $deposit->forceFill(['status' => Order::STATUS_COMPLETED])->save();
+
+        [$plan] = $this->makePlan();
+        $order = OrderService::createFromRequest($buyer, $plan, Plan::PERIOD_MONTHLY);
+
+        $this->assertSame($inviter->id, (int) $order->invite_user_id);
+        $this->assertSame(
+            Helper::percentOfCents((int) $order->total_amount, 10),
+            (int) $order->commission_balance
+        );
+        $this->assertFalse((bool) $buyer->refresh()->is_first_purchase);
+    }
+
+    public function test_paid_on_cancelled_deposit_returns_false_and_balance_unchanged(): void
+    {
+        $user = $this->makeUser(balance: 4321, emailPrefix: 'cxl');
+
+        $order = new Order();
+        $order->forceFill([
+            'user_id' => $user->id,
+            'plan_id' => 0,
+            'period' => Order::PERIOD_DEPOSIT,
+            'trade_no' => 'DEPCXL-' . Helper::guid(),
+            'total_amount' => 10000,
+            'surplus_amount' => 1500,
+            'type' => Order::TYPE_DEPOSIT,
+            'status' => Order::STATUS_CANCELLED,
+            'created_at' => time(),
+            'updated_at' => time(),
+        ]);
+        $order->save();
+
+        $this->assertFalse((new OrderService($order))->paid('CB-' . Helper::guid()));
+        $this->assertSame(4321, (int) $user->refresh()->balance);
+        $this->assertSame(Order::STATUS_CANCELLED, (int) Order::find($order->id)->status);
+    }
+
+    private function postDepositCreate(User $user, int $amount): \Illuminate\Testing\TestResponse
+    {
+        return $this->actingAs($user, 'sanctum')
+            ->postJson('/api/v1/user/balance_deposit/create', ['deposit_amount' => $amount]);
+    }
+
     /**
      * @return array{0: Plan, 1: ServerGroup}
      */

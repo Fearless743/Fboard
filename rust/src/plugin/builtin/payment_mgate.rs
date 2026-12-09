@@ -120,7 +120,7 @@ fn verify_notify(config: &Value, params: &HashMap<String, Value>) -> Option<Valu
         .get("total_amount")
         .and_then(|v| v.as_str())
         .and_then(|v| v.parse::<i64>().ok())?;
-    let mut result = json!({
+    let result = json!({
         "trade_no": params.get("out_trade_no")?.as_str()?,
         "callback_no": params.get("trade_no").and_then(|v| v.as_str()).unwrap_or(""),
         "paid_amount": amount,

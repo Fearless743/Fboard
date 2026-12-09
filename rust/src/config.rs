@@ -142,6 +142,39 @@ fn clamp_body_limit_bytes(value: usize) -> usize {
     value.max(1024)
 }
 
+/// Choose a secret value: a non-empty direct value wins, otherwise the
+/// file-derived value (or empty when neither is present).
+fn pick_secret(direct: Option<String>, from_file: Option<String>) -> String {
+    match direct {
+        Some(value) if !value.is_empty() => value,
+        _ => from_file.unwrap_or_default(),
+    }
+}
+
+/// Read a secret from `path`, stripping only trailing CR/LF characters.
+/// The error names the env var that pointed at the file.
+fn read_secret_file(var_name: &str, path: &str) -> Result<String> {
+    let content = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read secret file {path:?} specified by {var_name}"))?;
+    Ok(content.trim_end_matches(['\r', '\n']).to_string())
+}
+
+/// Resolve a secret from its direct env value, falling back to the file
+/// named by `file_var` only when the direct value is unset or empty.
+/// A configured-but-unreadable file is a startup error, never a silent
+/// fallback to an empty secret.
+fn resolve_secret(direct: Option<String>, file_var: &str) -> Result<String> {
+    if direct.as_deref().is_some_and(|value| !value.is_empty()) {
+        return Ok(pick_secret(direct, None));
+    }
+    let from_file = env::var(file_var)
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(|path| read_secret_file(file_var, &path))
+        .transpose()?;
+    Ok(pick_secret(direct, from_file))
+}
+
 fn redis_url_from_parts(host: &str, port: &str, db: &str, password: &str) -> String {
     if password.is_empty() {
         format!("redis://{host}:{port}/{db}")
@@ -204,7 +237,7 @@ impl Config {
         let port = env_or("DB_PORT", "3306");
         let database = env::var("DB_DATABASE").context("DB_DATABASE is required")?;
         let user = env_or("DB_USERNAME", "root");
-        let password = env::var("DB_PASSWORD").unwrap_or_default();
+        let password = resolve_secret(env::var("DB_PASSWORD").ok(), "DB_PASSWORD_FILE")?;
 
         let database_url = env::var("FBOARD_DATABASE_URL").unwrap_or_else(|_| {
             format!(
@@ -222,7 +255,7 @@ impl Config {
             &format!("0.0.0.0:{}", env_or("PORT", "7001")),
         );
         let app_url = env_or("APP_URL", "http://127.0.0.1:7001");
-        let app_key = env::var("APP_KEY").unwrap_or_default();
+        let app_key = resolve_secret(env::var("APP_KEY").ok(), "APP_KEY_FILE")?;
 
         validate_production(&env_name, &password, &app_key, &app_url)?;
 
@@ -234,6 +267,8 @@ impl Config {
             }
         }
 
+        let redis_password =
+            resolve_secret(env::var("REDIS_PASSWORD").ok(), "REDIS_PASSWORD_FILE")?;
         let redis_url = env::var("REDIS_URL")
             .ok()
             .filter(|value| !value.trim().is_empty())
@@ -243,8 +278,7 @@ impl Config {
                     .filter(|value| !value.trim().is_empty())?;
                 let port = env_or("REDIS_PORT", "6379");
                 let db = env_or("REDIS_DB", "0");
-                let password = env::var("REDIS_PASSWORD").unwrap_or_default();
-                Some(redis_url_from_parts(&host, &port, &db, &password))
+                Some(redis_url_from_parts(&host, &port, &db, &redis_password))
             });
 
         let admin_dist = PathBuf::from(env_or("FBOARD_ADMIN_DIST", "public/assets/admin"));
@@ -260,10 +294,15 @@ impl Config {
         let cors_origins = env::var("FBOARD_CORS_ORIGINS")
             .map(|value| parse_cors_origins(&value))
             .unwrap_or_default();
-        let metrics_token = env::var("FBOARD_METRICS_TOKEN")
+        let metrics_direct = env::var("FBOARD_METRICS_TOKEN")
             .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
+            .map(|value| value.trim().to_string());
+        let metrics_raw = resolve_secret(metrics_direct, "FBOARD_METRICS_TOKEN_FILE")?;
+        let metrics_token = if metrics_raw.is_empty() {
+            None
+        } else {
+            Some(metrics_raw)
+        };
 
         let db_max_connections =
             clamp_db_max_connections(env_parse_or("FBOARD_DB_MAX_CONNECTIONS", 20));
@@ -471,5 +510,74 @@ mod tests {
             redact_url_password("mysql://root@127.0.0.1:3306/fboard"),
             "mysql://root@127.0.0.1:3306/fboard"
         );
+    }
+
+    fn temp_secret_path(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "fboard-config-test-{}-{tag}-{nanos}.secret",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn pick_secret_prefers_direct_over_file() {
+        assert_eq!(
+            pick_secret(Some("direct".to_string()), Some("from-file".to_string())),
+            "direct"
+        );
+    }
+
+    #[test]
+    fn pick_secret_uses_file_when_direct_missing() {
+        assert_eq!(
+            pick_secret(None, Some("from-file".to_string())),
+            "from-file"
+        );
+    }
+
+    #[test]
+    fn pick_secret_uses_file_when_direct_empty() {
+        assert_eq!(
+            pick_secret(Some(String::new()), Some("from-file".to_string())),
+            "from-file"
+        );
+    }
+
+    #[test]
+    fn pick_secret_empty_when_both_missing() {
+        assert_eq!(pick_secret(None, None), "");
+        assert_eq!(pick_secret(Some(String::new()), None), "");
+    }
+
+    #[test]
+    fn read_secret_file_strips_only_trailing_crlf() {
+        let cases: &[(&str, &str)] = &[
+            ("a\nb \r\n", "a\nb "),
+            ("only-lf\n", "only-lf"),
+            ("no-newline", "no-newline"),
+            ("\r\n", ""),
+        ];
+        for (index, (content, expected)) in cases.iter().enumerate() {
+            let path = temp_secret_path(&format!("crlf-{index}"));
+            std::fs::write(&path, content).expect("write temp secret file");
+            let path_str = path.to_str().expect("temp path is utf-8");
+            let secret = read_secret_file("DB_PASSWORD_FILE", path_str);
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(secret.expect("read temp secret file"), *expected);
+        }
+    }
+
+    #[test]
+    fn read_secret_file_missing_reports_var_name() {
+        let path = temp_secret_path("missing");
+        let _ = std::fs::remove_file(&path);
+        let path_str = path.to_str().expect("temp path is utf-8");
+        let err =
+            read_secret_file("APP_KEY_FILE", path_str).expect_err("missing secret file must fail");
+        assert!(format!("{err:?}").contains("APP_KEY_FILE"), "{err:?}");
     }
 }

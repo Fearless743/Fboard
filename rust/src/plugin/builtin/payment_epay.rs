@@ -38,9 +38,20 @@ fn config_fields() -> Value {
             "type": "string",
             "label": "支付类型",
             "placeholder": "alipay",
-            "description": "支付类型，如 alipay / wxpay / qqpay，可留空",
+            "description": "mapi.php 下单必填，如 alipay / wxpay / qqpay；留空可能被网关拒绝",
             "required": false,
             "value": ""
+        },
+        "pay_mode": {
+            "type": "select",
+            "label": "支付方式",
+            "description": "统一调用网关 mapi.php 下单：跳转取响应 payurl，二维码取响应 qrcode（字段缺失时互为兜底）",
+            "required": false,
+            "value": "redirect",
+            "options": [
+                {"value": "redirect", "label": "跳转（默认，取 payurl 跳转）"},
+                {"value": "qrcode", "label": "二维码（取 qrcode 扫码）"}
+            ]
         }
     })
 }
@@ -94,8 +105,11 @@ impl NativePlugin for EpayPlugin {
                     .get("return_url")
                     .and_then(|v| v.as_str())
                     .unwrap_or_default();
-                pay(&config, trade_no, amount, notify_url, return_url)
-                    .ok_or_else(|| anyhow::anyhow!("EPay 配置不完整"))
+                let client_ip = order
+                    .get("client_ip")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                pay(&config, trade_no, amount, notify_url, return_url, client_ip).await
             }
             "payment.notify" => {
                 let config = params.get("config").cloned().unwrap_or_else(|| json!({}));
@@ -111,14 +125,14 @@ impl NativePlugin for EpayPlugin {
     }
 }
 
-fn pay(
+fn signed_params(
     config: &Value,
     trade_no: &str,
     amount_cents: i64,
     notify_url: &str,
     return_url: &str,
-) -> Option<Value> {
-    let url = config.get("url").and_then(|v| v.as_str())?;
+    client_ip: &str,
+) -> Option<Vec<(String, String)>> {
     let pid = config.get("pid").and_then(|v| v.as_str())?;
     let key = config.get("key").and_then(|v| v.as_str())?;
     let mut params: Vec<(String, String)> = vec![
@@ -136,6 +150,10 @@ fn pay(
     {
         params.push(("type".into(), ty.into()));
     }
+    // mapi.php 文档要求 clientip 必填（下单用户 IP），有值才带入并参与签名
+    if !client_ip.is_empty() {
+        params.push(("clientip".into(), client_ip.into()));
+    }
     params.sort_by(|a, b| a.0.cmp(&b.0));
     let query = params
         .iter()
@@ -145,29 +163,65 @@ fn pay(
     let sign = util::md5_hex(&format!("{query}{key}"));
     params.push(("sign".into(), sign));
     params.push(("sign_type".into(), "MD5".into()));
-    // submit.php 同时兼容 GET/POST；改用 POST 表单提交，避免订单参数与签名暴露在 URL 中
-    let action = format!("{}/submit.php", url.trim_end_matches('/'));
-    let mut form = format!("<form action=\"{action}\" method=\"post\">");
-    for (k, v) in &params {
-        form.push_str(&format!(
-            "<input type=\"hidden\" name=\"{}\" value=\"{}\">",
-            html_escape(k),
-            html_escape(v)
-        ));
-    }
-    form.push_str("<script>document.forms[0].submit()</script></form>");
-    Some(json!({
-        "type": 2,
-        "data": form
-    }))
+    Some(params)
 }
 
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
+/// mapi.php 文档约定 payurl/qrcode/urlscheme 只返回其一：跳转模式优先 payurl，
+/// 二维码模式优先 qrcode，缺失时按其余字段兜底并匹配返回 type；code 存在且非 1 视为失败。
+fn mapi_result(resp: &Value, qrcode_mode: bool) -> Option<Value> {
+    if let Some(code) = resp.get("code") {
+        if code.as_i64() != Some(1) && code.as_str() != Some("1") {
+            return None;
+        }
+    }
+    let fields: [(&str, i64); 3] = if qrcode_mode {
+        [("qrcode", 0), ("payurl", 1), ("urlscheme", 1)]
+    } else {
+        [("payurl", 1), ("urlscheme", 1), ("qrcode", 0)]
+    };
+    fields.iter().find_map(|(field, ty)| {
+        resp.get(field)
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .map(|data| json!({"type": ty, "data": data}))
+    })
+}
+
+async fn pay(
+    config: &Value,
+    trade_no: &str,
+    amount_cents: i64,
+    notify_url: &str,
+    return_url: &str,
+    client_ip: &str,
+) -> anyhow::Result<Value> {
+    let url = config
+        .get("url")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("EPay 配置不完整"))?;
+    let base = url.trim_end_matches('/');
+    let params = signed_params(config, trade_no, amount_cents, notify_url, return_url, client_ip)
+        .ok_or_else(|| anyhow::anyhow!("EPay 配置不完整"))?;
+
+    // 统一走 mapi.php 下单；旧 submit_method/未知 pay_mode 回落跳转模式
+    let qrcode_mode = config.get("pay_mode").and_then(|v| v.as_str()) == Some("qrcode");
+    let resp: Value = reqwest::Client::new()
+        .post(format!("{base}/mapi.php"))
+        .form(&params)
+        .timeout(std::time::Duration::from_secs(20))
+        .send()
+        .await?
+        .json()
+        .await?;
+    mapi_result(&resp, qrcode_mode).ok_or_else(|| {
+        anyhow::anyhow!(
+            "{}",
+            resp.get("msg")
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.is_empty())
+                .unwrap_or("创建支付订单失败")
+        )
+    })
 }
 
 fn notify(config: &Value, params: &HashMap<String, Value>) -> Option<Value> {
@@ -207,25 +261,67 @@ mod tests {
     }
 
     #[test]
-    fn pay_builds_signed_post_form() {
-        let result = pay(&config(), "T1", 1234, "https://panel/notify", "https://panel/return").unwrap();
-        assert_eq!(result["type"], 2);
-        let form = result["data"].as_str().unwrap();
-        assert!(form.starts_with("<form action=\"https://pay.example.com/submit.php\" method=\"post\">"));
-        assert!(form.contains("name=\"money\""));
-        assert!(form.contains("value=\"12.34\""));
-        assert!(form.contains("name=\"out_trade_no\""));
-        assert!(form.contains("value=\"T1\""));
-        assert!(form.contains("name=\"pid\""));
-        assert!(form.contains("value=\"1001\""));
-        assert!(form.contains("name=\"sign_type\""));
-        assert!(form.contains("value=\"MD5\""));
-        assert!(form.contains("document.forms[0].submit()"));
-        // 表单里的签名与通知回调验签规则一致（按 ASCII 排序 + URL 编码拼接 + 密钥）
+    fn signed_params_signs_clientip_when_present() {
+        let params = signed_params(&config(), "T1", 1234, "https://panel/notify", "https://panel/return", "203.0.113.7").unwrap();
+        assert!(params.contains(&("clientip".to_string(), "203.0.113.7".to_string())));
+        assert!(params.contains(&("money".to_string(), "12.34".to_string())));
+        assert!(params.contains(&("sign_type".to_string(), "MD5".to_string())));
+        // 签名覆盖 clientip（按 ASCII 排序在首位）+ URL 编码拼接 + 密钥，与回调验签规则一致
         let expected = util::md5_hex(
-            "money=12.34&name=T1&notify_url=https%3A%2F%2Fpanel%2Fnotify&out_trade_no=T1&pid=1001&return_url=https%3A%2F%2Fpanel%2Freturnsecret",
+            "clientip=203.0.113.7&money=12.34&name=T1&notify_url=https%3A%2F%2Fpanel%2Fnotify&out_trade_no=T1&pid=1001&return_url=https%3A%2F%2Fpanel%2Freturnsecret",
         );
-        assert!(form.contains(&format!("value=\"{expected}\"")));
+        assert!(params.contains(&("sign".to_string(), expected)));
+
+        // 无 IP 时不带 clientip，避免空值参与签名
+        let params = signed_params(&config(), "T1", 1234, "https://panel/notify", "https://panel/return", "").unwrap();
+        assert!(!params.iter().any(|(k, _)| k == "clientip"));
+    }
+
+    #[test]
+    fn pay_mode_field_defaults_to_redirect() {
+        // 未知/旧配置在 pay() 中回落跳转：仅 pay_mode == "qrcode"（精确值）走二维码优先
+        for cfg in [
+            config(),
+            json!({"url": "https://x", "pid": "1", "key": "k", "pay_mode": "redirect"}),
+            json!({"url": "https://x", "pid": "1", "key": "k", "pay_mode": "weird"}),
+            json!({"url": "https://x", "pid": "1", "key": "k", "submit_method": "post"}),
+        ] {
+            assert_ne!(cfg.get("pay_mode").and_then(|v| v.as_str()), Some("qrcode"));
+        }
+        let fields = config_fields();
+        assert_eq!(fields["pay_mode"]["type"], "select");
+        assert_eq!(fields["pay_mode"]["value"], "redirect");
+        assert_eq!(
+            fields["pay_mode"]["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|o| o["value"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["redirect", "qrcode"]
+        );
+        assert!(fields.get("submit_method").is_none());
+    }
+
+    #[test]
+    fn mapi_result_selects_field_by_mode_with_fallback() {
+        // 跳转模式：payurl > urlscheme > qrcode
+        let r = mapi_result(&json!({"code": 1, "qrcode": "qr1", "payurl": "pu1"}), false).unwrap();
+        assert_eq!((r["type"].as_i64(), r["data"].as_str()), (Some(1), Some("pu1")));
+        let r = mapi_result(&json!({"code": "1", "urlscheme": "us1", "qrcode": "qr1"}), false).unwrap();
+        assert_eq!((r["type"].as_i64(), r["data"].as_str()), (Some(1), Some("us1")));
+        let r = mapi_result(&json!({"code": 1, "qrcode": "qr1"}), false).unwrap();
+        assert_eq!((r["type"].as_i64(), r["data"].as_str()), (Some(0), Some("qr1")));
+
+        // 二维码模式：qrcode > payurl > urlscheme
+        let r = mapi_result(&json!({"code": 1, "qrcode": "qr1", "payurl": "pu1"}), true).unwrap();
+        assert_eq!((r["type"].as_i64(), r["data"].as_str()), (Some(0), Some("qr1")));
+        let r = mapi_result(&json!({"code": 1, "payurl": "pu1"}), true).unwrap();
+        assert_eq!((r["type"].as_i64(), r["data"].as_str()), (Some(1), Some("pu1")));
+
+        // 失败码 / 无支付字段
+        assert_eq!(mapi_result(&json!({"code": 0, "msg": "商户不存在", "qrcode": "qr1"}), true), None);
+        assert_eq!(mapi_result(&json!({"code": 1}), false), None);
     }
 
     #[test]

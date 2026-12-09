@@ -14,7 +14,7 @@ use crate::response::{ok, str_field};
 use crate::state::{SharedState, load_user_by_token};
 use crate::util;
 
-fn client_ip(headers: &HeaderMap, connect: Option<&std::net::SocketAddr>) -> String {
+pub(crate) fn client_ip(headers: &HeaderMap, connect: Option<&std::net::SocketAddr>) -> String {
     headers
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok())

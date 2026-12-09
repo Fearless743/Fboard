@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
-use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::extract::{ConnectInfo, Query, State};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
@@ -494,6 +494,8 @@ pub async fn coupon_check(
 
 pub async fn checkout(
     State(state): State<SharedState>,
+    ConnectInfo(connect): ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
     AuthUser(user): AuthUser,
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
@@ -585,6 +587,7 @@ pub async fn checkout(
                 "trade_no": order.trade_no,
                 "total_amount": payable,
                 "user_id": order.user_id,
+                "client_ip": crate::api::auth::client_ip(&headers, Some(&connect)),
                 "stripe_token": body.get("token").cloned().unwrap_or(Value::Null),
             }),
             &ctx,

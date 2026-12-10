@@ -35,6 +35,9 @@ use Symfony\Component\HttpFoundation\Response as SymfonyResponse;
  */
 class PhpWorkerDispatcher
 {
+    /** @var array<int, array{plugin: AbstractPlugin, config: array}> 插件实例 → initialize 后 DB 配置基线（进程级快照） */
+    private static array $configBaselines = [];
+
     private ?PluginManager $pluginManager = null;
 
     public function __construct(?PluginManager $pluginManager = null)
@@ -249,14 +252,25 @@ class PhpWorkerDispatcher
         return $hook;
     }
 
-    /** 请求 config 优先、叠加 params.config 到插件 DB 配置之上，未传时保留 initialize 时注入的 DB 配置 */
+    /**
+     * 每请求独立合并配置：以基线（initialize 注入的 DB 配置）为底，叠加 params.config 与请求 config 后整表 setConfig。
+     * 基线在插件实例进程内首次 applyConfig 前快照（静态表，跨 Dispatcher 实例有效），
+     * 避免常驻 worker 内向已变异的单例配置累积合并导致上请求配置残留泄漏（含密钥键）；
+     * 两者皆空时整表恢复基线。
+     */
     private function applyConfig(AbstractPlugin $plugin, array $config, mixed $params): void
     {
-        $extra = is_array($params) && is_array($params['config'] ?? null) ? $params['config'] : [];
-        if ($extra === [] && $config === []) {
-            return;
+        $id = spl_object_id($plugin);
+        if (!isset(self::$configBaselines[$id]) || self::$configBaselines[$id]['plugin'] !== $plugin) {
+            $this->pluginManager()->initializeEnabledPlugins();
+            self::$configBaselines[$id] = [
+                'plugin' => $plugin,
+                'config' => $plugin->getConfig() ?: [],
+            ];
         }
-        $plugin->setConfig(array_merge($plugin->getConfig() ?: [], $extra, $config));
+
+        $extra = is_array($params) && is_array($params['config'] ?? null) ? $params['config'] : [];
+        $plugin->setConfig(array_merge(self::$configBaselines[$id]['config'], $extra, $config));
     }
 
     private function protocolClassFor(string $code): ?string

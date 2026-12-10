@@ -425,6 +425,8 @@ impl PhpWorkerPool {
         Err(last_err.unwrap_or_else(|| anyhow!("no php worker available")))
     }
 
+    // Retained public pool API for health checks/tests; boot uses request_raw directly.
+    #[allow(dead_code)]
     pub async fn ping(&self) -> Result<()> {
         if self.closed.load(Ordering::SeqCst) {
             bail!("php worker pool is closed");

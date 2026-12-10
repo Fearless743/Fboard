@@ -8,6 +8,10 @@
 //! (timeout, I/O error, EOF, malformed line, mismatched id) kill that
 //! worker; it is respawned lazily on the next borrow. A well-formed
 //! `ok:false` response is an application error and keeps the worker alive.
+//! Lines are capped at `MAX_LINE_BYTES` (16 MiB, counting the newline)
+//! in both directions, matching the PHP worker: oversize requests are
+//! rejected locally without touching the worker, oversize responses
+//! are a transport failure.
 
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -20,6 +24,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 use tokio::time::timeout;
+
+pub(crate) const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const SHUTDOWN_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -95,6 +101,47 @@ enum CallFailure {
     AfterSend(anyhow::Error),
 }
 
+/// Read one `\n`-terminated line, refusing to buffer more than
+/// `MAX_LINE_BYTES` (newline included). Returns `(bytes_read, line)`;
+/// `bytes_read == 0` means EOF before any byte.
+async fn read_bounded_line(stdout: &mut BufReader<ChildStdout>) -> Result<(usize, String)> {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let mut consume = 0usize;
+        let mut done = false;
+        {
+            let available = stdout.fill_buf().await?;
+            if available.is_empty() {
+                done = true;
+            } else if let Some(pos) = available.iter().position(|b| *b == b'\n') {
+                let take = pos + 1;
+                if buf.len() + take > MAX_LINE_BYTES {
+                    bail!("php worker response line too large: exceeds {MAX_LINE_BYTES} bytes");
+                }
+                buf.extend_from_slice(&available[..take]);
+                consume = take;
+                done = true;
+            } else {
+                if buf.len() + available.len() > MAX_LINE_BYTES {
+                    bail!("php worker response line too large: exceeds {MAX_LINE_BYTES} bytes");
+                }
+                buf.extend_from_slice(available);
+                consume = available.len();
+            }
+        }
+        if consume > 0 {
+            stdout.consume(consume);
+        }
+        if done {
+            break;
+        }
+    }
+    let n = buf.len();
+    let out = String::from_utf8(buf)
+        .map_err(|e| anyhow!(e).context("php worker response is not valid utf-8"))?;
+    Ok((n, out))
+}
+
 async fn request_raw(
     worker: &mut Worker,
     id: u64,
@@ -110,6 +157,13 @@ async fn request_raw(
         Ok(line) => line,
         Err(e) => return Err(anyhow!(e).context("serialize php worker request")),
     };
+    // Local rejection only: nothing written, worker stays alive.
+    if line.len() + 1 > MAX_LINE_BYTES {
+        return Err(anyhow!(
+            "php worker request line too large: {} bytes (limit {MAX_LINE_BYTES})",
+            line.len() + 1
+        ));
+    }
 
     let read_fut = async {
         let stdin = worker
@@ -123,9 +177,7 @@ async fn request_raw(
             .stdout
             .as_mut()
             .ok_or_else(|| anyhow!("php worker stdout closed"))?;
-        let mut out = String::new();
-        let n = stdout.read_line(&mut out).await?;
-        anyhow::Ok((n, out))
+        anyhow::Ok(read_bounded_line(stdout).await?)
     };
 
     let resp_line = match timeout(dur, read_fut).await {
@@ -338,6 +390,12 @@ impl PhpWorkerPool {
         for offset in 0..count {
             let idx = (start + offset) % count;
             if let Ok(mut guard) = self.workers[idx].try_lock() {
+                // Re-check after acquiring: close() may have marked the pool
+                // closed (and already passed this slot) while a previous
+                // slot's respawn was in flight. Never send on a closed pool.
+                if self.closed.load(Ordering::SeqCst) {
+                    bail!("php worker pool is closed");
+                }
                 match self
                     .attempt_on(&mut guard, id, code, method, params.clone(), config.clone())
                     .await
@@ -377,6 +435,9 @@ impl PhpWorkerPool {
         let mut last_err: Option<anyhow::Error> = None;
         for mutex in &self.workers {
             let mut guard = mutex.lock().await;
+            if self.closed.load(Ordering::SeqCst) {
+                bail!("php worker pool is closed");
+            }
             let id = self.alloc_id();
             match self
                 .attempt_on(&mut guard, id, None, "ping", json!({}), json!({}))
@@ -481,19 +542,71 @@ while True:
         resp = {"id": (rid or 0) + 999, "ok": True, "result": "wrong-id"}
     elif method == "fail":
         resp = {"id": rid, "ok": False, "error": {"code": "boom", "message": "boom-fail"}}
+    elif method == "huge":
+        resp = {"id": rid, "ok": True, "result": "x" * (17 * 1024 * 1024)}
     else:
         resp = {"id": rid, "ok": False, "error": {"code": "unknown", "message": "unknown method"}}
     print(json.dumps(resp), flush=True)
 "##;
 
-    fn write_fake_worker(tag: &str) -> PathBuf {
+    // Generation counter in argv[1]: the first two processes (pool boot)
+    // answer ping normally; respawned processes hang on ping, simulating
+    // a boot ping stuck in flight while close() runs concurrently.
+    const FAKE_WORKER_HANG_RESPAWN_PING: &str = r##"
+import json
+import sys
+import time
+
+state_path = sys.argv[1] if len(sys.argv) > 1 else ""
+gen = 1
+if state_path:
+    try:
+        with open(state_path) as f:
+            gen = int((f.read().strip() or "0")) + 1
+    except Exception:
+        gen = 1
+    with open(state_path, "w") as f:
+        f.write(str(gen))
+hang_ping = gen > 2
+
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        req = json.loads(line)
+    except Exception:
+        continue
+    rid = req.get("id")
+    method = req.get("method")
+    if method == "shutdown":
+        break
+    elif method == "ping":
+        if hang_ping:
+            time.sleep(30)
+        resp = {"id": rid, "ok": True, "result": "pong"}
+    elif method == "echo":
+        resp = {"id": rid, "ok": True, "result": req.get("params")}
+    else:
+        resp = {"id": rid, "ok": False, "error": {"code": "unknown", "message": "unknown method"}}
+    print(json.dumps(resp), flush=True)
+"##;
+
+    fn write_script(tag: &str, content: &str) -> PathBuf {
         let n = SEQ.fetch_add(1, Ordering::SeqCst);
         let path = std::env::temp_dir().join(format!(
             "fboard-php-worker-fake-{}-{tag}-{n}.py",
             std::process::id()
         ));
-        std::fs::write(&path, FAKE_WORKER).expect("write fake worker script");
+        std::fs::write(&path, content).expect("write fake worker script");
         path
+    }
+
+    fn write_fake_worker(tag: &str) -> PathBuf {
+        write_script(tag, FAKE_WORKER)
     }
 
     async fn make_pool(script: &Path, count: usize, timeout_ms: u64) -> Arc<PhpWorkerPool> {
@@ -654,6 +767,115 @@ while True:
         assert_eq!(echoed, json!({"via": "public"}));
         pool.close().await;
         let _ = std::fs::remove_file(&script);
+    }
+
+    #[tokio::test]
+    async fn oversize_request_rejected_without_killing_worker() {
+        let script = write_fake_worker("bigreq");
+        let pool = make_pool(&script, 1, 2000).await;
+        let pid_before = {
+            let guard = pool.workers[0].lock().await;
+            guard.child.as_ref().and_then(|child| child.id())
+        };
+        assert!(pid_before.is_some(), "worker must have a pid at boot");
+
+        let big = "x".repeat(MAX_LINE_BYTES + 1);
+        let err = pool
+            .call(None, "echo", json!({"blob": big}), json!({}))
+            .await
+            .expect_err("oversize request must be rejected locally");
+        assert!(
+            err.to_string().contains("request line too large"),
+            "oversize request error expected: {err}"
+        );
+
+        // Same subprocess must survive: local rejection never wrote a line.
+        let pid_after = {
+            let guard = pool.workers[0].lock().await;
+            guard.child.as_ref().and_then(|child| child.id())
+        };
+        assert_eq!(pid_before, pid_after, "worker must not be killed/respawned");
+        let echoed = pool
+            .call(None, "echo", json!({"after": "bigreq"}), json!({}))
+            .await
+            .expect("echo after oversize rejection on same worker");
+        assert_eq!(echoed, json!({"after": "bigreq"}));
+
+        pool.close().await;
+        let _ = std::fs::remove_file(&script);
+    }
+
+    #[tokio::test]
+    async fn oversize_response_kills_worker_and_respawns() {
+        let script = write_fake_worker("bigresp");
+        let pool = make_pool(&script, 1, 5000).await;
+
+        let err = pool
+            .call(None, "huge", json!({}), json!({}))
+            .await
+            .expect_err("oversize response must error");
+        assert!(
+            err.to_string().contains("response line too large"),
+            "oversize response error expected: {err}"
+        );
+
+        // Worker was killed as a transport failure; next borrow respawns it.
+        let echoed = pool
+            .call(None, "echo", json!({"after": "bigresp"}), json!({}))
+            .await
+            .expect("echo after oversize response respawn");
+        assert_eq!(echoed, json!({"after": "bigresp"}));
+
+        pool.close().await;
+        let _ = std::fs::remove_file(&script);
+    }
+
+    #[tokio::test]
+    async fn concurrent_close_during_hung_respawn_ping_returns_closed() {
+        let script = write_script("hangping", FAKE_WORKER_HANG_RESPAWN_PING);
+        let state_path = script.with_extension("state");
+        let _ = std::fs::remove_file(&state_path);
+        let script_str = script.to_str().expect("script path utf8");
+        let state_str = state_path.to_str().expect("state path utf8");
+        let pool =
+            PhpWorkerPool::start_with_command("python3", &[script_str, state_str], 2, 2000, 800)
+                .await
+                .expect("start pool with hanging respawn ping");
+
+        // Both workers crash; the next call must respawn (gen 3) and its
+        // boot ping hangs, holding that slot's mutex.
+        for mutex in &pool.workers {
+            let mut guard = mutex.lock().await;
+            kill_worker(&mut guard).await;
+        }
+        let pool2 = Arc::clone(&pool);
+        let call_handle =
+            tokio::spawn(async move { pool2.call(None, "echo", json!({"x": 1}), json!({})).await });
+        // Let the call enter the hung respawn ping, then close concurrently:
+        // close shuts the other slot and blocks on the held one; when the
+        // boot ping times out the call must see `closed`, never respawn
+        // the slot close already passed.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        pool.close().await;
+        let joined = tokio::time::timeout(Duration::from_secs(10), call_handle)
+            .await
+            .expect("concurrent call must finish")
+            .expect("join concurrent call");
+        let err = joined.expect_err("call racing close must fail, not succeed on a leaked worker");
+        assert!(
+            err.to_string().contains("closed"),
+            "call racing close must return closed error, got: {err}"
+        );
+        for mutex in &pool.workers {
+            let guard = mutex.lock().await;
+            assert!(
+                guard.child.is_none(),
+                "no worker process may survive close (respawn-after-close leak)"
+            );
+        }
+
+        let _ = std::fs::remove_file(&script);
+        let _ = std::fs::remove_file(&state_path);
     }
 
     #[tokio::test]

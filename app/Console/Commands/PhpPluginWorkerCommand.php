@@ -21,7 +21,13 @@ class PhpPluginWorkerCommand extends Command
      */
     protected $description = 'PHP 插件 worker：STDIN 逐行读 JSON 请求，STDOUT 逐行写 JSON 响应';
 
-    private const MAX_LINE_BYTES = 1024 * 1024;
+    // subscribe.render 的 params 含全部可见服务器（每节点约 0.4–1.5KB）、模板（约 71KB 起）与全量 settings，
+    // 两千节点即数 MB，故上限放宽到 16MiB 仍保留防失控兜底；超限语义不变：回 bad_json 且不退出、整行丢弃至换行。
+    private const MAX_LINE_BYTES = 16 * 1024 * 1024;
+
+    private bool $shouldStop = false;
+
+    private string $inBuffer = '';
 
     public function handle(): int
     {
@@ -32,13 +38,17 @@ class PhpPluginWorkerCommand extends Command
         $out = defined('STDOUT') ? STDOUT : fopen('php://stdout', 'w');
         $err = defined('STDERR') ? STDERR : fopen('php://stderr', 'w');
 
+        $this->shouldStop = false;
+        $this->inBuffer = '';
+        stream_set_blocking($in, false);
+
         if (function_exists('pcntl_async_signals')) {
             pcntl_async_signals(true);
         }
         if (function_exists('pcntl_signal') && extension_loaded('pcntl')) {
-            $handler = function () use ($err) {
-                fwrite($err, "[fboard:php-worker] received signal, exiting\n");
-                exit(0);
+            // handler 只置标志：阻塞读由 readLine 的非阻塞轮询检测标志后走正常返回退出 0
+            $handler = function () {
+                $this->shouldStop = true;
             };
             pcntl_signal(SIGTERM, $handler);
             pcntl_signal(SIGINT, $handler);
@@ -56,8 +66,12 @@ class PhpPluginWorkerCommand extends Command
         while (true) {
             $tooLarge = false;
             $eof = false;
-            $line = $this->readLine($in, $tooLarge, $eof);
+            $stopped = false;
+            $line = $this->readLine($in, $tooLarge, $eof, $stopped);
 
+            if ($stopped) {
+                break;
+            }
             if ($line === null && !$tooLarge) {
                 break;
             }
@@ -141,35 +155,90 @@ class PhpPluginWorkerCommand extends Command
     /**
      * @param resource $in
      */
-    private function readLine($in, bool &$tooLarge, bool &$eof): ?string
+    private function readLine($in, bool &$tooLarge, bool &$eof, bool &$stopped): ?string
     {
         $tooLarge = false;
         $eof = false;
-        $line = '';
+        $stopped = false;
+        $parts = [];
+        $lineLen = 0;
 
         while (true) {
-            $chunk = fgets($in, 8192);
-            if ($chunk === false) {
-                $eof = true;
-                break;
+            if ($this->shouldStop) {
+                $stopped = true;
+                return null;
             }
-            if (!$tooLarge) {
-                $line .= $chunk;
-                if (strlen($line) > self::MAX_LINE_BYTES) {
-                    $tooLarge = true;
-                    $line = '';
+            if (function_exists('pcntl_signal_dispatch')) {
+                pcntl_signal_dispatch();
+            }
+            if ($this->shouldStop) {
+                $stopped = true;
+                return null;
+            }
+
+            $pos = strpos($this->inBuffer, "\n");
+            if ($pos !== false) {
+                $segment = substr($this->inBuffer, 0, $pos + 1);
+                $this->inBuffer = substr($this->inBuffer, $pos + 1);
+                if (!$tooLarge) {
+                    $parts[] = $segment;
+                    $lineLen += strlen($segment);
+                    if ($lineLen > self::MAX_LINE_BYTES) {
+                        $tooLarge = true;
+                        $parts = [];
+                    }
                 }
+                return $tooLarge ? '' : implode('', $parts);
             }
-            if (str_ends_with($chunk, "\n")) {
-                break;
+
+            if ($this->inBuffer !== '') {
+                if (!$tooLarge) {
+                    $parts[] = $this->inBuffer;
+                    $lineLen += strlen($this->inBuffer);
+                    if ($lineLen > self::MAX_LINE_BYTES) {
+                        $tooLarge = true;
+                        $parts = [];
+                    }
+                }
+                $this->inBuffer = '';
+                continue;
             }
+
+            $read = [$in];
+            $write = null;
+            $except = null;
+            $ready = @stream_select($read, $write, $except, 0, 200000);
+            if ($ready === false || $ready === 0) {
+                continue;
+            }
+
+            $chunk = fread($in, 65536);
+            if ($chunk === false || $chunk === '') {
+                if (feof($in)) {
+                    $eof = true;
+                    if ($this->inBuffer !== '') {
+                        if (!$tooLarge) {
+                            $parts[] = $this->inBuffer;
+                            $lineLen += strlen($this->inBuffer);
+                            if ($lineLen > self::MAX_LINE_BYTES) {
+                                $tooLarge = true;
+                                $parts = [];
+                            }
+                        }
+                        $this->inBuffer = '';
+                    }
+                    break;
+                }
+                continue;
+            }
+            $this->inBuffer .= $chunk;
         }
 
-        if ($line === '' && !$tooLarge) {
+        if ($parts === [] && !$tooLarge) {
             return null;
         }
 
-        return $line;
+        return $tooLarge ? '' : implode('', $parts);
     }
 
     /**

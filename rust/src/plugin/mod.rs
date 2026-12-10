@@ -214,10 +214,6 @@ impl PluginRegistry {
             .find(|plugin| plugin.meta().code.eq_ignore_ascii_case(&wanted))
     }
 
-    pub fn contains(&self, code: &str) -> bool {
-        self.get(code).is_some()
-    }
-
     pub fn config_fields(&self, code: &str) -> Value {
         self.get(code)
             .map(|plugin| plugin.meta().config_fields)
@@ -801,7 +797,6 @@ mod tests {
             registry.get("ONLYPHP").expect("get php").meta().name,
             "php-only"
         );
-        assert!(registry.contains("onlyphp"));
         assert_eq!(registry.all().len(), 3);
 
         registry.reload(); // rescans Lua (empty dirs); php list is preserved

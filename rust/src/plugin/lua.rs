@@ -901,7 +901,7 @@ mod tests {
 
         let state = build_state(&["db".into()], &[]).unwrap();
         state
-            .load(&format!(
+            .load(format!(
                 r#"
                 function handle()
                   local affected = fboard.db.execute(

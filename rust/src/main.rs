@@ -108,7 +108,41 @@ async fn serve(cfg: Config) -> anyhow::Result<()> {
     } else {
         settings::Settings::load(&pool).await
     };
-    let plugin = plugin::PluginRegistry::load(&cfg);
+    // PHP worker pool is an optional extension, unlike `require_redis`
+    // (fail-fast): a missing/broken PHP runtime must not block core startup,
+    // so start failures degrade to `None` (no PHP plugins) and continue.
+    let php_pool = if cfg.php_worker_count == 0 {
+        tracing::info!("PHP worker pool disabled: FBOARD_PHP_WORKER_COUNT=0");
+        None
+    } else if let Some(artisan) = cfg.php_worker_artisan() {
+        // `php_worker_artisan()` is `php_worker_app.join("artisan")` (Z06).
+        if artisan.exists() {
+            let worker_cfg = plugin::php_worker::PhpWorkerConfig {
+                bin: cfg.php_worker_bin.clone(),
+                artisan: artisan.display().to_string(),
+                count: cfg.php_worker_count,
+                timeout_ms: cfg.php_worker_timeout_ms,
+                boot_timeout_ms: 30_000,
+            };
+            match plugin::php_worker::PhpWorkerPool::start(worker_cfg).await {
+                Ok(pool) => {
+                    tracing::info!(count = cfg.php_worker_count, "PHP worker pool started");
+                    Some(pool)
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "PHP worker pool failed to start; continuing without PHP plugins");
+                    None
+                }
+            }
+        } else {
+            tracing::warn!(artisan = %artisan.display(), "PHP worker pool disabled: artisan not found");
+            None
+        }
+    } else {
+        tracing::info!("PHP worker pool disabled: FBOARD_PHP_WORKER_APP not configured");
+        None
+    };
+    let plugin = plugin::PluginRegistry::load_with_php(&cfg, php_pool.clone());
 
     let redis = match cfg.redis_url.clone() {
         Some(url) => match ws_redis::RedisBridge::connect(&url).await {
@@ -189,6 +223,9 @@ async fn serve(cfg: Config) -> anyhow::Result<()> {
     remind_handle.abort();
     let _ = traffic_handle.await;
     let _ = remind_handle.await;
+    if let Some(php_pool) = &php_pool {
+        php_pool.close().await;
+    }
     pool.close().await;
     result?;
     Ok(())

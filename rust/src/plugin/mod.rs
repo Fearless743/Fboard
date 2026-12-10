@@ -121,10 +121,6 @@ pub struct PluginRegistry {
 }
 
 impl PluginRegistry {
-    pub fn load(cfg: &Config) -> Arc<Self> {
-        Self::load_with_php(cfg, None)
-    }
-
     pub fn load_with_php(cfg: &Config, pool: Option<Arc<php_worker::PhpWorkerPool>>) -> Arc<Self> {
         let builtin_plugins = builtin::plugins();
         let lua_loaded = Self::scan_lua(&builtin_plugins, &cfg.plugin_dirs);

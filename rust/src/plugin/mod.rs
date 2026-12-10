@@ -13,10 +13,12 @@
 //! `query`; it requires `permissions: ["db"]`.
 
 mod builtin;
-mod lua;
 pub mod db;
+mod lua;
+pub mod php;
+pub mod php_worker;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
@@ -113,27 +115,59 @@ pub struct PluginRegistry {
     builtin: Vec<Arc<dyn NativePlugin>>,
     lua: RwLock<Vec<Arc<dyn NativePlugin>>>,
     dirs: Vec<PathBuf>,
+    php: Vec<Arc<dyn NativePlugin>>,
+    php_pool: Option<Arc<php_worker::PhpWorkerPool>>,
+    php_codes: HashSet<String>,
 }
 
 impl PluginRegistry {
     pub fn load(cfg: &Config) -> Arc<Self> {
-        let registry = Arc::new(Self {
-            builtin: builtin::plugins(),
-            lua: RwLock::new(Vec::new()),
-            dirs: cfg.plugin_dirs.clone(),
-        });
-        registry.reload();
-        registry
+        Self::load_with_php(cfg, None)
     }
 
-    /// Re-scan Lua plugins from `FBOARD_PLUGIN_DIRS`.
-    pub fn reload(&self) {
-        let builtin_codes: Vec<String> = self
-            .builtin
+    pub fn load_with_php(cfg: &Config, pool: Option<Arc<php_worker::PhpWorkerPool>>) -> Arc<Self> {
+        let builtin_plugins = builtin::plugins();
+        let lua_loaded = Self::scan_lua(&builtin_plugins, &cfg.plugin_dirs);
+        // Native plugins (builtin, then Lua) win over PHP on code conflicts.
+        let native_codes: HashSet<String> = builtin_plugins
+            .iter()
+            .chain(&lua_loaded)
+            .map(|plugin| plugin.meta().code.to_ascii_lowercase())
+            .collect();
+        let php_loaded = match &pool {
+            Some(pool) => php::load_from_dirs(&cfg.php_plugin_dirs, Arc::clone(pool)),
+            None => Vec::new(),
+        };
+        let mut php = Vec::new();
+        let mut php_codes = HashSet::new();
+        for plugin in php_loaded {
+            let code = plugin.meta().code.to_ascii_lowercase();
+            if native_codes.contains(&code) {
+                tracing::warn!(code = %code, "PHP plugin conflicts with a native plugin; ignored");
+                continue;
+            }
+            php_codes.insert(code);
+            php.push(plugin);
+        }
+        Arc::new(Self {
+            builtin: builtin_plugins,
+            lua: RwLock::new(lua_loaded),
+            dirs: cfg.plugin_dirs.clone(),
+            php,
+            php_pool: pool,
+            php_codes,
+        })
+    }
+
+    fn scan_lua(
+        builtin_plugins: &[Arc<dyn NativePlugin>],
+        dirs: &[PathBuf],
+    ) -> Vec<Arc<dyn NativePlugin>> {
+        let builtin_codes: Vec<String> = builtin_plugins
             .iter()
             .map(|plugin| plugin.meta().code.to_ascii_lowercase())
             .collect();
-        let loaded: Vec<Arc<dyn NativePlugin>> = lua::load(&self.dirs)
+        lua::load(dirs)
             .into_iter()
             .filter(|plugin| {
                 let code = plugin.meta().code.to_ascii_lowercase();
@@ -144,7 +178,12 @@ impl PluginRegistry {
                     true
                 }
             })
-            .collect();
+            .collect()
+    }
+
+    /// Re-scan Lua plugins from `FBOARD_PLUGIN_DIRS` (php list is preserved).
+    pub fn reload(&self) {
+        let loaded = Self::scan_lua(&self.builtin, &self.dirs);
         *self.lua.write().unwrap_or_else(|e| {
             tracing::warn!(error = %e, "PluginRegistry lua RwLock poisoned; recovering");
             e.into_inner()
@@ -163,6 +202,8 @@ impl PluginRegistry {
                 .iter()
                 .cloned(),
         );
+        // Native first: builtin > lua > php (get() returns the first match).
+        out.extend(self.php.iter().cloned());
         out
     }
 
@@ -171,6 +212,10 @@ impl PluginRegistry {
         self.all()
             .into_iter()
             .find(|plugin| plugin.meta().code.eq_ignore_ascii_case(&wanted))
+    }
+
+    pub fn contains(&self, code: &str) -> bool {
+        self.get(code).is_some()
     }
 
     pub fn config_fields(&self, code: &str) -> Value {
@@ -349,6 +394,10 @@ impl PluginRegistry {
             if meta.builtin || meta.kind != PluginKind::Protocol {
                 continue;
             }
+            // v1: PHP plugins do not support `protocol.definitions`.
+            if self.php_codes.contains(&meta.code.to_ascii_lowercase()) {
+                continue;
+            }
             if !db_enabled(ctx.db, &meta.code, false).await {
                 continue;
             }
@@ -469,6 +518,10 @@ impl PluginRegistry {
             if meta.kind != PluginKind::Feature || meta.builtin {
                 continue;
             }
+            // v1: PHP plugins do not support `plugin.ui.nav`.
+            if self.php_codes.contains(&meta.code.to_ascii_lowercase()) {
+                continue;
+            }
             if !db_enabled(ctx.db, &meta.code, false).await {
                 continue;
             }
@@ -487,6 +540,10 @@ impl PluginRegistry {
         for plugin in self.all() {
             let meta = plugin.meta();
             if meta.kind != PluginKind::Feature || meta.builtin {
+                continue;
+            }
+            // v1: PHP plugins do not support `plugin.ui`.
+            if self.php_codes.contains(&meta.code.to_ascii_lowercase()) {
                 continue;
             }
             if !db_enabled(ctx.db, &meta.code, false).await {
@@ -536,6 +593,11 @@ impl PluginRegistry {
             if meta.kind != PluginKind::Feature || meta.builtin {
                 continue;
             }
+            // PHP plugins are triggered once, aggregated below; skipping them
+            // here prevents a per-plugin call plus the aggregate (double fire).
+            if self.php_codes.contains(&meta.code.to_ascii_lowercase()) {
+                continue;
+            }
             if !db_enabled(ctx.db, &meta.code, false).await {
                 continue;
             }
@@ -553,13 +615,39 @@ impl PluginRegistry {
                 }
             }
         }
+        if let Some(pool) = &self.php_pool {
+            match pool
+                .call(
+                    None,
+                    "hook.filter",
+                    json!({"hook": hook, "value": current, "args": args}),
+                    json!({}),
+                )
+                .await
+            {
+                Ok(result) => {
+                    if let Some(next) = result.get("value").cloned() {
+                        current = next;
+                    }
+                }
+                // Fail-open, mirroring per-plugin failures above.
+                Err(err) => {
+                    tracing::warn!(hook, error = %err, "PHP hook.filter failed; keeping current value");
+                }
+            }
+        }
         current
     }
 
     /// Let a plugin own node configuration generation (e.g. protocol plugins).
     pub async fn server_config(&self, params: Value, ctx: &PluginContext<'_>) -> Option<Value> {
         for plugin in self.all() {
-            if plugin.meta().builtin {
+            let meta = plugin.meta();
+            if meta.builtin {
+                continue;
+            }
+            // v1: PHP plugins do not support `server.config`.
+            if self.php_codes.contains(&meta.code.to_ascii_lowercase()) {
                 continue;
             }
             if let Some(result) = self
@@ -637,9 +725,49 @@ pub async fn notify_telegram(state: &crate::state::SharedState, method: &str, pa
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::sync::{Arc, RwLock};
 
-    use super::{output_code, PluginRegistry};
+    use serde_json::{json, Value};
+
+    use super::{output_code, NativePlugin, PluginContext, PluginKind, PluginMeta, PluginRegistry};
+
+    struct StubPlugin {
+        meta: PluginMeta,
+    }
+
+    #[async_trait::async_trait]
+    impl NativePlugin for StubPlugin {
+        fn meta(&self) -> PluginMeta {
+            self.meta.clone()
+        }
+
+        async fn call(
+            &self,
+            _method: &str,
+            _params: &Value,
+            _ctx: &PluginContext<'_>,
+        ) -> anyhow::Result<Value> {
+            Ok(json!({"name": self.meta.name}))
+        }
+    }
+
+    fn stub(code: &str, name: &str) -> Arc<dyn NativePlugin> {
+        Arc::new(StubPlugin {
+            meta: PluginMeta {
+                code: code.to_string(),
+                name: name.to_string(),
+                kind: PluginKind::Feature,
+                version: "1".to_string(),
+                description: String::new(),
+                author: String::new(),
+                builtin: false,
+                path: None,
+                config_fields: json!({}),
+                readme: String::new(),
+            },
+        })
+    }
 
     #[test]
     fn selects_output_by_client() {
@@ -658,11 +786,39 @@ mod tests {
     }
 
     #[test]
+    fn php_after_lua_and_survives_reload() {
+        let registry = Arc::new(PluginRegistry {
+            builtin: Vec::new(),
+            lua: RwLock::new(vec![stub("dup", "lua")]),
+            dirs: Vec::new(),
+            php: vec![stub("dup", "php"), stub("onlyphp", "php-only")],
+            php_pool: None,
+            php_codes: HashSet::from(["dup".to_string(), "onlyphp".to_string()]),
+        });
+        // Native first: builtin > lua > php; get() returns the first match.
+        assert_eq!(registry.get("DUP").expect("get dup").meta().name, "lua");
+        assert_eq!(
+            registry.get("ONLYPHP").expect("get php").meta().name,
+            "php-only"
+        );
+        assert!(registry.contains("onlyphp"));
+        assert_eq!(registry.all().len(), 3);
+
+        registry.reload(); // rescans Lua (empty dirs); php list is preserved
+        assert_eq!(registry.get("dup").expect("php dup").meta().name, "php");
+        assert_eq!(registry.all().len(), 2);
+        assert!(registry.php_codes.contains("onlyphp"));
+    }
+
+    #[test]
     fn recovers_from_poisoned_lua_lock() {
         let registry = Arc::new(PluginRegistry {
             builtin: Vec::new(),
             lua: RwLock::new(Vec::new()),
             dirs: Vec::new(),
+            php: Vec::new(),
+            php_pool: None,
+            php_codes: HashSet::new(),
         });
         let poisoner = Arc::clone(&registry);
         let handle = std::thread::spawn(move || {

@@ -1,10 +1,10 @@
 # Fboard Rust 重构基线
 
-本仓库是 Fboard 的 Rust 独立实现，Laravel/PHP 代码已移除：
+本仓库是 Fboard 的 Rust 独立实现，Laravel/PHP 代码已移除（存量 PHP 插件兼容为外部同宿主 Laravel 应用经可选 worker 池接入，本仓不恢复 PHP 代码）：
 
 - `rust/`：Fboard 核心 API（axum + sqlx/MySQL），兼容现有 `v2_*` schema 与 admin SPA API。
-- `rust/src/plugin/`：插件门面、Rust 内置插件与 Lua 运行时。
-- `plugins/`：用户 Lua 插件目录（`plugin.json` + `init.lua`）。
+- `rust/src/plugin/`：插件门面、Rust 内置插件、Lua 运行时与可选 PHP Laravel worker 池（存量 PHP 插件兜底，默认禁用，见下「PHP 插件 Laravel worker 兼容」行）。
+- `plugins/`：用户 Lua 插件目录（`plugin.json` + `init.lua`）；PHP 插件经 `FBOARD_PHP_PLUGIN_DIRS` 指向宿主文件系统目录直装（`config.json` + PHP 源码），不走 admin 上传。
 
 ## 本次交付
 
@@ -58,7 +58,7 @@
 | token 最后使用节流 | 已完成 | `last_used_at` 每小时至多更新 1 次（`should_touch_last_used`） | `should_touch_last_used_boundaries`（`state.rs`） |
 | Settings 严格加载 | 已完成 | `FBOARD_ENV=production` 时用 `Settings::load_strict`，库不可达启动失败而非静默空配置 | `load_strict_errors_when_db_unreachable`（`settings.rs`） |
 | 插件注册表中毒恢复 | 已完成 | `PluginRegistry` RwLock 中毒后 `reload` 可恢复，不传染 panic | `recovers_from_poisoned_lua_lock`（`plugin/mod.rs`） |
-| 上传解压上限 | 已完成 | 插件上传与解压：包 32MiB、单文件 32MiB、总量 64MiB（按实际读取字节计数，超限整文件不落盘）；symlink 逃逸条目跳过；路由层 `/plugin/upload` 放宽至 32MiB | `upload_size_limit_is_32mib`、`rejects_entry_over_limit_and_leaves_no_partial_file`、`rejects_cumulative_over_total_limit`、`symlink_parent_escape_is_skipped`、`extracts_lua_plugin_and_rejects_php`（`api/admin_content.rs`） |
+| 上传解压上限 | 已完成 | 插件上传与解压：包 32MiB、单文件 32MiB、总量 64MiB（按实际读取字节计数，超限整文件不落盘）；symlink 逃逸条目跳过；路由层 `/plugin/upload` 放宽至 32MiB（口径不变：admin 上传仍拒绝 `.php` 文件落盘，PHP 插件由宿主文件系统目录直装走 worker，见 PHP worker 行） | `upload_size_limit_is_32mib`、`rejects_entry_over_limit_and_leaves_no_partial_file`、`rejects_cumulative_over_total_limit`、`symlink_parent_escape_is_skipped`、`extracts_lua_plugin_and_rejects_php`（`api/admin_content.rs`） |
 | WS pong 超时与消息守卫 | 已完成 | ping 55s，130s 未收到 pong 断连（`WS_PONG_TIMEOUT`）；入站消息上限 1MiB（`WS_MAX_MESSAGE_BYTES`） | `peer_stale_boundary`（`ws.rs`） |
 | Redis 重连退避 | 已完成 | pub/sub 重连指数退避 1s 起、封顶 60s | `backoff_delay_attempt_zero_is_one_second`、`backoff_delay_monotonic_non_decreasing_and_capped`（`ws_redis.rs`） |
 | 调度 panic 隔离 | 已完成 | traffic 流量重置、remind 提醒邮件单轮以 `tokio::spawn` 执行，panic 只记日志并继续下一轮 | traffic 见 `traffic.rs` spawn 等待 `JoinHandle` 分支；remind 见 `spawned_panic_is_join_error_and_next_pass_runs`（`remind.rs`） |
@@ -72,6 +72,7 @@
 | 首购列 002 迁移与返佣兼容 | 已完成 | `002_first_purchase.sql` 幂等加列 `v2_user.is_first_purchase`（information_schema 守卫 + PREPARE/EXECUTE，存在即跳过）并两处回填（有非充值订单 / 有佣金日志 → 0），与 PHP 迁移逐字对应；与 001 checksum 无耦合；`save` 建单按 PHP `OrderService::setInvite` 对照：改写前读取首购标记、消耗（置 0）与邀请人佣金类型无关、充值单不消耗、无邀请人同样消耗；`invite_commission_decision` 纯决策（SYSTEM→ONETIME 解析、PERIOD 每期恒计、ONETIME=非充值+首购+从未产生佣金日志） | `invite_commission_decision_matrix`（`api/order.rs`，覆盖 PERIOD/ONETIME/未解析 10 组）；`migrations_are_ordered_and_have_down_sql`（`migrate.rs`，断言 002 已注册、down 为 DROP COLUMN 回滚）；幂等双跑与活库回归沿用迁移行 `live_migrate_is_idempotent`（未设变量时跳过） |
 | 支付回调 uuid 扩宽 | 已完成 | `003_payment_uuid_v4.sql` 把 `v2_payment.uuid` 扩到 `char(36)` 以存标准 UUIDv4；不改 001（避免存量库 checksum 漂移），`ALTER ... MODIFY` 可重复执行；存量 16/32 位 uuid 不回填，仅新建/复制/重置写 UUIDv4；down 为 no-op（缩列会截断 36 位 uuid 并破坏回调地址） | `uuid_v4` 格式断言（`api/admin_user.rs` 新增/复制/重置）、`migrations_are_ordered_and_have_down_sql`（断言 003 已注册且 down 为 SELECT 1 no-op）、`live_migrate_is_idempotent`（设 `FBOARD_TEST_DATABASE_URL` 时实跑） |
 | comm tiers 下发兼容 | 已完成 | `/api/v1/user/comm/config` 下发 `deposit_bonus_tiers`（「门槛元:赠送元」字符串数组 → `{threshold_cents, bonus_cents}`，元→分 round*100，与 `OrderService::calculateDepositBonus` 同口径、畸形项跳过）与单位键 `deposit_amount_unit:"cents"`/`deposit_bonus_unit:"yuan_tiers"`/`deposit_bonus_tiers_unit:"cents"`；`deposit_bonus` 空/非数组回退历史拼写键 `deposit_bounus` 再归一为 `[]`；配置无效（min<1 或 max<min）时 `deposit_enable=0` fail-closed | `deposit_bonus_tiers_normal`、`deposit_bonus_tiers_yuan_rounding`、`deposit_bonus_empty_falls_back_to_old_key`、`deposit_bonus_tiers_after_fallback`、`deposit_bonus_tiers_skips_malformed`、`deposit_bonus_tiers_empty_array`（`api/user.rs`） |
+| PHP 插件 Laravel worker 兼容 | 已完成 | env 五变量：`FBOARD_PHP_WORKER_BIN`（默认 `php`，未设/空回落 `php`）、`FBOARD_PHP_WORKER_APP`（未设为 `None`，worker 命令由 `php_worker_artisan()` 派生为 `<app>/artisan`）、`FBOARD_PHP_WORKER_COUNT`（默认 2，钳制 0..16，`0` 禁用）、`FBOARD_PHP_WORKER_TIMEOUT_MS`（默认 5000，钳制 100..60000，启动探活固定 `boot_timeout_ms=30000` 非 env）、`FBOARD_PHP_PLUGIN_DIRS`（逗号分隔，缺省 `[<app>/plugins]`、`APP` 未设则空）；端点口径：完整 Laravel 常驻 CLI 子进程池（`php artisan fboard:php-worker`，非 FPM/Octane、非每请求启动），须同宿主同文件系统、无法远程连接，stdio 一行一请求/响应（16MiB 行上限双向一致），请求 `{id,code,method,params,config}`（`code` 可为 `null`）、响应 `{id,ok,result}` 或 `{id,ok:false,error:{code,message}}`，每 worker 同时仅一个在途请求，PHP 日志走 STDERR 不污染 STDOUT；方法 v1：`ping`、`hook.filter`（`{hook,value,args}`→`{value}`，`code=null` 为聚合全局触发）、`hook.action`（`{hook,args}` 回传 `args`）、`payment.pay`/`payment.notify`/`payment.form`、`subscribe.render`、`action.execute`，停机保留方法 `shutdown` 由命令层在分发前处理；共存原生优先：`builtin > Lua > PHP`，同 `code` 与原生冲突的 PHP 插件注册时跳过并 warn；`filter_hook` 逐插件循环跳过 PHP 插件、仅发一次聚合 `hook.filter` 防双触发且失败 fail-open 保留当前值；超时杀重启：超时/读写错误/EOF/坏行/`id` 不符/响应超限杀 worker 并下次借用惰性重生探活（已发送不换槽重试、发送前失败才换槽、`ok:false` 应用错误不杀、请求超限本地拒绝不触碰 worker），`close()` 发 `shutdown`、2s 宽限未退强杀；禁用降级：`COUNT=0` 或 `APP` 未设 info 禁用不启池，`artisan` 不存在或池启动失败 warn 降级 `None` 继续启动（不 fail-fast，纯 Rust/Lua 不受影响）；v1 明确排除 PHP 路径：`protocol.definitions`、`server.config`、`plugin.ui`/`plugin.ui.nav`（Registry 对 PHP `code` 直接跳过，`subscribe.render` 可达不等于协议定义），`GrpcGateway` 独立进程插件不由池托管、须 Laravel 侧单独拉起；admin 上传解压口径不变（仍拒绝 `.php` 文件，PHP 插件由宿主文件系统目录直装） | Rust：`php_worker_count_defaults_clamps_and_falls_back`、`php_worker_timeout_defaults_clamps_and_falls_back`、`php_plugin_dirs_defaults_to_app_plugins_only_when_unset`、`php_plugin_dirs_trims_and_drops_empty_items`、`php_worker_artisan_derives_from_app_root`（`config.rs`）；`ping_echo_and_app_error`、`timeout_kills_worker_and_respawns_count1`、`bad_line_and_id_mismatch_kill_and_respawn`、`close_stops_children_and_is_idempotent`、`public_start_with_bin_and_artisan`、`oversize_request_rejected_without_killing_worker`、`oversize_response_kills_worker_and_respawns`、`concurrent_close_during_hung_respawn_ping_returns_closed`、`start_failure_is_error`（`plugin/php_worker.rs` 假 worker）；`parses_config_json_and_skips_broken`、`forwards_ping_to_pool`（`plugin/php.rs`）；`php_after_lua_and_survives_reload`（`plugin/mod.rs`，原生优先取首命中与 reload 保留 PHP 列表）；聚合防双触发与禁用降级接线无专测单测，以 `plugin/mod.rs` 的 `filter_hook`/`load_with_php` 与 `main.rs` 的 `php_pool` 分支代码为准；PHP 仓（`Fboard/`）：`php artisan test --filter=PhpWorkerDispatcherTest` 之 `test_ping_returns_pong`、`test_unknown_method_throws_invalid_argument_exception`、`test_payment_pay_with_nonexistent_code_throws`（`tests/Feature/Plugin/PhpWorkerDispatcherTest.php`），命令 `fboard:php-worker`（`app/Console/Commands/PhpPluginWorkerCommand.php`）与分发 `PhpWorkerDispatcher::dispatch`（`app/Services/Plugin/PhpWorkerDispatcher.php`）；部署口径见 `rust/README.md`「PHP worker」节与 `rust/.env.example` PHP worker 段 |
 
 ### 既有能力状态（非未完成项）
 
@@ -84,7 +85,8 @@
 | 礼品卡复杂规则 | 已实现 | 余额/流量/设备/有效期/套餐/重置包、盲盒、节日加成、邀请返利、使用限制 |
 | Telegram 功能插件 | 已实现 | Rust 内置 webhook、命令、工单与支付通知；已实测 |
 | Lua 插件系统 | 已实现 | `plugins/<code>/plugin.json` + `init.lua`；支持启停/配置/UI/action/上传；sha256、VM 超时、HTTP 域名白名单 |
-| 插件隔离 | 已实现 | 受限 Lua 状态（无 os/io/package/debug）、64MB 内存上限、HTTP 权限白名单；Lua 宿主 API 边界已增 `fboard.db` 窄 API（`permissions: ["db"]` 门控）：query 仅 SELECT/WITH、execute 仅 INSERT/UPDATE/DELETE、参数绑定，保留限制为无 DDL、无多语句、拒绝注释（见基线表 Lua 插件 DB 窄能力上限行） |
+| PHP 插件系统（Laravel worker） | 已实现（可选兜底，默认禁用） | 宿主文件系统目录直装（`config.json` + PHP 源码）经完整 Laravel 常驻 worker 池接入，原生 > Lua > PHP、同 `code` 冲突跳过 PHP；方法仅 v1 覆盖集（`ping`/`hook.*`/`payment.*`/`subscribe.render`/`action.execute`），明确排除 `protocol.definitions`/`server.config`/`plugin.ui` 的 PHP 路径（见基线表「PHP 插件 Laravel worker 兼容」行与 `rust/README.md`「PHP worker」节） |
+| 插件隔离 | 已实现 | 受限 Lua 状态（无 os/io/package/debug）、64MB 内存上限、HTTP 权限白名单；Lua 宿主 API 边界已增 `fboard.db` 窄 API（`permissions: ["db"]` 门控）：query 仅 SELECT/WITH、execute 仅 INSERT/UPDATE/DELETE、参数绑定，保留限制为无 DDL、无多语句、拒绝注释（见基线表 Lua 插件 DB 窄能力上限行）；并列路径：存量 PHP 插件不走 Lua 沙箱，经可选 Laravel worker 池以独立子进程运行（默认禁用、同宿主、超时杀重启、禁用降级不阻断核心，见基线表 PHP worker 行），Lua 沙箱限制不变 |
 | 容器镜像 | 已实现 | `rust/Dockerfile` 多阶段构建 + `rust/docker-compose.example.yml`；CI 发布 GHCR 镜像，含 admin SPA 与 healthcheck |
 | 支付插件 | 已实现 | EPay / AlipayF2F / BTCPay / CoinPayments / Coinbase / MGate |
 | 邮件模板 | 已实现 | 内置 `resources/views/mail/default/*.html` 渲染、DB 覆盖、占位符默认值、邮件日志 |
@@ -135,7 +137,7 @@ curl -s -X POST 'localhost:7001/api/v2/server/push?token=<server_token>&node_id=
 
 ## 直接替换上线检查清单
 
-替换旧 Laravel 面板时按本节逐项打勾。本节与 `rust/README.md`「生产替换上线手册」第 1–8 节互补、主题不同、互见，不重复长文：本节覆盖上线当下逐项核对（备份与维护窗、密钥、迁移状态与预检、反代、多实例与共享缓存、裸机 systemd、回滚点、冒烟、不轮换 token），README 手册覆盖各步操作细节（命令、两种数据库拓扑与启动路径、反代示例、回滚步骤）；README 手册第 8 节「已知限制清单」与下节「未做项」亦主题不同——前者覆盖无内置自动备份调度（`backup.sh` 靠外部计划任务触发）、Lua 宿主 API 边界、共享缓存条件（未接 Redis 时单机内存、接 Redis 后共享但错误 fail-open）、`migrate down` 删表风险，后者覆盖远程节点 TTL 指标、Lua SDK/示例、admin SPA 新增页回归，两处互见、不要混为同一清单。
+替换旧 Laravel 面板时按本节逐项打勾。本节与 `rust/README.md`「生产替换上线手册」第 1–8 节互补、主题不同、互见，不重复长文：本节覆盖上线当下逐项核对（备份与维护窗、密钥、迁移状态与预检、反代、多实例与共享缓存、裸机 systemd、回滚点、冒烟、不轮换 token），README 手册覆盖各步操作细节（命令、两种数据库拓扑与启动路径、反代示例、回滚步骤）；README 手册第 8 节「已知限制清单」与下节「未做项」亦主题不同——前者覆盖无内置自动备份调度（`backup.sh` 靠外部计划任务触发）、Lua 宿主 API 边界与并列的 PHP worker 可选兜底（默认禁用、同宿主、仅 v1 方法集并明确排除 `protocol.definitions`/`server.config`/`plugin.ui` 的 PHP 路径，非「PHP 插件不可运行」）、共享缓存条件（未接 Redis 时单机内存、接 Redis 后共享但错误 fail-open）、`migrate down` 删表风险，后者覆盖远程节点 TTL 指标、Lua SDK/示例、admin SPA 新增页回归，两处互见、不要混为同一清单。
 
 - [ ] 已备份旧库并验证可恢复：外部库按第 1 节命令，上线后日常备份可用 `rust/scripts/backup.sh backup` 生成并以 `verify` 校验（无客户端时脚本明确报错，见第 7 节）；脚本不装定时器，自动备份以外部计划任务触发
 - [ ] 维护窗内停旧面板写入，在途支付回调落库后再切流（第 1 节）
@@ -150,8 +152,8 @@ curl -s -X POST 'localhost:7001/api/v2/server/push?token=<server_token>&node_id=
 
 ## 下一步建议（未做项）
 
-本次已覆盖从本节删除：容器自动 `migrate` 开关、checksum 漂移检测、CI fmt/clippy/audit 门禁、Redis 重连退避、调度 panic 隔离、关键列缺失检测与启动预检均已完成（见上表；关键列仅检测并在生产启动时失败告警，仍不自动改表）。
+本次已覆盖从本节删除：容器自动 `migrate` 开关、checksum 漂移检测、CI fmt/clippy/audit 门禁、Redis 重连退避、调度 panic 隔离、关键列缺失检测与启动预检、PHP 插件 Laravel worker 兼容（v1 范围，排除 `protocol.definitions`/`server.config`/`plugin.ui` 的 PHP 路径及不托管 `GrpcGateway` 独立进程，见基线表 PHP worker 行）均已完成（见上表；关键列仅检测并在生产启动时失败告警，仍不自动改表）。
 
 1. 远程节点 TTL 监控指标——未做：`/metrics` 已有机器陈旧度（`fboard_machines_recent_total`/`fboard_machines_stale_total`，按 `v2_server_machine.last_seen_at` 300s 窗口）与连接池/RSS 指标，但无节点（`v2_server`）last_seen/TTL 类指标，本轮亦未新增。
-2. Lua 插件 SDK/示例与更多订阅输出、加密兼容性测试——未做：不在本次生产基线任务范围。
+2. Lua 插件 SDK/示例与更多订阅输出、加密兼容性测试——未做：不在本次生产基线任务范围（PHP worker v1 明确排除的 `protocol.definitions`/`server.config`/`plugin.ui` PHP 路径属已注明排除项、不属本项）。
 3. admin SPA 新增页面与写操作回归——未做：既有 21 页基础回归已记录，新增页面仍需人工 Playwright 覆盖（Lua 上传/解压已补单测，启用流程未补，见上表上传解压上限行）。

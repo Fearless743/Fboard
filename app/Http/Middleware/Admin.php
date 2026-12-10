@@ -21,7 +21,13 @@ class Admin
         /** @var User|null $user */
         $user = Auth::guard('sanctum')->user();
 
-        if (!$user || !$user->is_admin || (int) $user->banned === 1) {
+        // 未登录/token 失效 → 401，前端据此提示过期并回退登录页；
+        // 已登录但非管理员/被封禁 → 403，仅禁止访问不触发登出回退。
+        if (!$user) {
+            return response()->json(['message' => 'Unauthorized'], 401);
+        }
+
+        if (!$user->is_admin || (int) $user->banned === 1) {
             return response()->json(['message' => 'Unauthorized'], 403);
         }
 

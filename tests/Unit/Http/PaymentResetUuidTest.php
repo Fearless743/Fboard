@@ -27,7 +27,13 @@ class PaymentResetUuidTest extends TestCase
 
         $this->assertNotSame('old-uuid-value-1234', $payment->fresh()->uuid);
         $data = json_decode($response->getContent(), true)['data'];
-        $this->assertSame($payment->fresh()->uuid, $data['uuid']);
+        $newUuid = $payment->fresh()->uuid;
+        $this->assertMatchesRegularExpression(
+            '/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/',
+            $newUuid,
+            '支付回调 uuid 必须是标准 UUIDv4'
+        );
+        $this->assertSame($newUuid, $data['uuid']);
         $this->assertStringEndsWith('/api/v1/guest/payment/notify/' . $data['uuid'], $data['notify_url']);
     }
 

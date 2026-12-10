@@ -7,7 +7,7 @@ use App\Http\Controllers\Controller;
 use App\Models\Payment;
 use App\Services\PaymentService;
 use App\Services\Plugin\HookManager;
-use App\Utils\Helper;
+use Illuminate\Support\Str;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -117,7 +117,7 @@ class PaymentController extends Controller
 
             return $this->success(true);
         }
-        $params['uuid'] = Helper::randomChar(16);
+        $params['uuid'] = Str::uuid()->toString();
         $payment = Payment::create($params);
         if (!$payment) {
             return $this->fail([500, '保存失败']);
@@ -161,7 +161,7 @@ class PaymentController extends Controller
         }
 
         $copied = $payment->replicate();
-        $copied->uuid = Helper::randomChar(16);
+        $copied->uuid = Str::uuid()->toString();
         $copied->enable = false;
         if (!$copied->save()) {
             return $this->fail([500, '复制失败']);
@@ -185,7 +185,7 @@ class PaymentController extends Controller
         }
 
         $oldUuid = $payment->uuid;
-        $payment->uuid = Helper::randomChar(16);
+        $payment->uuid = Str::uuid()->toString();
         if (!$payment->save()) {
             return $this->fail([500, '保存失败']);
         }

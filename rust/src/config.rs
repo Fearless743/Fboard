@@ -1,6 +1,6 @@
 use std::env;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
@@ -38,6 +38,20 @@ pub struct Config {
     pub db_acquire_timeout_secs: u64,
     /// Maximum request body size in bytes (`FBOARD_BODY_LIMIT_BYTES`, default 2097152, minimum 1024).
     pub body_limit_bytes: usize,
+    /// PHP interpreter binary for the worker pool (`FBOARD_PHP_WORKER_BIN`, default `php`).
+    pub php_worker_bin: String,
+    /// Laravel application root for the PHP worker (`FBOARD_PHP_WORKER_APP`); `None` when unset.
+    pub php_worker_app: Option<PathBuf>,
+    /// PHP worker process count (`FBOARD_PHP_WORKER_COUNT`, default 2, clamped to 0..=16).
+    /// Parse failure falls back to the default, matching the existing numeric
+    /// style (`env_parse_or` silently uses the default; no warn/error).
+    pub php_worker_count: usize,
+    /// PHP worker invocation timeout in milliseconds (`FBOARD_PHP_WORKER_TIMEOUT_MS`, default 5000, clamped to 100..=60000).
+    /// Parse failure falls back to the default, matching `env_parse_or` above.
+    pub php_worker_timeout_ms: u64,
+    /// PHP plugin directories (`FBOARD_PHP_PLUGIN_DIRS`, comma-separated).
+    /// When unset: `[php_worker_app/plugins]` if an app is configured, else empty.
+    pub php_plugin_dirs: Vec<PathBuf>,
 }
 
 impl fmt::Debug for Config {
@@ -71,6 +85,11 @@ impl fmt::Debug for Config {
             .field("db_min_connections", &self.db_min_connections)
             .field("db_acquire_timeout_secs", &self.db_acquire_timeout_secs)
             .field("body_limit_bytes", &self.body_limit_bytes)
+            .field("php_worker_bin", &self.php_worker_bin)
+            .field("php_worker_app", &self.php_worker_app)
+            .field("php_worker_count", &self.php_worker_count)
+            .field("php_worker_timeout_ms", &self.php_worker_timeout_ms)
+            .field("php_plugin_dirs", &self.php_plugin_dirs)
             .finish()
     }
 }
@@ -140,6 +159,43 @@ fn clamp_db_acquire_timeout_secs(value: u64) -> u64 {
 
 fn clamp_body_limit_bytes(value: usize) -> usize {
     value.max(1024)
+}
+
+/// Parse an optional `usize` env value: unset/blank/illegal falls back to
+/// `default` (same silent-fallback style as `env_parse_or`, no warn/error),
+/// otherwise the value is clamped to `min..=max`.
+fn parse_usize_clamped(raw: Option<&str>, default: usize, min: usize, max: usize) -> usize {
+    raw.map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(|value| value.parse::<usize>().ok())
+        .map(|value| value.clamp(min, max))
+        .unwrap_or_else(|| default.clamp(min, max))
+}
+
+/// Parse an optional `u64` env value: unset/blank/illegal falls back to
+/// `default` (same silent-fallback style as `env_parse_or`, no warn/error),
+/// otherwise the value is clamped to `min..=max`.
+fn parse_u64_clamped(raw: Option<&str>, default: u64, min: u64, max: u64) -> u64 {
+    raw.map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(|value| value.clamp(min, max))
+        .unwrap_or_else(|| default.clamp(min, max))
+}
+
+/// Resolve PHP plugin directories. A set value (even empty) is parsed as a
+/// comma-separated list with trimming and empty items dropped; only an
+/// unset value falls back to `[app/plugins]` when an app root is known.
+fn parse_php_plugin_dirs(raw: Option<&str>, app: Option<&Path>) -> Vec<PathBuf> {
+    if let Some(raw) = raw {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .collect()
+    } else {
+        app.map(|app| vec![app.join("plugins")]).unwrap_or_default()
+    }
 }
 
 /// Choose a secret value: a non-empty direct value wins, otherwise the
@@ -401,6 +457,32 @@ impl Config {
         let body_limit_bytes =
             clamp_body_limit_bytes(env_parse_or("FBOARD_BODY_LIMIT_BYTES", 2_097_152));
 
+        let php_worker_bin = env::var("FBOARD_PHP_WORKER_BIN")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "php".to_string());
+        let php_worker_app = env::var("FBOARD_PHP_WORKER_APP")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        let php_worker_count = parse_usize_clamped(
+            env::var("FBOARD_PHP_WORKER_COUNT").ok().as_deref(),
+            2,
+            0,
+            16,
+        );
+        let php_worker_timeout_ms = parse_u64_clamped(
+            env::var("FBOARD_PHP_WORKER_TIMEOUT_MS").ok().as_deref(),
+            5000,
+            100,
+            60000,
+        );
+        let php_plugin_dirs_raw = env::var("FBOARD_PHP_PLUGIN_DIRS").ok();
+        let php_plugin_dirs =
+            parse_php_plugin_dirs(php_plugin_dirs_raw.as_deref(), php_worker_app.as_deref());
+
         Ok(Self {
             listen,
             env: env_name,
@@ -420,7 +502,17 @@ impl Config {
             db_min_connections,
             db_acquire_timeout_secs,
             body_limit_bytes,
+            php_worker_bin,
+            php_worker_app,
+            php_worker_count,
+            php_worker_timeout_ms,
+            php_plugin_dirs,
         })
+    }
+
+    /// Path to the Laravel `artisan` entrypoint under `php_worker_app`.
+    pub fn php_worker_artisan(&self) -> Option<PathBuf> {
+        self.php_worker_app.as_ref().map(|app| app.join("artisan"))
     }
 }
 
@@ -451,6 +543,11 @@ mod tests {
             db_min_connections: 0,
             db_acquire_timeout_secs: 10,
             body_limit_bytes: 2_097_152,
+            php_worker_bin: "php".to_string(),
+            php_worker_app: Some(PathBuf::from("/srv/fboard")),
+            php_worker_count: 2,
+            php_worker_timeout_ms: 5000,
+            php_plugin_dirs: vec![PathBuf::from("/srv/fboard/plugins")],
         }
     }
 
@@ -541,6 +638,89 @@ mod tests {
         assert_eq!(clamp_body_limit_bytes(512), 1024);
         assert_eq!(clamp_body_limit_bytes(1024), 1024);
         assert_eq!(clamp_body_limit_bytes(2_097_152), 2_097_152);
+    }
+
+    #[test]
+    fn php_worker_count_defaults_clamps_and_falls_back() {
+        let cases: &[(Option<&str>, usize)] = &[
+            (None, 2),
+            (Some(""), 2),
+            (Some("  "), 2),
+            (Some("0"), 0),
+            (Some("2"), 2),
+            (Some(" 3 "), 3),
+            (Some("16"), 16),
+            (Some("17"), 16),
+            (Some("999"), 16),
+            (Some("abc"), 2),
+            (Some("-1"), 2),
+            (Some("2.5"), 2),
+        ];
+        for &(raw, expected) in cases {
+            assert_eq!(parse_usize_clamped(raw, 2, 0, 16), expected, "raw={raw:?}");
+        }
+    }
+
+    #[test]
+    fn php_worker_timeout_defaults_clamps_and_falls_back() {
+        let cases: &[(Option<&str>, u64)] = &[
+            (None, 5000),
+            (Some(""), 5000),
+            (Some("  "), 5000),
+            (Some("0"), 100),
+            (Some("99"), 100),
+            (Some("100"), 100),
+            (Some("5000"), 5000),
+            (Some(" 60000 "), 60000),
+            (Some("60001"), 60000),
+            (Some("999999"), 60000),
+            (Some("abc"), 5000),
+            (Some("-1"), 5000),
+        ];
+        for &(raw, expected) in cases {
+            assert_eq!(
+                parse_u64_clamped(raw, 5000, 100, 60000),
+                expected,
+                "raw={raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn php_plugin_dirs_defaults_to_app_plugins_only_when_unset() {
+        let app = Path::new("/srv/fboard");
+        assert_eq!(
+            parse_php_plugin_dirs(None, Some(app)),
+            vec![PathBuf::from("/srv/fboard/plugins")]
+        );
+        assert!(parse_php_plugin_dirs(None, None).is_empty());
+        // A set value wins over the default, even when it parses to empty.
+        assert_eq!(
+            parse_php_plugin_dirs(Some("/a,/b"), Some(app)),
+            vec![PathBuf::from("/a"), PathBuf::from("/b")]
+        );
+        assert!(parse_php_plugin_dirs(Some(""), Some(app)).is_empty());
+        assert!(parse_php_plugin_dirs(Some("  "), Some(app)).is_empty());
+    }
+
+    #[test]
+    fn php_plugin_dirs_trims_and_drops_empty_items() {
+        assert_eq!(
+            parse_php_plugin_dirs(Some(" /a , ,/b ,"), None),
+            vec![PathBuf::from("/a"), PathBuf::from("/b")]
+        );
+        assert!(parse_php_plugin_dirs(Some(", , ,"), None).is_empty());
+    }
+
+    #[test]
+    fn php_worker_artisan_derives_from_app_root() {
+        assert_eq!(
+            sample_config().php_worker_artisan(),
+            Some(PathBuf::from("/srv/fboard/artisan"))
+        );
+        let mut config = sample_config();
+        config.php_worker_app = None;
+        assert_eq!(config.php_worker_artisan(), None);
     }
 
     #[test]

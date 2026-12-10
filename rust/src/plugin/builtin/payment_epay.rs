@@ -278,18 +278,18 @@ fn signable_value(resp: &Value) -> String {
     signable_string(&pairs)
 }
 
-/// mapi.php 文档约定 payurl/qrcode/urlscheme 只返回其一：跳转模式优先 payurl，
-/// 二维码模式优先 qrcode，缺失时按其余字段兜底并匹配返回 type；code 存在且非 1 视为失败。
+/// 支付方式为硬约束：跳转只取 payurl/urlscheme，二维码只取 qrcode，类型不符返回 None
+///（由调用方转成"请切换支付方式"错误），不做跨类型兜底。code 存在且非 1 视为失败。
 fn mapi_result(resp: &Value, qrcode_mode: bool) -> Option<Value> {
     if let Some(code) = resp.get("code") {
         if code.as_i64() != Some(1) && code.as_str() != Some("1") {
             return None;
         }
     }
-    let fields: [(&str, i64); 3] = if qrcode_mode {
-        [("qrcode", 0), ("payurl", 1), ("urlscheme", 1)]
+    let fields: &[(&str, i64)] = if qrcode_mode {
+        &[("qrcode", 0)]
     } else {
-        [("payurl", 1), ("urlscheme", 1), ("qrcode", 0)]
+        &[("payurl", 1), ("urlscheme", 1)]
     };
     fields.iter().find_map(|(field, ty)| {
         resp.get(field)
@@ -299,26 +299,68 @@ fn mapi_result(resp: &Value, qrcode_mode: bool) -> Option<Value> {
     })
 }
 
-/// V2 响应按 pay_type 映射前端 type；无 pay_type/pay_info 时回落 payurl/qrcode 字段。
-fn v2_result(resp: &Value) -> Option<Value> {
+/// 模式不匹配时的错误提示，区分"网关只回二维码/未回二维码"。
+fn mode_mismatch_message(resp: &Value, qrcode_mode: bool) -> &'static str {
+    let has_qrcode = resp
+        .get("qrcode")
+        .and_then(|v| v.as_str())
+        .is_some_and(|v| !v.is_empty());
+    let has_link = ["payurl", "urlscheme"].iter().any(|f| {
+        resp.get(*f)
+            .and_then(|v| v.as_str())
+            .is_some_and(|v| !v.is_empty())
+    });
+    match (qrcode_mode, has_qrcode, has_link) {
+        (true, _, true) => "网关未返回二维码，请将支付方式切换为「跳转」",
+        (false, true, _) => "该通道仅返回二维码，请将支付方式切换为「二维码」",
+        _ => "网关未返回支付内容",
+    }
+}
+
+/// V2 响应按 pay_type 映射前端 type；模式为硬约束，类型不符返回 None。
+/// 无 pay_type/pay_info 时只按当前模式回落到 payurl / qrcode 字段，不跨类型兜底。
+fn v2_result(resp: &Value, qrcode_mode: bool) -> Option<Value> {
     let pay_info = resp
         .get("pay_info")
         .and_then(|v| v.as_str())
         .filter(|v| !v.is_empty());
-    match (resp.get("pay_type").and_then(|v| v.as_str()), pay_info) {
-        (Some("jump") | Some("urlscheme"), Some(info)) => Some(json!({"type": 1, "data": info})),
-        (Some("qrcode"), Some(info)) => Some(json!({"type": 0, "data": info})),
-        (Some("html"), Some(info)) => Some(json!({"type": 2, "data": info})),
-        (Some(_), _) => None,
-        _ => [("payurl", 1), ("qrcode", 0)]
-            .iter()
-            .find_map(|(field, ty)| {
-                resp.get(*field)
-                    .and_then(|v| v.as_str())
-                    .filter(|v| !v.is_empty())
-                    .map(|data| json!({"type": ty, "data": data}))
-            }),
+    let Some(info) = pay_info else {
+        let field = if qrcode_mode { ("qrcode", 0) } else { ("payurl", 1) };
+        return resp
+            .get(field.0)
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .map(|data| json!({"type": field.1, "data": data}));
+    };
+    match resp.get("pay_type").and_then(|v| v.as_str()) {
+        Some("qrcode") if qrcode_mode => Some(json!({"type": 0, "data": info})),
+        Some("jump") | Some("urlscheme") if !qrcode_mode => Some(json!({"type": 1, "data": info})),
+        Some("html") if !qrcode_mode => Some(json!({"type": 2, "data": info})),
+        _ => None,
     }
+}
+
+/// V2 类型不符时的错误提示。
+fn v2_mismatch_message(resp: &Value, qrcode_mode: bool) -> String {
+    let pay_type = resp
+        .get("pay_type")
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.is_empty())
+        .unwrap_or("");
+    if qrcode_mode {
+        return if pay_type.is_empty() {
+            "网关未返回二维码，请将支付方式切换为「跳转」".into()
+        } else {
+            format!("网关未返回二维码（返回类型 {pay_type}），请将支付方式切换为「跳转」")
+        };
+    }
+    if pay_type == "qrcode" {
+        return "该通道仅返回二维码，请将支付方式切换为「二维码」".into();
+    }
+    if pay_type.is_empty() {
+        return "网关未返回支付内容".into();
+    }
+    format!("网关返回不支持的支付方式：{pay_type}")
 }
 
 /// V2 统一下单：POST /api/pay/create，RSA 签名；code=0 为成功（与 V1 的 1 相反）。
@@ -348,14 +390,8 @@ async fn pay_v2(
     )
     .ok_or_else(|| anyhow::anyhow!("EPay 配置不完整"))?;
     // 跳转模式用 method=jump 只回跳转 url；二维码模式用 web 由网关按设备返回，响应以 pay_type 为准
-    params.push((
-        "method".into(),
-        if config.get("pay_mode").and_then(|v| v.as_str()) == Some("qrcode") {
-            "web".into()
-        } else {
-            "jump".into()
-        },
-    ));
+    let qrcode_mode = config.get("pay_mode").and_then(|v| v.as_str()) == Some("qrcode");
+    params.push(("method".into(), if qrcode_mode { "web" } else { "jump" }.into()));
     params.push(("timestamp".into(), util::now().to_string()));
 
     let sign = sign(&signable_string(&params), private_key)
@@ -398,22 +434,15 @@ async fn pay_v2(
         }
     }
 
-    if let Some(result) = v2_result(&resp) {
+    if let Some(result) = v2_result(&resp, qrcode_mode) {
         return Ok(result);
-    }
-    if let Some(pay_type) = resp
-        .get("pay_type")
-        .and_then(|v| v.as_str())
-        .filter(|v| !v.is_empty())
-    {
-        anyhow::bail!("网关返回不支持的支付方式：{pay_type}");
     }
     anyhow::bail!(
         "{}",
         resp.get("msg")
             .and_then(|v| v.as_str())
             .filter(|v| !v.is_empty())
-            .unwrap_or("网关未返回支付链接或二维码")
+            .unwrap_or(&v2_mismatch_message(&resp, qrcode_mode))
     )
 }
 
@@ -462,15 +491,18 @@ async fn pay(
         .await?
         .json()
         .await?;
-    mapi_result(&resp, qrcode_mode).ok_or_else(|| {
-        anyhow::anyhow!(
-            "{}",
-            resp.get("msg")
-                .and_then(|v| v.as_str())
-                .filter(|v| !v.is_empty())
-                .unwrap_or("创建支付订单失败")
-        )
-    })
+    mapi_result(&resp, qrcode_mode).map_or_else(
+        || {
+            Err(anyhow::anyhow!(
+                "{}",
+                resp.get("msg")
+                    .and_then(|v| v.as_str())
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| mode_mismatch_message(&resp, qrcode_mode))
+            ))
+        },
+        Ok,
+    )
 }
 
 fn notify(config: &Value, params: &HashMap<String, Value>) -> Option<Value> {
@@ -630,49 +662,46 @@ mod tests {
     }
 
     #[test]
-    fn mapi_result_selects_field_by_mode_with_fallback() {
-        // 跳转模式：payurl > urlscheme > qrcode
+    fn mapi_result_is_strict_per_mode() {
+        // 跳转模式：只接受 payurl/urlscheme，payurl 优先
         let r = mapi_result(&json!({"code": 1, "qrcode": "qr1", "payurl": "pu1"}), false).unwrap();
         assert_eq!(
             (r["type"].as_i64(), r["data"].as_str()),
             (Some(1), Some("pu1"))
         );
-        let r = mapi_result(
-            &json!({"code": "1", "urlscheme": "us1", "qrcode": "qr1"}),
-            false,
-        )
-        .unwrap();
+        let r = mapi_result(&json!({"code": "1", "urlscheme": "us1"}), false).unwrap();
         assert_eq!(
             (r["type"].as_i64(), r["data"].as_str()),
             (Some(1), Some("us1"))
         );
-        let r = mapi_result(&json!({"code": 1, "qrcode": "qr1"}), false).unwrap();
+        // 跳转模式绝不把二维码当跳转链接返回
+        let only_qr = json!({"code": 1, "qrcode": "qr1"});
+        assert_eq!(mapi_result(&only_qr, false), None);
         assert_eq!(
-            (r["type"].as_i64(), r["data"].as_str()),
-            (Some(0), Some("qr1"))
+            mode_mismatch_message(&only_qr, false),
+            "该通道仅返回二维码，请将支付方式切换为「二维码」"
         );
 
-        // 二维码模式：qrcode > payurl > urlscheme
+        // 二维码模式：只接受 qrcode
         let r = mapi_result(&json!({"code": 1, "qrcode": "qr1", "payurl": "pu1"}), true).unwrap();
         assert_eq!(
             (r["type"].as_i64(), r["data"].as_str()),
             (Some(0), Some("qr1"))
         );
-        let r = mapi_result(&json!({"code": 1, "payurl": "pu1"}), true).unwrap();
+        let only_url = json!({"code": 1, "payurl": "pu1"});
+        assert_eq!(mapi_result(&only_url, true), None);
         assert_eq!(
-            (r["type"].as_i64(), r["data"].as_str()),
-            (Some(1), Some("pu1"))
+            mode_mismatch_message(&only_url, true),
+            "网关未返回二维码，请将支付方式切换为「跳转」"
         );
 
         // 失败码 / 无支付字段
         assert_eq!(
-            mapi_result(
-                &json!({"code": 0, "msg": "商户不存在", "qrcode": "qr1"}),
-                true
-            ),
+            mapi_result(&json!({"code": 0, "msg": "商户不存在", "qrcode": "qr1"}), true),
             None
         );
         assert_eq!(mapi_result(&json!({"code": 1}), false), None);
+        assert_eq!(mode_mismatch_message(&json!({"code": 1}), false), "网关未返回支付内容");
     }
 
     #[test]
@@ -712,21 +741,30 @@ mod tests {
             ),
         ];
         for (resp, ty, info) in cases {
-            let r = v2_result(&resp).unwrap();
+            // 按字段对应的模式取：qrcode 走二维码模式，其余走跳转模式
+            let r = v2_result(&resp, ty == 0).unwrap();
             assert_eq!(
                 (r["type"].as_i64(), r["data"].as_str()),
                 (Some(ty), Some(info))
             );
         }
         // jsapi 等网页端不支持的类型返回 None（由 pay_v2 报不支持）
-        assert!(v2_result(&json!({"pay_type": "jsapi", "pay_info": "{}"})).is_none());
-        // 无 pay_type 时回落 payurl/qrcode 字段
-        let r = v2_result(&json!({"payurl": "https://pay/9"})).unwrap();
+        assert!(v2_result(&json!({"pay_type": "jsapi", "pay_info": "{}"}), false).is_none());
+        // 模式硬约束：跳转模式拿到 qrcode / 二维码模式拿到 jump 都返回 None
+        let qr = json!({"pay_type": "qrcode", "pay_info": "weixin://wxpay/x"});
+        assert!(v2_result(&qr, false).is_none());
+        assert_eq!(v2_mismatch_message(&qr, false), "该通道仅返回二维码，请将支付方式切换为「二维码」");
+        let jump = json!({"pay_type": "jump", "pay_info": "https://pay/1"});
+        assert!(v2_result(&jump, true).is_none());
+        assert_eq!(v2_mismatch_message(&jump, true), "网关未返回二维码（返回类型 jump），请将支付方式切换为「跳转」");
+        // 无 pay_type 时只按模式回落对应字段
+        let r = v2_result(&json!({"payurl": "https://pay/9"}), false).unwrap();
         assert_eq!(
             (r["type"].as_i64(), r["data"].as_str()),
             (Some(1), Some("https://pay/9"))
         );
-        assert!(v2_result(&json!({"pay_type": "jump"})).is_none());
+        assert!(v2_result(&json!({"payurl": "https://pay/9"}), true).is_none());
+        assert!(v2_result(&json!({"pay_type": "jump"}), false).is_none());
     }
 
     fn test_keypair() -> (String, String) {

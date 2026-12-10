@@ -85,7 +85,7 @@ class EpayPayTest extends TestCase
         }
     }
 
-    public function test_pay_redirect_falls_back_to_urlscheme(): void
+    public function test_pay_redirect_accepts_urlscheme(): void
     {
         $this->fakeMapi(['code' => 1, 'urlscheme' => 'weixin://dl/business/?ticket=x']);
 
@@ -95,15 +95,23 @@ class EpayPayTest extends TestCase
         $this->assertSame('weixin://dl/business/?ticket=x', $result['data']);
     }
 
-    public function test_pay_redirect_falls_back_to_qrcode(): void
+    public function test_pay_redirect_never_returns_qrcode(): void
     {
-        // 网关只回 qrcode 时跳转模式降级为二维码返回，保证可支付
+        // 跳转模式是硬约束：网关只回 qrcode 时报错提示切换，不得把二维码当跳转链接返回
         $this->fakeMapi(['code' => 1, 'qrcode' => 'weixin://wxpay/bizpayurl?pr=abc']);
 
-        $result = $this->makePlugin()->pay($this->makeOrder());
+        $this->expectException(ApiException::class);
+        $this->expectExceptionMessage('该通道仅返回二维码，请将支付方式切换为「二维码」');
+        $this->makePlugin()->pay($this->makeOrder());
+    }
 
-        $this->assertSame(0, $result['type']);
-        $this->assertSame('weixin://wxpay/bizpayurl?pr=abc', $result['data']);
+    public function test_pay_qrcode_mode_never_returns_jump_link(): void
+    {
+        $this->fakeMapi(['code' => 1, 'payurl' => 'https://pay.example.com/pay/GW-1']);
+
+        $this->expectException(ApiException::class);
+        $this->expectExceptionMessage('网关未返回二维码，请将支付方式切换为「跳转」');
+        $this->makePlugin(['pay_mode' => 'qrcode'])->pay($this->makeOrder());
     }
 
     public function test_pay_qrcode_mode_prefers_qrcode(): void
@@ -121,15 +129,7 @@ class EpayPayTest extends TestCase
         $this->assertSentToMapi();
     }
 
-    public function test_pay_qrcode_mode_falls_back_to_payurl(): void
-    {
-        $this->fakeMapi(['code' => 1, 'payurl' => 'https://pay.example.com/pay/GW-2']);
 
-        $result = $this->makePlugin(['pay_mode' => 'qrcode'])->pay($this->makeOrder());
-
-        $this->assertSame(1, $result['type']);
-        $this->assertSame('https://pay.example.com/pay/GW-2', $result['data']);
-    }
 
     public function test_pay_sends_clientip_and_signs_it(): void
     {
@@ -200,7 +200,7 @@ class EpayPayTest extends TestCase
         $this->fakeMapi(['code' => 1, 'trade_no' => 'GW-1']);
 
         $this->expectException(ApiException::class);
-        $this->expectExceptionMessage('网关未返回支付链接或二维码');
+        $this->expectExceptionMessage('网关未返回支付内容');
         $this->makePlugin()->pay($this->makeOrder());
     }
 
@@ -260,6 +260,38 @@ class EpayPayTest extends TestCase
         $this->assertSame('weixin://wxpay/bizpayurl?pr=abc', $result['data']);
         Http::assertSent(fn ($request) => $request->url() === 'https://pay.example.com/api/pay/create'
             && $request->data()['method'] === 'web');
+    }
+
+    public function test_pay_v2_redirect_rejects_qrcode_pay_type(): void
+    {
+        Http::fake([
+            'pay.example.com/api/pay/create' => Http::response([
+                'code' => 0,
+                'trade_no' => 'GW-3',
+                'pay_type' => 'qrcode',
+                'pay_info' => 'weixin://wxpay/bizpayurl?pr=abc',
+            ]),
+        ]);
+
+        $this->expectException(ApiException::class);
+        $this->expectExceptionMessage('该通道仅返回二维码，请将支付方式切换为「二维码」');
+        $this->makeV2Plugin()->pay($this->makeOrder());
+    }
+
+    public function test_pay_v2_qrcode_mode_rejects_jump_pay_type(): void
+    {
+        Http::fake([
+            'pay.example.com/api/pay/create' => Http::response([
+                'code' => 0,
+                'trade_no' => 'GW-4',
+                'pay_type' => 'jump',
+                'pay_info' => 'https://pay.example.com/pay/GW-4',
+            ]),
+        ]);
+
+        $this->expectException(ApiException::class);
+        $this->expectExceptionMessage('网关未返回二维码');
+        $this->makeV2Plugin(['pay_mode' => 'qrcode'])->pay($this->makeOrder());
     }
 
     public function test_pay_v2_throws_when_private_key_missing(): void

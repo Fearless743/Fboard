@@ -128,9 +128,9 @@ class Plugin extends AbstractPlugin implements PaymentInterface
         $params['sign'] = md5($str);
         $params['sign_type'] = 'MD5';
 
-        // 统一走 mapi.php 下单：文档约定 payurl/qrcode/urlscheme 只返回其一，
-        // 跳转模式优先 payurl，二维码模式优先 qrcode，缺失时按其余字段兜底并匹配返回 type，
-        // 保证网关只回一种字段时也能完成支付。旧 submit_method/未知 pay_mode 回落跳转。
+        // 统一走 mapi.php 下单：文档约定 payurl/qrcode/urlscheme 只返回其一。
+        // 支付方式为硬约束——跳转只收跳转链接、二维码只收二维码，类型不符直接报错，
+        // 避免用户选了跳转却被展示二维码。旧 submit_method/未知 pay_mode 回落跳转。
         try {
             $resp = Http::asForm()->timeout(15)->post($base . '/mapi.php', $params)->json();
         } catch (\Throwable) {
@@ -143,16 +143,22 @@ class Plugin extends AbstractPlugin implements PaymentInterface
         }
 
         $isQrcode = strtolower((string) $this->getConfig('pay_mode', 'redirect')) === 'qrcode';
-        $fields = $isQrcode
-            ? [['qrcode', 0], ['payurl', 1], ['urlscheme', 1]]
-            : [['payurl', 1], ['urlscheme', 1], ['qrcode', 0]];
+        $fields = $isQrcode ? [['qrcode', 0]] : [['payurl', 1], ['urlscheme', 1]];
         foreach ($fields as [$field, $type]) {
             if (isset($resp[$field]) && is_string($resp[$field]) && $resp[$field] !== '') {
                 return ['type' => $type, 'data' => $resp[$field]];
             }
         }
 
-        throw new ApiException('网关未返回支付链接或二维码');
+        $hasQrcode = isset($resp['qrcode']) && is_string($resp['qrcode']) && $resp['qrcode'] !== '';
+        $hasPayLink = false;
+        foreach (['payurl', 'urlscheme'] as $field) {
+            $hasPayLink = $hasPayLink || (isset($resp[$field]) && is_string($resp[$field]) && $resp[$field] !== '');
+        }
+        if ($isQrcode) {
+            throw new ApiException($hasPayLink ? '网关未返回二维码，请将支付方式切换为「跳转」' : '网关未返回支付内容');
+        }
+        throw new ApiException($hasQrcode ? '该通道仅返回二维码，请将支付方式切换为「二维码」' : '网关未返回支付内容');
     }
 
     private function isV2(): bool
@@ -242,7 +248,8 @@ class Plugin extends AbstractPlugin implements PaymentInterface
 
         $params['money'] = sprintf('%.2f', $order['total_amount'] / 100);
         // 跳转模式用 method=jump 只回跳转 url；二维码模式用 web 由网关按设备返回，响应以 pay_type 为准
-        $params['method'] = strtolower((string) $this->getConfig('pay_mode', 'redirect')) === 'qrcode' ? 'web' : 'jump';
+        $isQrcode = strtolower((string) $this->getConfig('pay_mode', 'redirect')) === 'qrcode';
+        $params['method'] = $isQrcode ? 'web' : 'jump';
         $params['timestamp'] = (string) time();
 
         $sign = $this->rsaSign($this->signableString($params), $privateKey);
@@ -270,24 +277,43 @@ class Plugin extends AbstractPlugin implements PaymentInterface
             throw new ApiException('网关响应验签失败');
         }
 
+        // 模式为硬约束：跳转只接受 jump/urlscheme/html，二维码只接受 qrcode，类型不符报错
         $payType = $resp['pay_type'] ?? '';
         $payInfo = $resp['pay_info'] ?? null;
         if (!is_string($payInfo) || $payInfo === '') {
-            // 无 pay_type/pay_info 的混合网关回落：payurl 跳转、qrcode 二维码
-            foreach ([['payurl', 1], ['qrcode', 0]] as [$field, $type]) {
-                if (isset($resp[$field]) && is_string($resp[$field]) && $resp[$field] !== '') {
-                    return ['type' => $type, 'data' => $resp[$field]];
-                }
+            $hasQrcode = isset($resp['qrcode']) && is_string($resp['qrcode']) && $resp['qrcode'] !== '';
+            $payurl = $resp['payurl'] ?? null;
+            $hasPayLink = is_string($payurl) && $payurl !== '';
+            if ($isQrcode && $hasQrcode) {
+                return ['type' => 0, 'data' => $resp['qrcode']];
             }
-            throw new ApiException('网关未返回支付链接或二维码');
+            if (!$isQrcode && $hasPayLink) {
+                return ['type' => 1, 'data' => $payurl];
+            }
+            if ($hasQrcode || $hasPayLink) {
+                throw new ApiException($isQrcode
+                    ? '网关未返回二维码，请将支付方式切换为「跳转」'
+                    : '该通道仅返回二维码，请将支付方式切换为「二维码」');
+            }
+            throw new ApiException('网关未返回支付内容');
         }
 
-        return match ($payType) {
-            'jump', 'urlscheme' => ['type' => 1, 'data' => $payInfo],
-            'qrcode' => ['type' => 0, 'data' => $payInfo],
-            'html' => ['type' => 2, 'data' => $payInfo],
-            default => throw new ApiException('网关返回不支持的支付方式：' . (string) $payType),
-        };
+        if ($isQrcode) {
+            if ($payType === 'qrcode') {
+                return ['type' => 0, 'data' => $payInfo];
+            }
+            throw new ApiException('网关未返回二维码（返回类型 ' . (string) $payType . '），请将支付方式切换为「跳转」');
+        }
+        if (in_array($payType, ['jump', 'urlscheme'], true)) {
+            return ['type' => 1, 'data' => $payInfo];
+        }
+        if ($payType === 'html') {
+            return ['type' => 2, 'data' => $payInfo];
+        }
+        if ($payType === 'qrcode') {
+            throw new ApiException('该通道仅返回二维码，请将支付方式切换为「二维码」');
+        }
+        throw new ApiException('网关返回不支持的支付方式：' . (string) $payType);
     }
 
     public function notify($params): array|bool

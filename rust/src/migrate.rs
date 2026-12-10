@@ -22,6 +22,11 @@ pub const MIGRATIONS: &[Migration] = &[
         up: include_str!("../migrations/002_first_purchase.sql"),
         down: "ALTER TABLE v2_user DROP COLUMN is_first_purchase;",
     },
+    Migration {
+        version: "003_payment_uuid_v4",
+        up: include_str!("../migrations/003_payment_uuid_v4.sql"),
+        down: include_str!("../migrations/003_payment_uuid_v4.down.sql"),
+    },
 ];
 
 const LEDGER_DDL: &str = r#"
@@ -397,7 +402,7 @@ mod tests {
 
     #[test]
     fn migrations_are_ordered_and_have_down_sql() {
-        assert_eq!(MIGRATIONS.len(), 2);
+        assert_eq!(MIGRATIONS.len(), 3);
         let versions: Vec<&str> = MIGRATIONS.iter().map(|m| m.version).collect();
         let mut sorted = versions.clone();
         sorted.sort();
@@ -405,11 +410,13 @@ mod tests {
         for migration in MIGRATIONS {
             assert!(!migration.up.trim().is_empty());
             assert!(!migration.down.trim().is_empty());
-            // Rollback SQL: DROP TABLE for schema migrations, DROP COLUMN
-            // for additive ones (002_first_purchase).
+            // Rollback SQL: DROP TABLE / DROP COLUMN for real rollbacks,
+            // SELECT 1 for the intentional no-op rollback (003 widened uuid).
             let down = migration.down.to_ascii_lowercase();
             assert!(
-                down.contains("drop table") || down.contains("drop column"),
+                down.contains("drop table")
+                    || down.contains("drop column")
+                    || down.contains("select 1"),
                 "down SQL is not a rollback: {}",
                 migration.down
             );

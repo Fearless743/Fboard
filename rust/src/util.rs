@@ -213,6 +213,19 @@ mod tests {
     }
 
     #[test]
+    fn uuid_v4_is_standard_dashed_format() {
+        let value = uuid_v4();
+        assert_eq!(value.len(), 36);
+        let bytes = value.as_bytes();
+        assert_eq!(bytes[8], b'-');
+        assert_eq!(bytes[13], b'-');
+        assert_eq!(bytes[14], b'4');
+        assert_eq!(bytes[18], b'-');
+        assert!(matches!(bytes[19], b'8' | b'9' | b'a' | b'b'));
+        assert_eq!(bytes[23], b'-');
+    }
+
+    #[test]
     fn redirect_sanitizer_blocks_open_redirects() {
         assert_eq!(sanitize_redirect(Some("/dashboard")), "/dashboard");
         assert_eq!(sanitize_redirect(Some("//evil.com")), "dashboard");

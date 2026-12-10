@@ -1197,7 +1197,7 @@ pub async fn payment_save(
         sqlx::query(
             "INSERT INTO v2_payment (uuid, payment, name, icon, config, notify_domain, handling_fee_fixed, handling_fee_percent, enable, sort, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
-        .bind(util::guid())
+        .bind(util::uuid_v4())
         .bind(payment)
         .bind(name)
         .bind(icon)
@@ -1245,7 +1245,7 @@ pub async fn payment_copy(
     sqlx::query(
         "INSERT INTO v2_payment (uuid, payment, name, icon, config, notify_domain, handling_fee_fixed, handling_fee_percent, enable, sort, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
-    .bind(util::guid())
+    .bind(util::uuid_v4())
     .bind(p.payment)
     .bind(format!("{} 副本", p.name))
     .bind(p.icon)
@@ -1293,7 +1293,7 @@ pub async fn payment_reset_uuid(
         .fetch_optional(&state.db)
         .await?;
     let mut p = row.ok_or_else(|| ApiError::not_found("支付方式不存在"))?;
-    p.uuid = util::guid();
+    p.uuid = util::uuid_v4();
     sqlx::query("UPDATE v2_payment SET uuid = ?, updated_at = ? WHERE id = ?")
         .bind(&p.uuid)
         .bind(util::now())

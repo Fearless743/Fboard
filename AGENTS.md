@@ -36,6 +36,9 @@ cargo run --manifest-path rust/Cargo.toml -- serve
 - `init.lua` 必须定义 `handle(method, params)`，返回 Lua table/string/number/bool。
 - 能力通过 `fboard` 表提供：`json`、`crypto`、`http`（需 `permissions: ["http"]`）、`log`、`now`、`uuid`、`db`（需 `permissions: ["db"]`）。
 - `fboard.db.query` 仅允许 `SELECT`/`WITH`，`fboard.db.execute` 仅允许 `INSERT`/`UPDATE`/`DELETE`，参数经绑定传入；本机 demo 示例见 `plugins/demo` 的 `db.ping`。
+- 存量 PHP 插件兜底：完整 Laravel worker 通过 `php artisan fboard:php-worker` 常驻进程池运行，stdio 逐行 JSON 协议（一行一请求/响应）与 Rust 池通信；原生 Rust 与 Lua 优先，同 `code` 重复时跳过 PHP，PHP 仅兜底。
+- worker 配置用 `FBOARD_PHP_WORKER_*` 前缀（`_BIN`/`_APP`/`_COUNT`/`_TIMEOUT_MS`，`_COUNT=0` 禁用），插件目录另用 `FBOARD_PHP_PLUGIN_DIRS`（默认 `<app>/plugins`）。
+- v1 方法：`hook.filter`（`code=null` 为聚合全局触发）/`hook.action`、`payment.pay`/`payment.notify`/`payment.form`、`subscribe.render`、`action.execute`；明确排除 `protocol.definitions`、`server.config`、`plugin.ui` 的 PHP 路径。
 - 不要引入原生动态库；插件只允许 Lua 源码和静态资源。
 
 ## 约定

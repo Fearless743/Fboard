@@ -1,6 +1,6 @@
 # Fboard Rust Core
 
-Fboard 面板的 Rust 重构核心。保留 `v2_*` MySQL 表结构、HTTP API、admin SPA 与旧客户端兼容；插件系统使用 **Lua**，不再依赖 PHP、Composer 或动态库。
+Fboard 面板的 Rust 重构核心。保留 `v2_*` MySQL 表结构、HTTP API、admin SPA 与旧客户端兼容；插件以编译进二进制的原生插件与 **Lua** 为主，存量 PHP 插件为可选兜底层（完整 Laravel 常驻 worker 进程池，默认禁用，不引入 PHP 运行时依赖、Composer 或动态库到 Rust 核心，见「PHP worker」）。
 
 ```
                     ┌──────────────────────────────┐
@@ -23,7 +23,7 @@ Fboard 面板的 Rust 重构核心。保留 `v2_*` MySQL 表结构、HTTP API、
 - **认证**：Sanctum 兼容。`personal_access_tokens.token = sha256(plain)`，客户端仍收到 `Bearer <plain>`。
 - **密码**：兼容 `bcrypt` 以及历史 `md5` / `sha256` / `md5salt` / `sha256salt`。
 - **响应**：`{status, message, data, error}`，admin SPA 与旧客户端无需改动。
-- **插件**：核心支付/协议/输出/Telegram 编译进二进制；第三方插件是 `plugins/<code>/` 下的 Lua 脚本。
+- **插件**：核心支付/协议/输出/Telegram 编译进二进制；第三方插件优先是 `plugins/<code>/` 下的 Lua 脚本，存量 PHP 插件经可选的 Laravel worker 进程池兜底（原生 > Lua > PHP，见「PHP worker」）。
 - **实时通道**：内置 `/ws` WebSocket（机器/单节点两种鉴权）；配置 Redis 后支持多实例广播、远程节点同步、设备快照与 ack 聚合。
 
 ## 快速开始
@@ -64,6 +64,7 @@ is_first_purchase`（账本表 `v2_rust_migrations` 记录版本，漂移保护�
 | `APP_KEY` | 用于计算默认 `secure_path`（与旧面板一致） |
 | `FBOARD_LISTEN` | 监听地址，默认 `0.0.0.0:7001` |
 | `FBOARD_PLUGIN_DIRS` | Lua 插件目录，默认 `plugins`，逗号分隔 |
+| `FBOARD_PHP_WORKER_BIN` / `FBOARD_PHP_WORKER_APP` / `FBOARD_PHP_WORKER_COUNT` / `FBOARD_PHP_WORKER_TIMEOUT_MS` / `FBOARD_PHP_PLUGIN_DIRS` | PHP worker 五变量（存量 PHP 插件兼容池），默认禁用、纯 Rust/Lua 不受影响，见「PHP worker」 |
 | `REDIS_URL` / `REDIS_HOST` | 可选，多实例 WebSocket 广播与跨实例设备/ack/日志同步 |
 | `FBOARD_ADMIN_DIST` | admin 产物目录，默认 `public/assets/admin` |
 | `FBOARD_UPLOAD_DIR` | 上传目录，默认 `storage/app` |
@@ -199,6 +200,86 @@ local affected = fboard.db.execute("UPDATE v2_user SET balance = balance + ? WHE
 Lua 状态仅加载 `string` / `table` / `math` / `utf8` / `coroutine`，不提供 `os`、`io`、`package`、`debug`；内存上限 64MB。插件在独立状态中执行，调用放入 blocking 线程，避免阻塞 Tokio worker。
 
 插件启用/停用、配置和上传在管理端完成；上传 zip 允许 `.lua`、`.json`、静态资源，解压后自动重新扫描。内置插件不可删除。
+
+## PHP worker（存量 PHP 插件兼容，v1）
+
+可选兜底层：完整 Laravel 应用以常驻 CLI 子进程池运行存量 PHP 插件（非 FPM、非每请求启动、不用 Octane），Rust 核心与 Lua 不依赖它。**默认禁用**——未设 `FBOARD_PHP_WORKER_APP` 或 `FBOARD_PHP_WORKER_COUNT=0` 时不启动池，纯 Rust/Lua 部署不受影响。
+
+### 架构与调用链
+
+```
+serve (rust/src/main.rs: load_with_php)
+  -> PhpWorkerPool (rust/src/plugin/php_worker.rs)
+       count 个子进程, stdio 逐行 JSON, 每 worker 同时仅一个在途请求
+  -> php artisan fboard:php-worker
+       (Fboard/app/Console/Commands/PhpPluginWorkerCommand.php)
+  -> PhpWorkerDispatcher (Fboard/app/Services/Plugin/PhpWorkerDispatcher.php)
+  -> PluginManager / HookManager / PaymentInterface / AbstractProtocol
+```
+
+- Rust 侧：`PhpPluginAdapter`（`rust/src/plugin/php.rs`）按插件目录下 `config.json`（`code`/`name`/`type`/`version`/`description`/`author`，表单字段读 `config`、兼容 Lua 式 `form`）注册为普通 `NativePlugin`，`call` 把方法与 `params` 透传给池，插件配置以请求独立字段 `config` 传入（不注入 `_config`）；`payment_methods()` 仅当 `type=payment` 时返回自身 `code`。单个坏 `config.json` 跳过并 `warn`，不阻断其余插件加载。
+- 协议：一行一请求/响应（`16 MiB` 行上限，双向一致），请求 `{"id":<u64>,"code":<string|null>,"method":<string>,"params":<any>,"config":<any>}`，响应 `{"id":<同>,"ok":true,"result":<any>}` 或 `{"id":<同>,"ok":false,"error":{"code":<any>,"message":<string>}}`；启动探活为 `ping`（回 `pong`），停机为命令层保留方法 `shutdown`（池 `close()` 发送）。PHP 侧日志走 STDERR，禁止污染 STDOUT。
+- Registry：`PluginRegistry::load_with_php(cfg, pool)` 在 `main.rs` 接线时注入池；池为 `None` 时行为与纯 Rust/Lua 一致。
+
+### 同宿主部署要求
+
+PHP worker 是本机子进程，**无法远程连接**，须与 Rust 面板同宿主、同文件系统部署：
+
+- **PHP CLI ≥ 8.3**（Laravel 应用 `composer.json` 的 `"php": "^8.3"`；官方 Fboard Docker 镜像为 php 8.5），由 `FBOARD_PHP_WORKER_BIN` 指向；扩展最低要求是 `pdo_mysql`（Laravel 连同一 MySQL 的 `v2_*` 表），`pcntl` 建议安装（命令层以 `function_exists`/`extension_loaded` 守卫注册 SIGTERM/SIGINT 处理，无它信号处理降级，池停机超宽限仍强制终止）。其余平台要求以 Laravel 应用自身 `composer.json` 为准；官方 Fboard Docker 基础镜像内置 `redis`/`pdo_mysql`/`pdo_sqlite`/`swoole` 并另装 `bcmath`/`pcntl`/`zip`，但 worker 是普通 CLI 进程，不需要 swoole/Octane，也不要为它起 FPM/Octane。
+- **完整 Laravel 应用目录**（`FBOARD_PHP_WORKER_APP`）：含可被 PHP 执行的 `artisan`（启动前做存在性检查）、已 `composer install` 的 `vendor/`、应用 `.env`（指向与 Rust 同一数据库，`PluginManager` 据 `v2_plugins` 等表判断哪些插件已启用）、插件目录（默认 `<app>/plugins`，或 `FBOARD_PHP_PLUGIN_DIRS` 指定的目录）可读。Rust 进程用户须对 PHP 二进制、`artisan` 与插件目录可读/可执行。
+- **专用低权限 DB 账号（建议）**：worker 用 Laravel 应用 `.env` 的 DB 连接（与 Rust 的 `DB_*` 可为不同账号、指向同一库）；给它建专用账号、只授该库所需权限，不要用 root 或 Rust 主账号正文口令共用。
+- **镜像注意**：仓库自带 Rust 镜像（`rust/Dockerfile`，debian-slim）不含 PHP；在容器内启用须自带 PHP CLI 并挂载完整 Laravel 应用，不能靠现有镜像直接打开开关。裸机同宿主部署无此限制。
+
+### env 五变量
+
+与 `rust/.env.example` 的 PHP worker 段及 `config.rs` 解析一致（`parse_usize_clamped` / `parse_u64_clamped` / `parse_php_plugin_dirs` / `php_worker_artisan()`）：
+
+| 变量 | 默认 | 说明 |
+|------|------|------|
+| `FBOARD_PHP_WORKER_BIN` | `php` | PHP 解释器；未设/空回落 `php` |
+| `FBOARD_PHP_WORKER_APP` | 未设（`None`） | Laravel 应用根；worker 命令为 `<app>/artisan`（`php_worker_artisan()`）。未设/空时以 info 日志禁用池（`count>0` 也不启动） |
+| `FBOARD_PHP_WORKER_COUNT` | `2`，钳 `0..16` | worker 进程数；`0` 禁用（info 日志）；空/非法回落 `2` |
+| `FBOARD_PHP_WORKER_TIMEOUT_MS` | `5000`，钳 `100..60000` | 单请求超时；空/非法回落 `5000`。启动探活超时不是 env，由 `main.rs` 固定 `boot_timeout_ms=30_000` |
+| `FBOARD_PHP_PLUGIN_DIRS` | 未设时 `[<app>/plugins]`（`APP` 未设则空） | 逗号分隔多个；已设（含空串）按逗号解析、去空白与空项，空结果为无插件目录 |
+
+### v1 方法覆盖与明确排除
+
+Dispatcher（`PhpWorkerDispatcher::dispatch`）按 method 分发，未知 method 返回结构化错误：
+
+| method | params | PHP 侧入口 |
+|--------|--------|------------|
+| `ping` | — | 本地回 `"pong"` |
+| `hook.filter` | `{hook, value, args}` → `{value}` | `HookManager::filter`（`app/Services/Plugin/HookManager.php`） |
+| `hook.action` | `{hook, args}`，回传 `args` | `HookManager::call`（核心无返回值，回传入参） |
+| `payment.pay` | `{config, order}` | 已启用支付插件的 `PaymentInterface::pay($order)` |
+| `payment.notify` | `{config, params, raw_body, headers}` | `PaymentInterface::notify` 只取内层 `params.params`，其余键不透传 |
+| `payment.form` | `{config}` | `PaymentInterface::form()` |
+| `subscribe.render` | `{user, servers, flag, client{name,version}, …}` → `{body[, content_type]}` | `AbstractProtocol` 子类 `handle()` |
+| `action.execute` | `{action, params}` | `HookManager::filter('plugin.action.execute.{code}.{action}', [], params)` |
+
+聚合语义：`hook.filter` 带 `code=null` 为全局触发（PHP 侧 boot 全部已启用插件后走 `HookManager::filter`），Rust 侧 `filter_hook` 对 PHP 插件**只发一次**聚合调用（逐插件循环跳过 PHP 插件，防双触发），`hook.filter` 的链式结果经聚合回写后作为当前值。
+
+明确排除（v1 的 PHP 路径不存在，Registry 对 PHP `code` 直接跳过）：
+
+- `protocol.definitions`：PHP 协议插件不参与协议定义合并（内置 `core_protocols` 与 Lua 路径不受影响）；注意 `subscribe.render` 仍可达，输出渲染不等于协议定义。
+- `server.config`：PHP 插件不接管节点配置生成。
+- `plugin.ui` / `plugin.ui.nav`：PHP 插件不提供管理端 UI 扩展与导航项。
+
+GrpcGateway 独立进程说明：`plugins/GrpcGateway` 是独立进程插件——其 `Plugin::boot()` 为空实现（注释「gRPC 是独立进程，不随 HTTP 请求启动」），仅 `install()` 注册 `GrpcServerCommand`（artisan 命令 `plugin:grpc:server`）。worker 池既不启动也不托管它；需要时在 Laravel 应用侧用 supervisor/systemd 单独拉起该命令，与 Rust 池无关（其 proto 由 REST 路由扫描生成，指向 Rust 核心时须另行验证路由覆盖，不要默认等价旧面板的 REST 面）。
+
+### 共存优先级
+
+`PluginRegistry::all()` 顺序为 builtin（原生编译）> Lua > PHP，`get()` 取首个命中，同 `code` 只生效一个：
+
+- 注册时同 `code` 与 builtin/Lua 冲突的 PHP 插件被跳过并 `warn`（`PHP plugin conflicts with a native plugin; ignored`）；PHP 目录内同 `code` 重复亦忽略后者。支付解析 `resolve_payment` 按同一顺序，故原生/Lua 优先、PHP 兜底。
+- 结论不变：**原生 > Lua > PHP**。存量 PHP 插件与同名 Lua/内置插件并存时不要指望 PHP 版本生效。
+
+### 失败降级
+
+- **池启动失败不阻断核心**：`main.rs` 对 `COUNT=0` / `APP` 未设为 info 禁用、对 `artisan` 不存在与 `PhpWorkerPool::start` 失败为 `warn` 并置 `None` 继续启动（与 `FBOARD_REQUIRE_REDIS=1` 的 fail-fast 不同），只少 PHP 插件、不退出。
+- **超时杀重启**：单请求超 `TIMEOUT_MS`、读写错误、EOF、坏行、`id` 不符或响应超 16 MiB 均杀该 worker，下次借用时惰性重生并 `ping` 探活；已发送的请求不重试到其他 worker，发送前失败才换槽位尝试。`ok:false` 是端到端应用错误（错误信息取 `error.message`），不杀 worker。请求行超 16 MiB 在 Rust 本地直接拒绝、不触碰 worker。
+- **聚合 hook 失败 fail-open**：聚合 `hook.filter` 调用出错只 `warn` 并保留当前值继续走（与逐插件失败同口径），不中断订阅/配置生成。
+- **停机**：`serve` 返回后 `pool.close()` 经 `shutdown` 通知各 worker 退出，2 秒宽限未退强制终止，再关 DB 连接池。
 
 ## 运维端点
 
@@ -457,6 +538,7 @@ FBOARD_ALLOW_DESTRUCTIVE=1 rust/scripts/backup.sh restore backups/fboard-backup-
 
 - 无内置自动 DB 备份调度：`backup.sh`（第 7 节）与第 1 节命令都靠外部计划任务触发，并验证可恢复。
 - 第三方 Lua 插件宿主能力见「Lua 插件」节（JSON/HTTP/加密等）；直查库仅 `permissions` 含 `db` 的插件可用 `fboard.db` 窄 API（仅 SELECT/WITH 与 INSERT/UPDATE/DELETE、参数绑定、500 行上限、5s 超时），不能任意访问 DB。
+- PHP worker 为可选兜底层（见「PHP worker」节）：默认禁用、同宿主部署、方法仅 v1 覆盖集（明确排除 `protocol.definitions`/`server.config`/`plugin.ui` 的 PHP 路径），且原生 > Lua > PHP，同 `code` 冲突时 PHP 被跳过。
 - 共享缓存条件见第 5 节：未接 Redis 时登录限流/邮箱验证码为单机内存、不跨实例共享；已接 Redis 时进 Redis 共享，但后端错误 fail-open，故障期限制可能放行。
 - `migrate down` 是删表回滚，需 `FBOARD_ALLOW_DESTRUCTIVE=1` 且仅用于测试/重建，生产回滚走第 6 节备份恢复。
 

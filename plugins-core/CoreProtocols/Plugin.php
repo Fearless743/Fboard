@@ -88,6 +88,7 @@ class Plugin extends AbstractPlugin
             'network' => ['type' => 'string', 'default' => null, 'label' => '传输协议', 'options' => ['tcp' => 'TCP', 'kcp' => 'KCP', 'ws' => 'WebSocket', 'http' => 'HTTP/2', 'quic' => 'QUIC', 'grpc' => 'gRPC', 'httpupgrade' => 'HTTPUpgrade']],
             'rules' => ['type' => 'array', 'default' => null, 'label' => '规则'],
             'network_settings' => ['type' => 'array', 'default' => null, 'label' => '网络设置'],
+            'accept_proxy_protocol' => ['type' => 'boolean', 'default' => false, 'label' => '接受 Proxy Protocol（上游转发透传真实IP）'],
             'tls_settings' => ['type' => 'object', 'show_when' => ['tls' => '1'], 'fields' => [
                 'server_name' => ['type' => 'string', 'default' => null, 'label' => '服务器名称'],
                 'allow_insecure' => ['type' => 'boolean', 'default' => false, 'label' => '允许不安全连接'],
@@ -109,6 +110,7 @@ class Plugin extends AbstractPlugin
             self::getTlsSettingsValidationRules(),
             self::getMultiplexValidationRules(),
             self::getUtlsValidationRules(),
+            self::getProxyProtocolValidationRules(),
         ), '[vmess]', self::builder('vmess'), null, ['v2ray']);
     }
 
@@ -143,6 +145,7 @@ class Plugin extends AbstractPlugin
             ], 'label' => '加密设置'],
             'network' => ['type' => 'string', 'default' => null, 'label' => '传输协议', 'options' => ['tcp' => 'TCP', 'kcp' => 'KCP', 'ws' => 'WebSocket', 'http' => 'HTTP/2', 'quic' => 'QUIC', 'grpc' => 'gRPC', 'xhttp' => 'XHTTP', 'httpupgrade' => 'HTTPUpgrade']],
             'network_settings' => ['type' => 'array', 'default' => null, 'label' => '网络设置'],
+            'accept_proxy_protocol' => ['type' => 'boolean', 'default' => false, 'label' => '接受 Proxy Protocol（上游转发透传真实IP）'],
             ...self::getRealityFields(),
             ...self::getMultiplexFields(),
             ...self::getUtlsFields(),
@@ -154,6 +157,7 @@ class Plugin extends AbstractPlugin
             self::getRealityValidationRules(),
             self::getMultiplexValidationRules(),
             self::getUtlsValidationRules(),
+            self::getProxyProtocolValidationRules(),
         ), '[vless]', self::builder('vless'));
     }
 
@@ -163,6 +167,7 @@ class Plugin extends AbstractPlugin
             'tls' => ['type' => 'integer', 'default' => 1, 'label' => 'TLS', 'options' => ['0' => '关闭', '1' => 'TLS', '2' => 'Reality']],
             'network' => ['type' => 'string', 'default' => null, 'label' => '传输协议', 'options' => ['tcp' => 'TCP', 'kcp' => 'KCP', 'ws' => 'WebSocket', 'quic' => 'QUIC', 'grpc' => 'gRPC', 'xhttp' => 'XHTTP', 'httpupgrade' => 'HTTPUpgrade']],
             'network_settings' => ['type' => 'array', 'default' => null, 'label' => '网络设置'],
+            'accept_proxy_protocol' => ['type' => 'boolean', 'default' => false, 'label' => '接受 Proxy Protocol（上游转发透传真实IP）'],
             'tls_settings' => ['type' => 'object', 'show_when' => ['tls' => '1'], 'fields' => [
                 'server_name' => ['type' => 'string', 'default' => null, 'label' => '服务器名称'],
                 'allow_insecure' => ['type' => 'boolean', 'default' => false, 'label' => '允许不安全连接'],
@@ -186,6 +191,7 @@ class Plugin extends AbstractPlugin
             self::getRealityValidationRules(),
             self::getMultiplexValidationRules(),
             self::getUtlsValidationRules(),
+            self::getProxyProtocolValidationRules(),
         ), '[trojan]', self::builder('trojan'));
     }
 
@@ -290,6 +296,7 @@ class Plugin extends AbstractPlugin
                 'placeholder' => "stop=8\n0=30-30\n1=100-400\n...",
                 'description' => '每行一条规则；勿填 JSON 数组。节点侧会原样作为多行字符串下发。',
             ],
+            'accept_proxy_protocol' => ['type' => 'boolean', 'default' => false, 'label' => '接受 Proxy Protocol（上游转发透传真实IP）'],
             'tls' => ['type' => 'object', 'fields' => [
                 'server_name' => ['type' => 'string', 'default' => null, 'label' => '服务器名称'],
                 'allow_insecure' => ['type' => 'boolean', 'default' => false, 'label' => '允许不安全连接'],
@@ -305,7 +312,7 @@ class Plugin extends AbstractPlugin
                 ], 'label' => 'ECH配置'],
             ], 'label' => 'TLS设置'],
         ], array_merge(
-            ['padding_scheme' => 'nullable|string'],
+            ['padding_scheme' => 'nullable|string', 'accept_proxy_protocol' => 'nullable|boolean'],
             self::getTlsObjectValidationRules(true),
         ), '[anytls]', self::builder('anytls'));
     }
@@ -335,6 +342,7 @@ class Plugin extends AbstractPlugin
     {
         $this->registerProtocolDefinition(ProtocolTypes::NAIVE, 'NaïveProxy', [
             'tls' => ['type' => 'integer', 'default' => 0, 'label' => 'TLS', 'options' => ['0' => '关闭', '1' => '开启']],
+            'accept_proxy_protocol' => ['type' => 'boolean', 'default' => false, 'label' => '接受 Proxy Protocol（上游转发透传真实IP）'],
             'tls_settings' => ['type' => 'object', 'show_when' => ['tls' => '1'], 'fields' => [
                 'server_name' => ['type' => 'string', 'default' => null, 'label' => '服务器名称'],
                 'allow_insecure' => ['type' => 'boolean', 'default' => false, 'label' => '允许不安全连接'],
@@ -349,13 +357,14 @@ class Plugin extends AbstractPlugin
                     'config_path' => ['type' => 'string', 'default' => null, 'label' => 'ECH配置路径', 'show_when' => ['enabled' => 'true']],
                 ], 'label' => 'ECH配置'],
             ], 'label' => 'TLS设置'],
-        ], array_merge(['tls' => 'required|integer'], self::getTlsSettingsValidationRules()), '[naive]', self::builder('naive'));
+        ], array_merge(['tls' => 'required|integer', 'accept_proxy_protocol' => 'nullable|boolean'], self::getTlsSettingsValidationRules()), '[naive]', self::builder('naive'));
     }
 
     private function registerHTTP(): void
     {
         $this->registerProtocolDefinition(ProtocolTypes::HTTP, 'HTTP', [
             'tls' => ['type' => 'integer', 'default' => 0, 'label' => 'TLS', 'options' => ['0' => '关闭', '1' => '开启']],
+            'accept_proxy_protocol' => ['type' => 'boolean', 'default' => false, 'label' => '接受 Proxy Protocol（上游转发透传真实IP）'],
             'tls_settings' => ['type' => 'object', 'show_when' => ['tls' => '1'], 'fields' => [
                 'server_name' => ['type' => 'string', 'default' => null, 'label' => '服务器名称'],
                 'allow_insecure' => ['type' => 'boolean', 'default' => false, 'label' => '允许不安全连接'],
@@ -370,7 +379,7 @@ class Plugin extends AbstractPlugin
                     'config_path' => ['type' => 'string', 'default' => null, 'label' => 'ECH配置路径', 'show_when' => ['enabled' => 'true']],
                 ], 'label' => 'ECH配置'],
             ], 'label' => 'TLS设置'],
-        ], array_merge(['tls' => 'required|integer'], self::getTlsSettingsValidationRules()), '[http]', self::builder('http'));
+        ], array_merge(['tls' => 'required|integer', 'accept_proxy_protocol' => 'nullable|boolean'], self::getTlsSettingsValidationRules()), '[http]', self::builder('http'));
     }
 
     private function registerMieru(): void
@@ -574,6 +583,7 @@ class Plugin extends AbstractPlugin
                 'label' => 'DNS 上游',
                 'description' => '可选，客户端 DNS 上游列表（如 1.1.1.1、tls://dns.example.com）。',
             ],
+            'accept_proxy_protocol' => ['type' => 'boolean', 'default' => false, 'label' => '接受 Proxy Protocol（上游转发透传真实IP）'],
             'skip_verification' => [
                 'type' => 'boolean',
                 'default' => false,
@@ -590,6 +600,7 @@ class Plugin extends AbstractPlugin
             'client_random_auth_key' => 'nullable|string|max:128',
             'dns_upstreams' => 'nullable|array',
             'skip_verification' => 'nullable|boolean',
+            'accept_proxy_protocol' => 'nullable|boolean',
         ], '[tt]', self::builder('trusttunnel'));
     }
 
@@ -766,6 +777,11 @@ class Plugin extends AbstractPlugin
                 ],
             ], 'label' => 'uTLS设置'],
         ];
+    }
+
+    private static function getProxyProtocolValidationRules(): array
+    {
+        return ['accept_proxy_protocol' => 'nullable|boolean'];
     }
 
     private static function getRealityValidationRules(): array

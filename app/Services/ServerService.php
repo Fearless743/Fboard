@@ -354,6 +354,7 @@ class ServerService
             'server_port' => (int) $node->server_port,
             'network' => data_get($protocolSettings, 'network'),
             'networkSettings' => data_get($protocolSettings, 'network_settings') ?: null,
+            'accept_proxy_protocol' => (bool) data_get($protocolSettings, 'accept_proxy_protocol', false),
             'maintenance_mode' => (bool) admin_setting('maintenance_mode', 0),
         ];
 

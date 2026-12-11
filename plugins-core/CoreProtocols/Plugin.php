@@ -88,7 +88,7 @@ class Plugin extends AbstractPlugin
             'network' => ['type' => 'string', 'default' => null, 'label' => '传输协议', 'options' => ['tcp' => 'TCP', 'kcp' => 'KCP', 'ws' => 'WebSocket', 'http' => 'HTTP/2', 'quic' => 'QUIC', 'grpc' => 'gRPC', 'httpupgrade' => 'HTTPUpgrade']],
             'rules' => ['type' => 'array', 'default' => null, 'label' => '规则'],
             'network_settings' => ['type' => 'array', 'default' => null, 'label' => '网络设置'],
-            'accept_proxy_protocol' => ['type' => 'boolean', 'default' => false, 'label' => '接受 Proxy Protocol（上游转发透传真实IP）'],
+            'accept_proxy_protocol' => ['type' => 'boolean', 'default' => false, 'label' => '接受 Proxy Protocol'],
             'tls_settings' => ['type' => 'object', 'show_when' => ['tls' => '1'], 'fields' => [
                 'server_name' => ['type' => 'string', 'default' => null, 'label' => '服务器名称'],
                 'allow_insecure' => ['type' => 'boolean', 'default' => false, 'label' => '允许不安全连接'],
@@ -145,7 +145,7 @@ class Plugin extends AbstractPlugin
             ], 'label' => '加密设置'],
             'network' => ['type' => 'string', 'default' => null, 'label' => '传输协议', 'options' => ['tcp' => 'TCP', 'kcp' => 'KCP', 'ws' => 'WebSocket', 'http' => 'HTTP/2', 'quic' => 'QUIC', 'grpc' => 'gRPC', 'xhttp' => 'XHTTP', 'httpupgrade' => 'HTTPUpgrade']],
             'network_settings' => ['type' => 'array', 'default' => null, 'label' => '网络设置'],
-            'accept_proxy_protocol' => ['type' => 'boolean', 'default' => false, 'label' => '接受 Proxy Protocol（上游转发透传真实IP）'],
+            'accept_proxy_protocol' => ['type' => 'boolean', 'default' => false, 'label' => '接受 Proxy Protocol'],
             ...self::getRealityFields(),
             ...self::getMultiplexFields(),
             ...self::getUtlsFields(),
@@ -167,7 +167,7 @@ class Plugin extends AbstractPlugin
             'tls' => ['type' => 'integer', 'default' => 1, 'label' => 'TLS', 'options' => ['0' => '关闭', '1' => 'TLS', '2' => 'Reality']],
             'network' => ['type' => 'string', 'default' => null, 'label' => '传输协议', 'options' => ['tcp' => 'TCP', 'kcp' => 'KCP', 'ws' => 'WebSocket', 'quic' => 'QUIC', 'grpc' => 'gRPC', 'xhttp' => 'XHTTP', 'httpupgrade' => 'HTTPUpgrade']],
             'network_settings' => ['type' => 'array', 'default' => null, 'label' => '网络设置'],
-            'accept_proxy_protocol' => ['type' => 'boolean', 'default' => false, 'label' => '接受 Proxy Protocol（上游转发透传真实IP）'],
+            'accept_proxy_protocol' => ['type' => 'boolean', 'default' => false, 'label' => '接受 Proxy Protocol'],
             'tls_settings' => ['type' => 'object', 'show_when' => ['tls' => '1'], 'fields' => [
                 'server_name' => ['type' => 'string', 'default' => null, 'label' => '服务器名称'],
                 'allow_insecure' => ['type' => 'boolean', 'default' => false, 'label' => '允许不安全连接'],
@@ -296,7 +296,7 @@ class Plugin extends AbstractPlugin
                 'placeholder' => "stop=8\n0=30-30\n1=100-400\n...",
                 'description' => '每行一条规则；勿填 JSON 数组。节点侧会原样作为多行字符串下发。',
             ],
-            'accept_proxy_protocol' => ['type' => 'boolean', 'default' => false, 'label' => '接受 Proxy Protocol（上游转发透传真实IP）'],
+            'accept_proxy_protocol' => ['type' => 'boolean', 'default' => false, 'label' => '接受 Proxy Protocol'],
             'tls' => ['type' => 'object', 'fields' => [
                 'server_name' => ['type' => 'string', 'default' => null, 'label' => '服务器名称'],
                 'allow_insecure' => ['type' => 'boolean', 'default' => false, 'label' => '允许不安全连接'],
@@ -342,7 +342,7 @@ class Plugin extends AbstractPlugin
     {
         $this->registerProtocolDefinition(ProtocolTypes::NAIVE, 'NaïveProxy', [
             'tls' => ['type' => 'integer', 'default' => 0, 'label' => 'TLS', 'options' => ['0' => '关闭', '1' => '开启']],
-            'accept_proxy_protocol' => ['type' => 'boolean', 'default' => false, 'label' => '接受 Proxy Protocol（上游转发透传真实IP）'],
+            'accept_proxy_protocol' => ['type' => 'boolean', 'default' => false, 'label' => '接受 Proxy Protocol'],
             'tls_settings' => ['type' => 'object', 'show_when' => ['tls' => '1'], 'fields' => [
                 'server_name' => ['type' => 'string', 'default' => null, 'label' => '服务器名称'],
                 'allow_insecure' => ['type' => 'boolean', 'default' => false, 'label' => '允许不安全连接'],
@@ -364,7 +364,7 @@ class Plugin extends AbstractPlugin
     {
         $this->registerProtocolDefinition(ProtocolTypes::HTTP, 'HTTP', [
             'tls' => ['type' => 'integer', 'default' => 0, 'label' => 'TLS', 'options' => ['0' => '关闭', '1' => '开启']],
-            'accept_proxy_protocol' => ['type' => 'boolean', 'default' => false, 'label' => '接受 Proxy Protocol（上游转发透传真实IP）'],
+            'accept_proxy_protocol' => ['type' => 'boolean', 'default' => false, 'label' => '接受 Proxy Protocol'],
             'tls_settings' => ['type' => 'object', 'show_when' => ['tls' => '1'], 'fields' => [
                 'server_name' => ['type' => 'string', 'default' => null, 'label' => '服务器名称'],
                 'allow_insecure' => ['type' => 'boolean', 'default' => false, 'label' => '允许不安全连接'],
@@ -583,7 +583,7 @@ class Plugin extends AbstractPlugin
                 'label' => 'DNS 上游',
                 'description' => '可选，客户端 DNS 上游列表（如 1.1.1.1、tls://dns.example.com）。',
             ],
-            'accept_proxy_protocol' => ['type' => 'boolean', 'default' => false, 'label' => '接受 Proxy Protocol（上游转发透传真实IP）'],
+            'accept_proxy_protocol' => ['type' => 'boolean', 'default' => false, 'label' => '接受 Proxy Protocol'],
             'skip_verification' => [
                 'type' => 'boolean',
                 'default' => false,

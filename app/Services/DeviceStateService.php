@@ -35,6 +35,17 @@ class DeviceStateService
     // is infrastructure egress (CDN pool / relay), not a device. See getSharedIPs().
     private const SHARED_IP_USER_THRESHOLD = 5;
     private const SHARED_IP_CACHE_TTL = 30;        // seconds, per-instance memo
+    // Cloudflare ranges as [network uint32, prefix bits] / [hex prefix, bits].
+    private const CLOUDFLARE_V4_RANGES = [
+        [0xA9F53000, 20], [0x6715F400, 22], [0x6716C800, 22], [0x671F0400, 22],
+        [0x8D654000, 18], [0x6CA2C000, 18], [0xBE5DF000, 20], [0xBC726000, 20],
+        [0xC5EAF000, 22], [0xC6298000, 17], [0xA29E0000, 15], [0x68100000, 12],
+        [0xAC400000, 13], [0x83004800, 22],
+    ];
+    private const CLOUDFLARE_V6_PREFIXES = [
+        ['2400cb00', 32], ['26064700', 32], ['2803f800', 32], ['2405b500', 32],
+        ['24058100', 32], ['2a0698c0', 29], ['2c0ffbc0', 29],
+    ];
 
     /** @var array<string, true>|null */
     private ?array $sharedIpMemo = null;
@@ -405,6 +416,46 @@ class DeviceStateService
     }
 
     /**
+     * Cloudflare published ranges (https://www.cloudflare.com/ips/).
+     * Connections arriving via CF (TCP proxy / tunnel) show a rotating CF
+     * edge IP as source; those are never end-user devices.
+     */
+    private static function isCloudflareIP(string $ip): bool
+    {
+        $bin = @inet_pton($ip);
+        if ($bin === false) {
+            return false;
+        }
+        if (strlen($bin) === 4) {
+            $long = unpack('N', $bin)[1];
+            foreach (self::CLOUDFLARE_V4_RANGES as [$net, $bits]) {
+                $mask = (0xFFFFFFFF << (32 - $bits)) & 0xFFFFFFFF;
+                if (($long & $mask) === ($net & $mask)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        foreach (self::CLOUDFLARE_V6_PREFIXES as [$prefixHex, $bits]) {
+            $net = hex2bin($prefixHex);
+            $bytes = intdiv($bits, 8);
+            if ($net !== false && substr($bin, 0, $bytes) === substr($net, 0, $bytes)) {
+                // All listed v6 ranges are byte-aligned except the /29s,
+                // whose first 3 bytes plus top 5 bits of the 4th decide.
+                if ($bits % 8 === 0) {
+                    return true;
+                }
+                $rem = $bits % 8;
+                $mask = (0xFF << (8 - $rem)) & 0xFF;
+                if ((ord($bin[$bytes]) & $mask) === (ord($net[$bytes]) & $mask)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
      * IPs used by more than SHARED_IP_USER_THRESHOLD distinct users in the
      * current window are infrastructure egress addresses (CDN pools, relay
      * machines), not devices: forwarded connections land on a random pool IP
@@ -422,9 +473,6 @@ class DeviceStateService
         }
 
         $uids = array_values(array_unique(array_map('intval', (array) Redis::smembers(self::INDEX_KEY))));
-        if (count($uids) <= self::SHARED_IP_USER_THRESHOLD) {
-            return $this->memoizeSharedIPs([]);
-        }
 
         return $this->memoizeSharedIPs($this->sharedIPSetFromHashes($this->hgetallMany($uids), $now));
     }
@@ -455,7 +503,9 @@ class DeviceStateService
 
         $shared = [];
         foreach ($ipUsers as $ip => $users) {
-            if (count($users) > self::SHARED_IP_USER_THRESHOLD) {
+            // Cloudflare edge addresses are infrastructure, never a device:
+            // exclude them even when few users share one in this window.
+            if (count($users) > self::SHARED_IP_USER_THRESHOLD || self::isCloudflareIP($ip)) {
                 $shared[$ip] = true;
             }
         }

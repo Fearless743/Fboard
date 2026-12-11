@@ -139,6 +139,17 @@ class DeviceStateServiceTest extends TestCase
         $this->assertSame(['9.9.9.9'], $this->service->getActiveDevices()[2]);
     }
 
+    public function test_cloudflare_ips_are_excluded_even_when_not_widely_shared(): void
+    {
+        // One user behind CF-fronted nodes: every reported source IP is a
+        // CF edge address, none shared widely enough for the threshold.
+        // They must still not count as devices; only the real IP remains.
+        $this->service->setDevices(9, 10, ['172.71.172.169', '104.22.202.61', '162.158.216.30', '203.0.113.9'], false);
+
+        $this->assertSame([9 => 1], $this->service->getDeviceCounts([9]));
+        $this->assertSame(['203.0.113.9'], $this->service->getActiveDevices()[9]);
+    }
+
     public function test_ipv6_addresses_are_truncated_to_64(): void
     {
         $this->service->setDevices(7, 10, ['2001:db8:1:2:3:4:5:6', '2001:db8:1:2:ffff::9'], false);

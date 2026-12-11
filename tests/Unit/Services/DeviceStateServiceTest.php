@@ -114,6 +114,39 @@ class DeviceStateServiceTest extends TestCase
         $this->assertSame(2, $this->service->getDeviceCount(3));
     }
 
+    public function test_shared_infra_ip_is_excluded_from_counts_and_snapshots(): void
+    {
+        // Six users share one pool IP (relay/CDN egress); each also has a
+        // unique device IP. The shared IP must not count for anyone.
+        for ($uid = 1; $uid <= 6; $uid++) {
+            $this->service->setDevices($uid, 10, ['104.22.1.1', '10.0.0.' . $uid], false);
+        }
+
+        $this->assertSame([1 => 1], $this->service->getDeviceCounts([1]));
+        $active = $this->service->getActiveDevices();
+        $this->assertSame(['10.0.0.1'], $active[1]);
+        $this->assertSame(['10.0.0.4'], $this->service->getUsersDevices([4])[4]);
+    }
+
+    public function test_ip_shared_by_few_users_is_kept(): void
+    {
+        // Three users behind one NAT IP is a household, not infrastructure.
+        $this->service->setDevices(1, 10, ['9.9.9.9'], false);
+        $this->service->setDevices(2, 10, ['9.9.9.9'], false);
+        $this->service->setDevices(3, 10, ['9.9.9.9'], false);
+
+        $this->assertSame([1 => 1, 2 => 1, 3 => 1], $this->service->getDeviceCounts([1, 2, 3]));
+        $this->assertSame(['9.9.9.9'], $this->service->getActiveDevices()[2]);
+    }
+
+    public function test_ipv6_addresses_are_truncated_to_64(): void
+    {
+        $this->service->setDevices(7, 10, ['2001:db8:1:2:3:4:5:6', '2001:db8:1:2:ffff::9'], false);
+
+        $this->assertSame([7 => 1], $this->service->getDeviceCounts([7]));
+        $this->assertSame(['2001:db8:1:2::'], $this->service->getActiveDevices()[7]);
+    }
+
     /**
      * @param  string[]  $values
      * @return string[]

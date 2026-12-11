@@ -31,6 +31,14 @@ class DeviceStateService
     private const NODE_INDEX_PREFIX = 'node_devices:';
     private const TTL = 300;                     // device state ttl
     private const NOTIFY_CHUNK = 500;            // rows per bulk online_count update
+    // An IP used by more than this many distinct users in the current window
+    // is infrastructure egress (CDN pool / relay), not a device. See getSharedIPs().
+    private const SHARED_IP_USER_THRESHOLD = 5;
+    private const SHARED_IP_CACHE_TTL = 30;        // seconds, per-instance memo
+
+    /** @var array<string, true>|null */
+    private ?array $sharedIpMemo = null;
+    private int $sharedIpMemoAt = 0;
 
     private static function nodeIndexKey(int $nodeId): string
     {
@@ -210,6 +218,18 @@ class DeviceStateService
             Redis::srem(self::INDEX_KEY, ...$stale);
         }
 
+        $shared = $this->memoizeSharedIPs($this->sharedIPSetFromHashes($hashes, $now));
+        if (!empty($shared)) {
+            foreach ($result as $uid => $ips) {
+                $ips = array_values(array_diff($ips, array_keys($shared)));
+                if ($ips === []) {
+                    unset($result[$uid]);
+                } else {
+                    $result[$uid] = $ips;
+                }
+            }
+        }
+
         return $result;
     }
 
@@ -313,6 +333,7 @@ class DeviceStateService
 
         $hashes = $this->hgetallMany($userIds);
         $now = time();
+        $shared = array_keys($this->getSharedIPs());
         $result = [];
 
         foreach ($userIds as $uid) {
@@ -327,7 +348,7 @@ class DeviceStateService
                 }
                 $ips[] = substr((string) $field, $pos + 1);
             }
-            $result[$uid] = count(array_unique($ips));
+            $result[$uid] = count(array_unique(array_diff($ips, $shared)));
         }
 
         return $result;
@@ -359,6 +380,7 @@ class DeviceStateService
 
         $hashes = $this->hgetallMany($userIds);
         $now = time();
+        $shared = array_keys($this->getSharedIPs());
         $result = [];
 
         foreach ($userIds as $uid) {
@@ -373,12 +395,84 @@ class DeviceStateService
                 }
                 $ips[] = substr((string) $field, $pos + 1);
             }
+            $ips = array_values(array_unique(array_diff($ips, $shared)));
             if (!empty($ips)) {
-                $result[$uid] = array_values(array_unique($ips));
+                $result[$uid] = $ips;
             }
         }
 
         return $result;
+    }
+
+    /**
+     * IPs used by more than SHARED_IP_USER_THRESHOLD distinct users in the
+     * current window are infrastructure egress addresses (CDN pools, relay
+     * machines), not devices: forwarded connections land on a random pool IP
+     * each time, so counting them per-user inflates device counts and locks
+     * legitimate users out of every node. They are excluded from all counts
+     * and snapshots synced to nodes, whatever the forwarding type is.
+     *
+     * @return array<string, true>
+     */
+    private function getSharedIPs(): array
+    {
+        $now = time();
+        if ($this->sharedIpMemo !== null && $now - $this->sharedIpMemoAt < self::SHARED_IP_CACHE_TTL) {
+            return $this->sharedIpMemo;
+        }
+
+        $uids = array_values(array_unique(array_map('intval', (array) Redis::smembers(self::INDEX_KEY))));
+        if (count($uids) <= self::SHARED_IP_USER_THRESHOLD) {
+            return $this->memoizeSharedIPs([]);
+        }
+
+        return $this->memoizeSharedIPs($this->sharedIPSetFromHashes($this->hgetallMany($uids), $now));
+    }
+
+    /**
+     * @param  array<int, array<string, int|string>>  $hashes  uid => (field => ts)
+     * @return array<string, true>  ip => true for IPs used by > threshold users
+     */
+    private function sharedIPSetFromHashes(array $hashes, int $now): array
+    {
+        $ipUsers = [];
+        foreach ($hashes as $uid => $data) {
+            $seen = [];
+            foreach ((array) $data as $field => $ts) {
+                if ($now - (int) $ts > self::TTL) {
+                    continue;
+                }
+                $pos = strpos((string) $field, ':');
+                if ($pos === false) {
+                    continue;
+                }
+                $seen[substr((string) $field, $pos + 1)] = true;
+            }
+            foreach (array_keys($seen) as $ip) {
+                $ipUsers[$ip][$uid] = true;
+            }
+        }
+
+        $shared = [];
+        foreach ($ipUsers as $ip => $users) {
+            if (count($users) > self::SHARED_IP_USER_THRESHOLD) {
+                $shared[$ip] = true;
+            }
+        }
+
+        return $shared;
+    }
+
+    /**
+     * @param  array<string, true>  $shared
+     * @return array<string, true>
+     */
+    private function memoizeSharedIPs(array $shared): array
+    {
+        $this->sharedIpMemo = $shared;
+        $this->sharedIpMemoAt = time();
+
+        return $shared;
     }
 
     /**
@@ -388,12 +482,18 @@ class DeviceStateService
     {
         // [IPv6]:port
         if (preg_match('/^\[(.+)\]:\d+$/', $ip, $m)) {
+            $ip = $m[1];
+        } elseif (preg_match('/^(\d+\.\d+\.\d+\.\d+):\d+$/', $ip, $m)) {
+            // IPv4:port
             return $m[1];
         }
-        // IPv4:port
-        if (preg_match('/^(\d+\.\d+\.\d+\.\d+):\d+$/', $ip, $m)) {
-            return $m[1];
+        // IPv6: truncate to /64 so privacy-address rotation (per-connection
+        // new addresses in the same prefix) counts as a single device.
+        $bin = @inet_pton($ip);
+        if ($bin !== false && strlen($bin) === 16) {
+            return inet_ntop(substr($bin, 0, 8) . str_repeat("\0", 8));
         }
+
         return $ip;
     }
 

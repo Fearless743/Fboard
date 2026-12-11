@@ -69,6 +69,7 @@ class ServerService
                     ->orWhereRaw('u + d < transfer_enable');
             })
             ->orderBy('sort', 'ASC')
+            ->with('machine')
             ->get()
             ->append(['last_check_at', 'last_push_at', 'online', 'is_online', 'available_status', 'cache_key', 'server_key']);
 
@@ -87,6 +88,7 @@ class ServerService
             }
             $server->password = $server->generateServerPassword($user);
             $server->rate = $server->getCurrentRate();
+            $server->reality_mlkem = self::shouldEmitRealityMlkem($server);
 
             // 订阅下发前将 REALITY 密钥规范为 RawURL Base64，避免客户端报 invalid REALITY public key
             $protocolSettings = $server->protocol_settings;
@@ -110,6 +112,43 @@ class ServerService
         })->toArray();
 
         return $servers;
+    }
+
+    /**
+     * 判断订阅是否要为该 Reality 节点下发 support-x25519mlkem768。
+     *
+     * 优先级：
+     *   1) 节点 reality_settings.support_x25519mlkem768 显式 true/false —— 手动开关最高；
+     *   2) 未设置时按机器上报的 fboard-node 版本自动判断（>= v1.3.0 才需要）；
+     *   3) 版本未知（sekai 节点端 / dev / 空）时保守返回 false，交手动开关决定。
+     */
+    public static function shouldEmitRealityMlkem(Server $server): bool
+    {
+        $settings = $server->protocol_settings ?? [];
+        return self::decideRealityMlkem(
+            (int) data_get($settings, 'tls', 0),
+            data_get($settings, 'reality_settings.support_x25519mlkem768', null),
+            (string) data_get($server, 'machine.load_status.version', ''),
+        );
+    }
+
+    /**
+     * 纯判断函数：手动开关优先，否则按 fboard-node 版本自动判断。
+     * 独立出来便于单测，避免依赖 Server 模型的协议注册表副作用。
+     */
+    public static function decideRealityMlkem(int $tls, mixed $manual, string $version): bool
+    {
+        if ($manual !== null) {
+            return (bool) $manual;
+        }
+        if ($tls !== 2) {
+            return false;
+        }
+        $version = trim($version);
+        if ($version === '' || !preg_match('/^v?\d+\.\d+/', $version)) {
+            return false;
+        }
+        return version_compare($version, 'v1.3.0', '>=');
     }
 
     /**

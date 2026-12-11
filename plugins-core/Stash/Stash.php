@@ -297,6 +297,9 @@ class Stash extends AbstractProtocol
                 'public-key' => data_get($protocol_settings, 'reality_settings.public_key'),
                 'short-id' => data_get($protocol_settings, 'reality_settings.short_id'),
             ];
+            if ((bool) data_get($server, 'reality_mlkem', false)) {
+                $array['reality-opts']['support-x25519mlkem768'] = true;
+            }
         }
 
         switch (data_get($protocol_settings, 'network')) {

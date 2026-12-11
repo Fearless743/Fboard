@@ -470,6 +470,7 @@ class ClashMeta extends AbstractProtocol
                     'public-key' => data_get($protocol_settings, 'reality_settings.public_key'),
                     'short-id' => data_get($protocol_settings, 'reality_settings.short_id')
                 ];
+                self::appendMlkem($array, $server);
                 self::appendEch($array, data_get($protocol_settings, 'reality_settings.ech'));
                 self::appendUtls($array, $protocol_settings);
                 break;
@@ -572,6 +573,7 @@ class ClashMeta extends AbstractProtocol
                     'public-key' => data_get($protocol_settings, 'reality_settings.public_key'),
                     'short-id' => data_get($protocol_settings, 'reality_settings.short_id'),
                 ];
+                self::appendMlkem($array, $server);
                 self::appendEch($array, data_get($protocol_settings, 'reality_settings.ech'));
                 break;
             default: // Standard TLS
@@ -1080,6 +1082,19 @@ class ClashMeta extends AbstractProtocol
             if (data_get($utls, 'enabled')) {
                 $array['client-fingerprint'] = Helper::getTlsFingerprint($utls);
             }
+        }
+    }
+
+    /**
+     * Reality 节点的 X25519MLKEM768 开关：仅当节点显式开启时下发，
+     * 旧内核节点保持默认值（不下发），避免破坏其握手。
+     */
+    protected static function appendMlkem(&$array, $server): void
+    {
+        // $server 是订阅服务器数组；reality_mlkem 由 ServerService 综合
+        // 手动开关 + fboard-node 版本自动判断得出，未知版本保守为 false。
+        if ((bool) data_get($server, 'reality_mlkem', false)) {
+            $array['reality-opts']['support-x25519mlkem768'] = true;
         }
     }
 

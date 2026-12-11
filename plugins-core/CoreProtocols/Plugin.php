@@ -731,6 +731,7 @@ class Plugin extends AbstractPlugin
                 'public_key' => ['type' => 'string', 'default' => null, 'label' => '公钥'],
                 'private_key' => ['type' => 'string', 'default' => null, 'label' => '私钥'],
                 'short_id' => ['type' => 'string', 'default' => null, 'label' => 'Short ID'],
+                'support_x25519mlkem768' => ['type' => 'boolean', 'default' => false, 'label' => '支持 X25519MLKEM768', 'description' => '新版 Xray Reality 握手要求客户端携带该密钥交换；仅对 Clash/Mihomo 系订阅生效'],
                 'allow_insecure' => ['type' => 'boolean', 'default' => false, 'label' => '允许不安全连接'],
                 'ech' => ['type' => 'object', 'fields' => [
                     'enabled' => ['type' => 'boolean', 'default' => false, 'label' => 'ECH'],
@@ -793,6 +794,7 @@ class Plugin extends AbstractPlugin
             'reality_settings.private_key' => 'nullable|string',
             'reality_settings.public_key' => 'nullable|string',
             'reality_settings.short_id' => 'nullable|string',
+            'reality_settings.support_x25519mlkem768' => 'nullable|boolean',
             'reality_settings.ech' => 'nullable|array',
         ];
         foreach (self::getEchValidationRules() as $field => $rule) {

@@ -25,13 +25,7 @@ class UserService
     public function getResetDay(User $user): ?int
     {
         $now = time();
-        $next = null;
-        foreach ($user->getActivePlanEntries($now) as $entry) {
-            $ts = User::nextResetTimestampForEntry($entry, $now);
-            if ($ts !== null && ($next === null || $ts < $next)) {
-                $next = $ts;
-            }
-        }
+        $next = $user->getPlanAggregate($now)['next_reset_at'];
         if ($next === null) {
             return null;
         }

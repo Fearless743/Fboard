@@ -107,6 +107,12 @@ class User extends Authenticatable
      */
     public ?array $draftInitialPlan = null;
 
+    /** 已解码的 plans 缓存（按原始 JSON 字符串失效） */
+    private ?array $planEntriesCache = null;
+    private ?string $planEntriesRawCache = null;
+    /** 聚合结果缓存，避免同一模型多次访问旧字段访问器时重复求和 */
+    private array $planAggregateCache = [];
+
     public const COMMISSION_TYPE_SYSTEM = 0;
     public const COMMISSION_TYPE_PERIOD = 1;
     public const COMMISSION_TYPE_ONETIME = 2;
@@ -198,13 +204,18 @@ class User extends Authenticatable
      */
     public function getPlanEntries(): array
     {
-        $raw = $this->attributes['plans'] ?? null;
+        $rawAttr = $this->attributes['plans'] ?? null;
+        $signature = is_string($rawAttr) ? 's:' . $rawAttr : 'a:' . json_encode($rawAttr);
+        if ($this->planEntriesRawCache === $signature && $this->planEntriesCache !== null) {
+            return $this->planEntriesCache;
+        }
+        $raw = $rawAttr;
         if (is_string($raw)) {
             $decoded = json_decode($raw, true);
             $raw = is_array($decoded) ? $decoded : [];
         }
         if (!is_array($raw)) {
-            return [];
+            $raw = [];
         }
         $entries = [];
         foreach ($raw as $item) {
@@ -212,6 +223,9 @@ class User extends Authenticatable
                 $entries[] = UserPlan::fromArray($item);
             }
         }
+        $this->planEntriesRawCache = $signature;
+        $this->planEntriesCache = $entries;
+        $this->planAggregateCache = [];
         return $entries;
     }
 
@@ -229,6 +243,9 @@ class User extends Authenticatable
             }
         }
         $this->attributes['plans'] = json_encode($normalized, JSON_UNESCAPED_UNICODE);
+        $this->planEntriesCache = null;
+        $this->planEntriesRawCache = null;
+        $this->planAggregateCache = [];
     }
 
     /**
@@ -298,15 +315,20 @@ class User extends Authenticatable
      * 聚合语义：有效套餐=未到期；配额/用量=有效套餐之和；
      * 到期=任一永久则 null 否则最晚；限速/设备=有效值 max；分组=去重并集。
      */
-    public function getPlanAggregate(?int $now = null): array
+    public function getPlanAggregate(?int $now = null, bool $withNextReset = true): array
     {
         $now ??= time();
         $entries = $this->getActivePlanEntries($now);
-
-        return self::summarizeInstances($entries, $now);
+        $cacheKey = $withNextReset ? 'full' : 'fast';
+        if (isset($this->planAggregateCache[$cacheKey]) && ($this->planAggregateCache[$cacheKey]['ts'] ?? null) === $now) {
+            return $this->planAggregateCache[$cacheKey]['value'];
+        }
+        $value = self::summarizeInstances($entries, $now, null, $withNextReset);
+        $this->planAggregateCache[$cacheKey] = ['ts' => $now, 'value' => $value];
+        return $value;
     }
 
-    public static function summarizeInstances(array $entries, int $now): array
+    public static function summarizeInstances(array $entries, int $now, ?array $planMap = null, bool $withNextReset = true): array
     {
         $plans = array_values(array_filter($entries, fn (UserPlan $p) => $p->isActive($now)));
         $groupIds = array_values(array_unique(array_map(fn (UserPlan $p) => (int) $p->group_id, $plans)));
@@ -317,6 +339,7 @@ class User extends Authenticatable
         $maxSpeed = null;
         $maxDevice = null;
         $minNext = null;
+        $shouldResetTypes = [];
         foreach ($plans as $p) {
             if ($p->expired_at === null) {
                 $hasPermanent = true;
@@ -329,9 +352,17 @@ class User extends Authenticatable
             if ($p->device_limit !== null && ($maxDevice === null || $p->device_limit > $maxDevice)) {
                 $maxDevice = $p->device_limit;
             }
-            $next = self::nextResetTimestampForEntry($p, $now);
-            if ($next !== null && ($minNext === null || $next < $minNext)) {
-                $minNext = $next;
+        }
+        if ($withNextReset && !empty($plans)) {
+            if ($planMap === null) {
+                $planMap = Plan::query()->whereIn('id', $planIds)->get()->keyBy('id')->all();
+            }
+            foreach ($plans as $p) {
+                $plan = $planMap[$p->plan_id] ?? ($planMap[(string) $p->plan_id] ?? null);
+                $next = self::nextResetTimestampForEntry($p, $now, $plan);
+                if ($next !== null && ($minNext === null || $next < $minNext)) {
+                    $minNext = $next;
+                }
             }
         }
 
@@ -350,10 +381,10 @@ class User extends Authenticatable
         );
     }
 
-    public static function nextResetTimestampForEntry(UserPlan $entry, ?int $afterTs = null): ?int
+    public static function nextResetTimestampForEntry(UserPlan $entry, ?int $afterTs = null, ?Plan $plan = null): ?int
     {
         try {
-            $plan = Plan::find($entry->plan_id);
+            $plan ??= Plan::find($entry->plan_id);
             if (!$plan) {
                 return null;
             }
@@ -462,14 +493,14 @@ class User extends Authenticatable
         if ($this->banned) {
             return false;
         }
-        $agg = $this->getPlanAggregate();
+        $agg = $this->getPlanAggregate(null, false);
         return $agg['is_active'] && $agg['remaining'] > 0;
     }
 
     /**
      * 多套餐 API 计算字段（legacy 字段名，值为套餐聚合）。
      */
-    public function getComputedPlanFields(?int $now = null): array
+    public function getComputedPlanFields(?int $now = null, ?array $planMap = null): array
     {
         $now ??= time();
         $entries = $this->getPlanEntries();
@@ -493,7 +524,11 @@ class User extends Authenticatable
             ];
         }
 
-        $agg = self::summarizeInstances($active, $now);
+        $planIds = array_values(array_unique(array_map(fn (UserPlan $p) => $p->plan_id, $active)));
+        if ($planMap === null) {
+            $planMap = Plan::query()->whereIn('id', $planIds)->get()->keyBy('id')->all();
+        }
+        $agg = self::summarizeInstances($active, $now, $planMap);
         $planIds = array_values(array_unique(array_map(fn (UserPlan $p) => $p->plan_id, $active)));
         $groupIds = array_values(array_unique(array_map(fn (UserPlan $p) => $p->group_id, $active)));
 
@@ -551,19 +586,21 @@ class User extends Authenticatable
      * plan_list：全部套餐明细（含已过期），耗尽/过期标记实时计算。
      * @return list<array<string, mixed>>
      */
-    public function getPlanList(?int $now = null): array
+    public function getPlanList(?int $now = null, ?array $planNames = null): array
     {
         $now ??= time();
         $entries = $this->getPlanEntries();
         $planIds = array_map(fn (UserPlan $p) => $p->plan_id, $entries);
-        $planNames = Plan::query()->whereIn('id', $planIds)->pluck('name', 'id');
+        if ($planNames === null) {
+            $planNames = Plan::query()->whereIn('id', $planIds)->pluck('name', 'id')->all();
+        }
         $list = [];
         foreach ($entries as $entry) {
             $used = $entry->u + $entry->d;
             $quota = $entry->transfer_enable;
             $list[] = [
                 'plan_id' => $entry->plan_id,
-                'name' => $planNames->get($entry->plan_id, '已删除套餐'),
+                'name' => $planNames[$entry->plan_id] ?? '已删除套餐',
                 'group_id' => $entry->group_id,
                 'transfer_enable' => $quota,
                 'u' => $entry->u,
@@ -590,8 +627,11 @@ class User extends Authenticatable
             return false;
         }
         $now = time();
-        foreach ($this->getActivePlanEntries($now) as $entry) {
-            if (app(\App\Services\TrafficResetService::class)->shouldResetInstance($entry, $now)) {
+        $active = $this->getActivePlanEntries($now);
+        $planMap = Plan::query()->whereIn('id', array_map(fn (UserPlan $e) => $e->plan_id, $active))->get()->keyBy('id')->all();
+        foreach ($active as $entry) {
+            $plan = $planMap[$entry->plan_id] ?? null;
+            if (app(\App\Services\TrafficResetService::class)->shouldResetInstance($entry, $now, $plan)) {
                 return true;
             }
         }

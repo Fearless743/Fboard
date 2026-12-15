@@ -283,15 +283,17 @@ class UserController extends Controller
         $users = $userModel
             ->paginate($pageSize, ['*'], 'page', $current);
 
-        $users->getCollection()->transform(function ($user): array {
-            return self::transformUserData($user);
+        $planModels = Plan::query()->get()->keyBy('id')->all();
+        $planNames = array_map(fn ($plan) => $plan->name, $planModels);
+        $users->getCollection()->transform(function ($user) use ($planNames, $planModels): array {
+            return self::transformUserData($user, $planNames, $planModels);
         });
 
         return $this->paginate($users);
     }
 
     // Transform user fields for API response.
-    public static function transformUserData(User $user): array
+    public static function transformUserData(User $user, ?array $planNames = null, ?array $planMap = null): array
     {
         $model = $user;
         $user = $user->toArray();
@@ -299,11 +301,11 @@ class UserController extends Controller
         $user['commission_balance'] = $user['commission_balance'] / 100;
         $user['subscribe_url'] = Helper::getSubscribeUrl($user['token']);
         // legacy 字段名不变，值为实例聚合；另加 plan_list（含耗尽行）。
-        $computed = $model->getComputedPlanFields();
+        $computed = $model->getComputedPlanFields(null, $planMap);
         if (!empty($computed)) {
             $user = array_merge($user, $computed);
         }
-        $user['plan_list'] = $model->getPlanList();
+        $user['plan_list'] = $model->getPlanList(null, $planNames);
         unset($user['plans'], $user['userPlans'], $user['user_plans']);
         return HookManager::filter('admin.user.transform', $user, $model);
     }
@@ -441,10 +443,7 @@ class UserController extends Controller
                 }
             }, 3);
 
-            // 管理端实例 diff 不走 observer（只改实例表），显式通知节点。
-            if ($request->exists('plans') || !empty($params['clear_plans'])) {
-                NodeUserSyncJob::dispatch($user->id, 'updated');
-            }
+            // plans 保存后由 UserObserver 统一派发节点同步，避免重复 Job。
         } catch (\Exception $e) {
             Log::error($e);
             return $this->fail([500, $e instanceof \RuntimeException ? $e->getMessage() : '保存失败']);
@@ -679,8 +678,9 @@ class UserController extends Controller
                 '订阅地址'
             ]);
 
+            $planNames = Plan::query()->pluck('name', 'id')->all();
             // 分批处理数据以减少内存使用
-            $query->chunk(500, function ($users) use ($output) {
+            $query->chunk(500, function ($users) use ($output, $planNames) {
                 foreach ($users as $user) {
                     try {
                         // 与列表同一聚合入口；订阅计划列展示全部有效实例名
@@ -688,7 +688,7 @@ class UserController extends Controller
                         $quota = $computed['transfer_enable'] ?? $user->transfer_enable;
                         $used = isset($computed['u']) ? $computed['u'] + $computed['d'] : $user->u + $user->d;
                         $expiredAt = $computed['expired_at'] ?? $user->expired_at;
-                        $names = array_unique(array_column($user->getPlanList(), 'name'));
+                        $names = array_unique(array_column($user->getPlanList(null, $planNames), 'name'));
                         $planName = !empty($names) ? implode(';', $names) : '无订阅';
                         $row = [
                             $user->email,
@@ -943,8 +943,9 @@ class UserController extends Controller
         $appUrl = admin_setting('app_url');
 
         $chunkSize = 1000;
+        $planNames = Plan::query()->pluck('name', 'id')->all();
 
-        $builder->chunk($chunkSize, function ($users) use ($subject, $content, $appName, $appUrl) {
+        $builder->chunk($chunkSize, function ($users) use ($subject, $content, $appName, $appUrl, $planNames) {
             foreach ($users as $user) {
                 // 与列表同一聚合入口；多实例时套餐名用分号拼接
                 $planName = '';
@@ -957,7 +958,7 @@ class UserController extends Controller
                     $used = (int) $computed['u'] + (int) $computed['d'];
                     $expiredAt = $computed['expired_at'];
                 }
-                $names = array_unique(array_column($user->getPlanList(), 'name'));
+                $names = array_unique(array_column($user->getPlanList(null, $planNames), 'name'));
                 if (!empty($names)) {
                     $planName = implode(';', $names);
                 }

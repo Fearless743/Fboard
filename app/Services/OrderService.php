@@ -193,10 +193,7 @@ class OrderService
             return;
         }
 
-        // 主表已无套餐列：observer 不会触发；开通后显式通知节点
-        // （按分组并集拆多份下发，见 NodeSyncService）。
-        NodeUserSyncJob::dispatch((int) $this->order->user_id, 'updated');
-
+        // plans 变更后由 UserObserver 统一派发节点同步。
         HookManager::call('order.open.after', $this->order);
     }
 

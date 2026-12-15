@@ -35,11 +35,11 @@ class CheckTrafficExceeded extends Command
     private function handleMulti(array $pendingUserIds): void
     {
         $now = time();
-        $users = User::query()->whereIn('id', $pendingUserIds)->where('banned', 0)->get();
+        $users = User::query()->whereIn('id', $pendingUserIds)->where('banned', 0)->select(['id', 'plans'])->get();
         $exhaustedIds = [];
         $userGroups = [];
         foreach ($users as $user) {
-            $agg = $user->getPlanAggregate($now);
+            $agg = $user->getPlanAggregate($now, false);
             if ($agg['is_active'] && $agg['remaining'] <= 0) {
                 $exhaustedIds[] = (int) $user->id;
                 $userGroups[(int) $user->id] = $agg['group_ids'];

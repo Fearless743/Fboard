@@ -18,11 +18,23 @@ use App\Services\Plugin\HookManager;
  */
 class TrafficResetService
 {
-    public function checkAndReset(User $user, string $triggerSource = TrafficResetLog::SOURCE_AUTO): bool
+    public function checkAndReset(User $user, string $triggerSource = TrafficResetLog::SOURCE_AUTO, ?array $planMap = null): bool
     {
         $now = time();
+        $active = $user->getActivePlanEntries($now);
+        if (empty($active)) {
+            return false;
+        }
+        if ($planMap === null) {
+            $planMap = Plan::query()->whereIn('id', array_map(fn (UserPlan $e) => $e->plan_id, $active))->get()->keyBy('id')->all();
+        }
         $reset = false;
-        foreach ($user->getActivePlanEntries($now) as $entry) {
+        foreach ($active as $entry) {
+            $plan = $planMap[$entry->plan_id] ?? null;
+            // 快判：未到期直接跳过，避免每条套餐都进入事务加锁。
+            if (!$plan || !$entry->isActive($now) || !$this->shouldResetInstance($entry, $now, $plan)) {
+                continue;
+            }
             if ($this->resetEntry($user->id, $entry->plan_id, $triggerSource, false)) {
                 $reset = true;
             }
@@ -108,12 +120,12 @@ class TrafficResetService
         }
 
         if ($resetDone) {
+            // 节点同步由 UserObserver 在 plans 变更提交后统一派发，避免重复 Job。
             $user = User::query()->whereKey($userId)->first(['id', 'token']);
             if ($user) {
                 $this->clearUserCache($user);
                 HookManager::call('traffic.reset.after', $user);
             }
-            NodeUserSyncJob::dispatch($userId, 'updated');
         }
 
         return $resetDone;
@@ -133,13 +145,13 @@ class TrafficResetService
     /**
      * 套餐是否到自动重置点：有效且按规则算出的下一个重置时间已到。
      */
-    public function shouldResetInstance(UserPlan $instance, ?int $now = null): bool
+    public function shouldResetInstance(UserPlan $instance, ?int $now = null, ?Plan $plan = null): bool
     {
         $now ??= time();
         if (!$instance->isActive($now)) {
             return false;
         }
-        $plan = Plan::find($instance->plan_id);
+        $plan ??= Plan::find($instance->plan_id);
         if (!$plan) {
             return false;
         }
@@ -154,8 +166,10 @@ class TrafficResetService
     public function calculateNextResetTime(User $user): ?Carbon
     {
         $earliest = null;
-        foreach ($user->getActivePlanEntries() as $entry) {
-            $plan = Plan::find($entry->plan_id);
+        $active = $user->getActivePlanEntries();
+        $planMap = Plan::query()->whereIn('id', array_map(fn (UserPlan $e) => $e->plan_id, $active))->get()->keyBy('id')->all();
+        foreach ($active as $entry) {
+            $plan = $planMap[$entry->plan_id] ?? null;
             if (!$plan) {
                 continue;
             }
@@ -294,6 +308,8 @@ class TrafficResetService
         ]);
 
         try {
+            // 套餐重置规则变更少，整批任务复用同一份 Plan 映射，避免每用户重复查询。
+            $planMap = Plan::query()->get()->keyBy('id')->all();
             do {
                 $users = User::query()
                     ->where('id', '>', $lastProcessedId)
@@ -317,7 +333,7 @@ class TrafficResetService
 
                 foreach ($users as $user) {
                     try {
-                        if ($this->checkAndReset($user, TrafficResetLog::SOURCE_CRON)) {
+                        if ($this->checkAndReset($user, TrafficResetLog::SOURCE_CRON, $planMap)) {
                             $totalResetCount++;
                         }
                         $totalProcessedCount++;

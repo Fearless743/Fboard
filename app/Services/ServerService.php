@@ -176,10 +176,11 @@ class ServerService
             );
         }
 
-        $candidates = $query->get();
+        // 只取必要列，避免节点全量同步时水合完整 User 模型。
+        $candidates = $query->select(['id', 'uuid', 'plans'])->get();
         $users = collect();
         foreach ($candidates as $user) {
-            $entries = $user->getActivePlanEntries($now);
+            $entries = array_values(array_filter($user->getPlanEntries(), fn (UserPlan $e) => $e->isActive($now)));
             $inGroup = false;
             foreach ($entries as $entry) {
                 if (in_array($entry->group_id, $groupIds, true)) {
@@ -190,7 +191,8 @@ class ServerService
             if (!$inGroup) {
                 continue;
             }
-            $agg = User::summarizeInstances($entries, $now);
+            // 节点下发不需要下次重置时间，跳过 Plan 查询与时间计算。
+            $agg = User::summarizeInstances($entries, $now, null, false);
             if (!$agg['is_active'] || $agg['remaining'] <= 0) {
                 continue;
             }

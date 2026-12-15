@@ -58,12 +58,10 @@ class PlanService
      */
     public function isPlanAvailableForUser(Plan $plan, User $user): bool
     {
-        // 如果是续费
-        if ($user->plan_id === $plan->id) {
-            return $plan->renew;
+        $hasPlan = $user->getPlanEntry((int) $plan->id) !== null;
+        if ($hasPlan) {
+            return (bool) $plan->renew;
         }
-
-        // 如果是新购
         return $plan->show && $plan->sell && $this->hasCapacity($plan);
     }
 
@@ -87,7 +85,8 @@ class PlanService
             return;
         }
 
-        if ($user->plan_id !== $this->plan->id && !$this->hasCapacity($this->plan)) {
+        $hasPlan = $user->getPlanEntry((int) $this->plan->id) !== null;
+        if (!$hasPlan && !$this->hasCapacity($this->plan)) {
             throw new ApiException(__('Current product is sold out'));
         }
 
@@ -148,23 +147,20 @@ class PlanService
         if ($user->banned) {
             throw new ApiException(__('Subscription has expired or no active subscription, unable to purchase Data Reset Package'));
         }
-        $hasCycle = UserPlan::query()
-            ->where('user_id', $user->id)
-            ->where('plan_id', $this->plan->id)
-            ->where('kind', UserPlan::KIND_CYCLE);
-        UserPlan::applyActive($hasCycle, time());
-        if (!$hasCycle->exists()) {
+        $entry = $user->getPlanEntry((int) $this->plan->id);
+        if (!$entry || !$entry->isActive()) {
             throw new ApiException(__('Subscription has expired or no active subscription, unable to purchase Data Reset Package'));
         }
     }
 
     protected function validatePlanAvailability(User $user): void
     {
-        if ((!$this->plan->show && !$this->plan->renew) || (!$this->plan->show && $user->plan_id !== $this->plan->id)) {
+        $hasPlan = $user->getPlanEntry((int) $this->plan->id) !== null;
+        if ((!$this->plan->show && !$this->plan->renew) || (!$this->plan->show && !$hasPlan)) {
             throw new ApiException(__('This subscription has been sold out, please choose another subscription'));
         }
 
-        if (!$this->plan->renew && $user->plan_id == $this->plan->id) {
+        if (!$this->plan->renew && $hasPlan) {
             throw new ApiException(__('This subscription cannot be renewed, please change to another subscription'));
         }
 
@@ -178,19 +174,16 @@ class PlanService
         if ($plan->capacity_limit === null) {
             return true;
         }
-
-        // 统计持有该 plan 有效实例的用户数（主表已无 plan_id/expired_at 列）。
-        $activeUserCount = User::query()
-            ->whereExists(function ($query) use ($plan) {
-                $query->selectRaw('1')->from('v2_user_plan')
-                    ->whereColumn('v2_user_plan.user_id', 'v2_user.id')
-                    ->where('v2_user_plan.plan_id', $plan->id)
-                    ->where(function ($w) {
-                        $w->whereNull('expired_at')->orWhere('expired_at', '>', time());
-                    });
-            })
-            ->count();
-
+        $now = time();
+        $activeUserCount = 0;
+        User::query()->whereNotNull('plans')->orderBy('id')->chunkById(500, function ($users) use (&$activeUserCount, $plan, $now) {
+            foreach ($users as $user) {
+                $entry = $user->getPlanEntry((int) $plan->id);
+                if ($entry && $entry->isActive($now)) {
+                    $activeUserCount++;
+                }
+            }
+        });
         return ($plan->capacity_limit - $activeUserCount) > 0;
     }
 

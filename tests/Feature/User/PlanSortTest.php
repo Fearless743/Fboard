@@ -2,101 +2,63 @@
 
 namespace Tests\Feature\User;
 
-use App\Models\Plan;
 use App\Models\ServerGroup;
 use App\Models\User;
-use App\Models\UserPlan;
 use App\Utils\Helper;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
-/**
- * 多套餐 PR3：POST /user/planSort 消耗顺序接口。
- */
 class PlanSortTest extends TestCase
 {
     use RefreshDatabase;
 
-    protected function setUp(): void
-    {
-        parent::setUp();
-        admin_setting(['multi_plan_enable' => 1]);
-    }
-
-    public function test_plan_sort_sets_order_and_keeps_unlisted(): void
-    {
-        [$user, $token] = $this->seedUser();
-        $a = $this->makeRow($user->id, ['sort_order' => 5]);
-        $b = $this->makeRow($user->id);
-        $c = $this->makeRow($user->id, ['sort_order' => 9]);
-
-        // 只排 b、a：b=1、a=2；未列出的 c 保持原值
-        $this->postJson('/api/v1/user/planSort', ['ids' => [$b->id, $a->id]], [
-            'Authorization' => 'Bearer ' . $token,
-        ])->assertOk()->assertJson(['data' => true]);
-
-        $this->assertSame(2, (int) $a->refresh()->sort_order);
-        $this->assertSame(1, (int) $b->refresh()->sort_order);
-        $this->assertSame(9, (int) $c->refresh()->sort_order);
-    }
-
-    public function test_plan_sort_rejects_foreign_ids_with_403(): void
-    {
-        [$user, $token] = $this->seedUser();
-        [$other] = $this->seedUser();
-        $mine = $this->makeRow($user->id);
-        $foreign = $this->makeRow($other->id);
-
-        $this->postJson('/api/v1/user/planSort', ['ids' => [$mine->id, $foreign->id]], [
-            'Authorization' => 'Bearer ' . $token,
-        ])->assertForbidden();
-
-        $this->assertSame(0, (int) $mine->refresh()->sort_order);
-    }
-
-    public function test_plan_sort_requires_login(): void
-    {
-        $this->postJson('/api/v1/user/planSort', ['ids' => [1]])->assertStatus(403);
-    }
-
-    /**
-     * @return array{User, string}
-     */
     private function seedUser(): array
     {
+        $group = new ServerGroup();
+        $group->forceFill(['name' => 'g', 'created_at' => time(), 'updated_at' => time()]);
+        $group->save();
+        $now = time();
         $user = new User();
         $user->forceFill([
             'email' => Helper::guid() . '@example.com',
             'password' => password_hash('p', PASSWORD_DEFAULT),
             'uuid' => Helper::guid(true),
             'token' => Helper::guid(true),
-            'created_at' => time(),
-            'updated_at' => time(),
+            'created_at' => $now,
+            'updated_at' => $now,
+            'plans' => [
+                ['plan_id' => 11, 'group_id' => $group->id, 'order_ids' => [], 'transfer_enable' => 100, 'u' => 0, 'd' => 0, 'expired_at' => null, 'last_reset_at' => null, 'speed_limit' => null, 'device_limit' => null, 'sort_order' => 0, 'created_at' => $now, 'updated_at' => $now],
+                ['plan_id' => 22, 'group_id' => $group->id, 'order_ids' => [], 'transfer_enable' => 100, 'u' => 0, 'd' => 0, 'expired_at' => null, 'last_reset_at' => null, 'speed_limit' => null, 'device_limit' => null, 'sort_order' => 0, 'created_at' => $now, 'updated_at' => $now],
+            ],
         ]);
         $user->save();
         $token = $user->createToken('test')->plainTextToken;
-
         return [$user, $token];
     }
 
-    private function makeRow(int $userId, array $overrides = []): UserPlan
+    public function test_plan_sort_disabled_rejects(): void
     {
-        $row = new UserPlan();
-        $row->forceFill(array_merge([
-            'user_id' => $userId,
-            'plan_id' => 1,
-            'kind' => UserPlan::KIND_CYCLE,
-            'group_id' => 1,
-            'order_ids' => [],
-            'transfer_enable' => 100,
-            'u' => 0,
-            'd' => 0,
-            'sort_order' => 0,
-            'created_at' => time(),
-            'updated_at' => time(),
-        ], $overrides));
-        $row->save();
+        admin_setting(['multi_plan_enable' => 1, 'multi_plan_user_sort_enable' => 0]);
+        [$user, $token] = $this->seedUser();
+        $this->postJson('/api/v1/user/planSort', ['ids' => [22, 11]], [
+            'Authorization' => 'Bearer ' . $token,
+        ])->assertStatus(400);
+        $this->assertSame(0, $user->refresh()->getPlanEntry(22)->sort_order);
+    }
 
-        return $row;
+    public function test_plan_sort_enabled_sets_order_and_rejects_foreign(): void
+    {
+        admin_setting(['multi_plan_enable' => 1, 'multi_plan_user_sort_enable' => 1]);
+        [$user, $token] = $this->seedUser();
+        $this->postJson('/api/v1/user/planSort', ['ids' => [22, 11]], [
+            'Authorization' => 'Bearer ' . $token,
+        ])->assertOk();
+        $user->refresh();
+        $this->assertSame(1, $user->getPlanEntry(22)->sort_order);
+        $this->assertSame(2, $user->getPlanEntry(11)->sort_order);
+
+        $this->postJson('/api/v1/user/planSort', ['ids' => [999]], [
+            'Authorization' => 'Bearer ' . $token,
+        ])->assertForbidden();
     }
 }

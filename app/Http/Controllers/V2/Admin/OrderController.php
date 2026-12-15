@@ -408,12 +408,8 @@ class OrderController extends Controller
                     if ($periodKey === Plan::PERIOD_ONETIME) {
                         $order->type = Order::TYPE_NEW_PURCHASE;
                     } else {
-                        $hasCycleRow = UserPlan::query()
-                            ->where('user_id', $lockedUser->id)
-                            ->where('plan_id', $order->plan_id)
-                            ->where('kind', UserPlan::KIND_CYCLE)
-                            ->exists();
-                        $order->type = $hasCycleRow ? Order::TYPE_RENEWAL : Order::TYPE_NEW_PURCHASE;
+                        $hasPlan = $lockedUser->getPlanEntry((int) $order->plan_id) !== null;
+                        $order->type = $hasPlan ? Order::TYPE_RENEWAL : Order::TYPE_NEW_PURCHASE;
                     }
                 }
 

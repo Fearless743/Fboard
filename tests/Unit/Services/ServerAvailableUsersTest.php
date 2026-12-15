@@ -4,7 +4,6 @@ namespace Tests\Unit\Services;
 
 use App\Models\Server;
 use App\Models\User;
-use App\Models\UserPlan;
 use App\Services\ServerService;
 use App\Utils\Helper;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -173,32 +172,18 @@ class ServerAvailableUsersTest extends TestCase
             'password' => password_hash('password', PASSWORD_DEFAULT),
             'uuid' => $uuid,
             'token' => Helper::guid(true),
-            'group_id' => $groupId,
-            'transfer_enable' => 1024 * 1024 * 1024,
-            'u' => 0,
-            'd' => 0,
             'banned' => 0,
-            'expired_at' => null,
             'created_at' => time(),
             'updated_at' => time(),
+            'plans' => [[
+                'plan_id' => 0, 'group_id' => $groupId, 'order_ids' => [],
+                'transfer_enable' => 1024 * 1024 * 1024, 'u' => 0, 'd' => 0,
+                'expired_at' => null, 'last_reset_at' => null,
+                'speed_limit' => null, 'device_limit' => null, 'sort_order' => 0,
+                'created_at' => time(), 'updated_at' => time(),
+            ]],
         ]);
         $user->save();
-
-        // 实例表是唯一数据源：按主表快照补一行，保证节点下发能命中。
-        $row = new UserPlan();
-        $row->forceFill([
-            'user_id' => $user->id,
-            'plan_id' => 0,
-            'kind' => UserPlan::KIND_CYCLE,
-            'group_id' => $groupId,
-            'order_ids' => [],
-            'transfer_enable' => 1024 * 1024 * 1024,
-            'u' => 0,
-            'd' => 0,
-            'expired_at' => null,
-            'sort_order' => 0,
-        ]);
-        $row->save();
 
         return $user;
     }

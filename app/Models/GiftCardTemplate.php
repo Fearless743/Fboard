@@ -123,8 +123,7 @@ class GiftCardTemplate extends Model
                 if (isset($rewards['transfer_enable']) || isset($rewards['expire_days']) || isset($rewards['reset_package'])) {
                     // 持有实例行即视为有订阅（主表 plan_id 是聚合投影）；
                     // 套餐卡自带目标行（没有则建），无需既有订阅。
-                    $hasPlan = $user->plan_id
-                        || $user->hasAnyUserPlan()
+                    $hasPlan = $user->hasAnyUserPlan()
                         || (isset($rewards['plan_id']) && Plan::find($rewards['plan_id']));
                     if (!$hasPlan) {
                         return false;
@@ -158,14 +157,8 @@ class GiftCardTemplate extends Model
 
         // 检查允许的套餐
         if (isset($conditions['allowed_plans'])) {
-            $heldPlanIds = $user->plan_id ? [(int) $user->plan_id] : [];
-            $heldPlanIds = array_merge(
-                $heldPlanIds,
-                UserPlan::query()->where('user_id', $user->id)
-                    ->distinct()->pluck('plan_id')
-                    ->map(fn ($id) => (int) $id)->all()
-            );
-            $heldPlanIds = array_values(array_unique($heldPlanIds));
+            $heldPlanIds = array_map(fn ($e) => (int) $e->plan_id, $user->getPlanEntries());
+            $heldPlanIds = array_values(array_unique(array_filter($heldPlanIds)));
             if (empty(array_intersect($heldPlanIds, array_map('intval', (array) $conditions['allowed_plans'])))) {
                 return false;
             }

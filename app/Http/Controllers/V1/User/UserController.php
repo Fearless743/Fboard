@@ -116,9 +116,9 @@ class UserController extends Controller
         $data['avatar_url'] = 'https://cdn.v2ex.com/gravatar/' . md5($user->email) . '?s=64&d=identicon';
         $model = User::find($request->user()->id);
         if ($model) {
-            $model->loadMissing('userPlans');
             $data = array_merge($data, $model->getComputedPlanFields());
             $data['plan_list'] = $model->getPlanList();
+            $data['plan_sort_enable'] = UserPlan::isUserSortEnabled();
         }
         $data = HookManager::filter('user.info.response', $data, $request);
         return $this->success($data);
@@ -150,10 +150,10 @@ class UserController extends Controller
         $data = $user->toArray();
         $model = User::find($request->user()->id);
         if ($model) {
-            $model->loadMissing('userPlans');
             $computed = $model->getComputedPlanFields();
             $data = array_merge($data, $computed);
             $data['plan_list'] = $model->getPlanList();
+            $data['plan_sort_enable'] = UserPlan::isUserSortEnabled();
             // 主表已无 plan_id：plan 对象按单实例直出，多实例时置空由 plan_list 承载
             if (!empty($computed['plan_id'])) {
                 $data['plan'] = Plan::find($computed['plan_id']);
@@ -164,7 +164,7 @@ class UserController extends Controller
         }
         $data['subscribe_url'] = Helper::getSubscribeUrl($data['token']);
         $userService = new UserService();
-        $data['reset_day'] = $userService->getResetDay($user);
+        $data['reset_day'] = $userService->getResetDay($model ?? $user);
         $data = HookManager::filter('user.subscribe.response', $data);
         return $this->success($data);
     }
@@ -259,13 +259,16 @@ class UserController extends Controller
     }
 
     /**
-     * 多套餐消耗顺序：收全量有序实例 id 数组，按下标赋 sort_order=1..n。
-     * 未列出的行保持原值（默认 0 沉底）。续费/新购不碰顺序。
+     * 多套餐消耗顺序：收全量有序 plan_id 数组，按下标赋 sort_order=1..n。
+     * 未列出的保持原值。续费/新购不碰顺序。
      */
     public function planSort(Request $request)
     {
         if (!UserPlan::isEnabled()) {
             return $this->fail([400, __('多套餐功能未开启')]);
+        }
+        if (!UserPlan::isUserSortEnabled()) {
+            return $this->fail([400, __('管理员未开启用户手动排序')]);
         }
 
         $ids = $request->input('ids');
@@ -275,25 +278,28 @@ class UserController extends Controller
         $ids = array_values(array_unique(array_map('intval', $ids)));
 
         $user = $request->user();
-        if (!empty($ids)) {
-            // 逐个校验归属当前用户：出现他人实例 id 即 403。
-            $owned = UserPlan::where('user_id', $user->id)
-                ->whereIn('id', $ids)
-                ->pluck('id')
-                ->map(fn ($id) => (int) $id)
-                ->all();
-            sort($owned);
-            $sorted = $ids;
-            sort($sorted);
-            if ($owned !== $sorted) {
-                abort(403, '无权操作该套餐实例');
+        $owned = array_map(fn (UserPlan $e) => $e->plan_id, $user->getPlanEntries());
+        foreach ($ids as $planId) {
+            if (!in_array($planId, $owned, true)) {
+                abort(403, '无权操作该套餐');
             }
         }
 
-        DB::transaction(function () use ($ids) {
-            foreach ($ids as $index => $id) {
-                UserPlan::whereKey($id)->update(['sort_order' => $index + 1]);
+        DB::transaction(function () use ($user, $ids) {
+            $locked = User::query()->whereKey($user->id)->lockForUpdate()->first();
+            if (!$locked) {
+                return;
             }
+            $entries = $locked->getPlanEntries();
+            $map = array_flip($ids);
+            foreach ($entries as $entry) {
+                if (isset($map[$entry->plan_id])) {
+                    $entry->sort_order = $map[$entry->plan_id] + 1;
+                    $entry->updated_at = time();
+                }
+            }
+            $locked->putPlanEntries($entries);
+            $locked->save();
         });
 
         return $this->success(true);

@@ -327,11 +327,6 @@ class Plan extends Model
     /**
      * 该套餐下的实例（v2_user 已无 plan_id 列）。
      */
-    public function userPlans(): HasMany
-    {
-        return $this->hasMany(UserPlan::class, 'plan_id', 'id');
-    }
-
     public function group(): HasOne
     {
         return $this->hasOne(ServerGroup::class, 'id', 'group_id');

@@ -16,8 +16,21 @@ class GroupController extends Controller
     {
         $serverGroups = ServerGroup::query()
             ->orderByDesc('id')
-            ->withCount(['userPlans as users_count'])
             ->get();
+
+        $groupCounts = [];
+        User::query()->whereNotNull('plans')->orderBy('id')->chunkById(500, function ($users) use (&$groupCounts) {
+            foreach ($users as $user) {
+                $gids = [];
+                foreach ($user->getPlanEntries() as $entry) {
+                    $gids[$entry->group_id] = true;
+                }
+                foreach ($gids as $gid => $v) {
+                    $groupCounts[$gid] = ($groupCounts[$gid] ?? 0) + 1;
+                }
+            }
+        });
+        $serverGroups->each(fn ($group) => $group->setAttribute('users_count', (int) ($groupCounts[$group->id] ?? 0)));
 
         // 只在需要时手动加载server_count
         $serverGroups->each(function ($group) {
@@ -58,7 +71,21 @@ class GroupController extends Controller
         if (Plan::where('group_id', $groupId)->exists()) {
             return $this->fail([400, '该组已被订阅所使用，无法删除']);
         }
-        if (\App\Models\UserPlan::where('group_id', $groupId)->exists()) {
+        $usedByUser = false;
+        User::query()->whereNotNull('plans')->orderBy('id')->chunkById(500, function ($users) use (&$usedByUser, $groupId) {
+            if ($usedByUser) {
+                return;
+            }
+            foreach ($users as $user) {
+                foreach ($user->getPlanEntries() as $entry) {
+                    if ($entry->group_id === (int) $groupId) {
+                        $usedByUser = true;
+                        return;
+                    }
+                }
+            }
+        });
+        if ($usedByUser) {
             return $this->fail([400, '该组已被用户所使用，无法删除']);
         }
         return $this->success($serverGroup->delete());

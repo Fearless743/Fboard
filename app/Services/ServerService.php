@@ -160,42 +160,43 @@ class ServerService
             return collect();
         }
         $now = time();
-        $userTable = (new User())->getTable();
+        $driver = (new User())->getConnection()->getDriverName();
+        $placeholders = implode(',', array_fill(0, count($groupIds), '?'));
+        $query = User::query()->where('banned', 0)->whereNotNull('plans');
 
-        $candidateIds = User::query()->where('banned', 0)
-            ->whereExists(function ($query) use ($userTable, $groupIds, $now) {
-                $query->selectRaw('1')->from('v2_user_plan')
-                    ->whereColumn('v2_user_plan.user_id', "{$userTable}.id")
-                    ->whereIn('v2_user_plan.group_id', $groupIds)
-                    ->where(function ($w) use ($now) {
-                        $w->whereNull('expired_at')->orWhere('expired_at', '>', $now);
-                    });
-            })
-            ->pluck('id')
-            ->map(fn ($id) => (int) $id)
-            ->all();
-        if (empty($candidateIds)) {
-            return collect();
+        if ($driver === 'sqlite') {
+            $query->whereRaw(
+                "EXISTS (SELECT 1 FROM json_each(v2_user.plans) jp WHERE (json_extract(jp.value, '$.expired_at') IS NULL OR CAST(json_extract(jp.value, '$.expired_at') AS INTEGER) > ?) AND CAST(json_extract(jp.value, '$.group_id') AS INTEGER) IN ({$placeholders}))",
+                array_merge([$now], $groupIds)
+            );
+        } elseif ($driver === 'mysql' || $driver === 'mariadb') {
+            $query->whereRaw(
+                "EXISTS (SELECT 1 FROM JSON_TABLE(v2_user.plans, '$[*]' COLUMNS (expired_at BIGINT PATH '$.expired_at', group_id BIGINT PATH '$.group_id')) jt WHERE (jt.expired_at IS NULL OR jt.expired_at > ?) AND jt.group_id IN ({$placeholders}))",
+                array_merge([$now], $groupIds)
+            );
         }
 
-        $uuids = User::query()->whereIn('id', $candidateIds)->pluck('uuid', 'id');
-        $instanceQuery = UserPlan::query()->whereIn('user_id', $candidateIds);
-        UserPlan::applyActive($instanceQuery, $now);
-        $grouped = $instanceQuery->get()->groupBy('user_id');
-
+        $candidates = $query->get();
         $users = collect();
-        foreach ($candidateIds as $userId) {
-            $rows = $grouped->get($userId, collect());
-            if ($rows->isEmpty()) {
+        foreach ($candidates as $user) {
+            $entries = $user->getActivePlanEntries($now);
+            $inGroup = false;
+            foreach ($entries as $entry) {
+                if (in_array($entry->group_id, $groupIds, true)) {
+                    $inGroup = true;
+                    break;
+                }
+            }
+            if (!$inGroup) {
                 continue;
             }
-            $agg = User::summarizeInstances($rows, $now);
+            $agg = User::summarizeInstances($entries, $now);
             if (!$agg['is_active'] || $agg['remaining'] <= 0) {
                 continue;
             }
             $users->push((object) [
-                'id' => $userId,
-                'uuid' => $uuids->get($userId),
+                'id' => $user->id,
+                'uuid' => $user->uuid,
                 'speed_limit' => $agg['speed_limit'],
                 'device_limit' => $agg['device_limit'],
             ]);

@@ -6,7 +6,6 @@ use App\Models\Order;
 use App\Models\Plan;
 use App\Models\ServerGroup;
 use App\Models\User;
-use App\Models\UserPlan;
 use App\Services\OrderService;
 use App\Utils\Helper;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -56,11 +55,7 @@ class OrderOpenIdempotentTest extends TestCase
             'password' => password_hash('p', PASSWORD_DEFAULT),
             'uuid' => Helper::guid(true),
             'token' => Helper::guid(true),
-            'plan_id' => $plan->id,
-            'group_id' => $group->id,
-            'transfer_enable' => 100 * 1073741824,
             'balance' => 0,
-            'expired_at' => time() + 86400,
             'created_at' => time(),
             'updated_at' => time(),
         ]);
@@ -82,19 +77,15 @@ class OrderOpenIdempotentTest extends TestCase
 
         (new OrderService($order))->open();
         $this->assertSame(Order::STATUS_COMPLETED, (int) Order::find($order->id)->status);
-        $row = UserPlan::where('user_id', $user->id)->first();
+        $row = $user->refresh()->getPlanEntry($plan->id);
         $this->assertNotNull($row);
         $this->assertSame([$order->id], $row->order_ids);
 
         // Job 重试 / 并发第二路：订单已是 COMPLETED，open 必须幂等退出
         (new OrderService(Order::find($order->id)))->open();
 
-        $row->refresh();
-        $this->assertSame(
-            [$order->id],
-            $row->order_ids,
-            'COMPLETED 后再 open 不得重复追加 order_ids'
-        );
+        $row = $user->refresh()->getPlanEntry($plan->id);
+        $this->assertSame([$order->id], $row->order_ids);
         $this->assertSame(Order::STATUS_COMPLETED, (int) Order::find($order->id)->status);
     }
 
@@ -185,11 +176,7 @@ class OrderOpenIdempotentTest extends TestCase
             'password' => password_hash('p', PASSWORD_DEFAULT),
             'uuid' => Helper::guid(true),
             'token' => Helper::guid(true),
-            'plan_id' => $plan->id,
-            'group_id' => $group->id,
-            'transfer_enable' => 100 * 1073741824,
             'balance' => 0,
-            'expired_at' => time() + 86400,
             'created_at' => time(),
             'updated_at' => time(),
         ]);

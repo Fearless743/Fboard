@@ -78,13 +78,13 @@ class User extends Authenticatable
         'remind_traffic' => 'boolean',
         'commission_auto_check' => 'boolean',
         'commission_rate' => 'float',
-        // next_reset_at 已无主表列（accessor 实时取实例聚合），不再 cast。
+        'plans' => 'array',
         'last_reset_at' => 'timestamp',
     ];
     protected $hidden = ['password'];
 
     /**
-     * v2_user 已删除的套餐列（套餐数据唯一权威源 = v2_user_plan）。
+     * v2_user 已删除的套餐列（套餐数据唯一权威源 = plans JSON）。
      * 对这些属性的写入一律忽略，避免误写不存在的列；读取走上方 accessor 聚合。
      */
     private const DROPPED_PLAN_COLUMNS = [
@@ -103,7 +103,7 @@ class User extends Authenticatable
 
     /**
      * 注册/批量生成时暂存的套餐意图（普通 PHP 属性，不持久化）。
-     * save 后由 UserService::seedInitialPlanRow() 落到 v2_user_plan。
+     * save 后由 UserService::seedInitialPlanRow() 落到 plans。
      */
     public ?array $draftInitialPlan = null;
 
@@ -145,10 +145,7 @@ class User extends Authenticatable
         return $this->belongsTo(ServerGroup::class, 'group_id', 'id');
     }
 
-    // ===== 读兼容层（v2_user 套餐列已删）=====
-    // 主表 9 套餐列的值一律实时取自实例聚合，语义 = getPlanAggregate()。
-    // 列表/批量场景应先预加载 userPlans（或 withPlanAggregate），避免逐行查库。
-    // 禁止对这些属性赋值（列不存在）；写套餐一律走 v2_user_plan。
+    // ===== 套餐读写兼容层（v2_user 旧 9 列已删，数据唯一来源 = plans）=====
 
     protected function planId(): Attribute
     {
@@ -196,201 +193,181 @@ class User extends Authenticatable
     }
 
     /**
-     * 名下全部套餐实例（多套餐）。
-     * 注意：必须返回 HasMany（禁返回 Collection），调用方需要时再 ->get()。
-     *
-     * @return HasMany<UserPlan, $this>
+     * 全部套餐记录（值对象数组）。
+     * @return array<int, UserPlan>
      */
-    public function userPlans(): HasMany
+    public function getPlanEntries(): array
     {
-        return $this->hasMany(UserPlan::class, 'user_id', 'id');
+        $raw = $this->attributes['plans'] ?? null;
+        if (is_string($raw)) {
+            $decoded = json_decode($raw, true);
+            $raw = is_array($decoded) ? $decoded : [];
+        }
+        if (!is_array($raw)) {
+            return [];
+        }
+        $entries = [];
+        foreach ($raw as $item) {
+            if (is_array($item) && array_key_exists('plan_id', $item) && $item['plan_id'] !== null) {
+                $entries[] = UserPlan::fromArray($item);
+            }
+        }
+        return $entries;
     }
 
     /**
-     * 名下有效套餐实例（expired_at 为 null 或 > now），保持链式。
-     *
-     * @return HasMany<UserPlan, $this>
+     * 写入全部套餐记录（不自动 save）。
+     * @param array<int, UserPlan|array> $entries
      */
-    public function activeUserPlans(?int $now = null): HasMany
+    public function putPlanEntries(array $entries): void
     {
-        $relation = $this->userPlans();
-        UserPlan::applyActive($relation->getQuery(), $now);
-
-        return $relation;
+        $normalized = [];
+        foreach ($entries as $entry) {
+            $item = $entry instanceof UserPlan ? $entry : UserPlan::fromArray($entry);
+            if ($item->plan_id >= 0) {
+                $normalized[] = $item->toArray();
+            }
+        }
+        $this->attributes['plans'] = json_encode($normalized, JSON_UNESCAPED_UNICODE);
     }
 
     /**
-     * 列表/CSV 复用入口：一次查询带出实例聚合列（withSum/withMax/withCount）。
-     * 分组并集 group_ids 不在此列（GROUP_CONCAT 方言不兼容），列表页另用
-     * with('userPlans') 或批量 pluck，一律经 normalizePlanAggregate() 归一。
+     * 按 plan_id 查找（返回引用方便修改后 putPlanEntries）。
      */
-    public function scopeWithPlanAggregate(Builder $query, ?int $now = null): Builder
+    public function findPlanIndex(int $planId): ?int
+    {
+        foreach ($this->getPlanEntries() as $i => $entry) {
+            if ($entry->plan_id === $planId) {
+                return $i;
+            }
+        }
+        return null;
+    }
+
+    public function getPlanEntry(int $planId): ?UserPlan
+    {
+        $idx = $this->findPlanIndex($planId);
+        return $idx === null ? null : $this->getPlanEntries()[$idx];
+    }
+
+    /** @return array<int, UserPlan> */
+    public function getActivePlanEntries(?int $now = null): array
     {
         $now ??= time();
-        $active = fn (Builder $q): Builder => UserPlan::applyActive($q, $now);
+        return array_values(array_filter(
+            $this->getPlanEntries(),
+            fn (UserPlan $p) => $p->isActive($now)
+        ));
+    }
 
-        return $query
-            ->withSum(['userPlans as plans_quota' => $active], 'transfer_enable')
-            ->withSum(['userPlans as plans_u' => $active], 'u')
-            ->withSum(['userPlans as plans_d' => $active], 'd')
-            ->withMax(['userPlans as plans_expired_max' => $active], 'expired_at')
-            ->withMax(['userPlans as plans_speed_max' => $active], 'speed_limit')
-            ->withMax(['userPlans as plans_device_max' => $active], 'device_limit')
-            ->withMin(['userPlans as plans_next_min' => $active], 'next_reset_at')
-            ->withCount(['userPlans as plans_active_count' => $active])
-            ->withCount(['userPlans as plans_permanent_count' => fn (Builder $q): Builder => UserPlan::applyActive($q, $now)->whereNull('expired_at')]);
+    public function hasActiveUserPlan(?int $now = null): bool
+    {
+        return !empty($this->getActivePlanEntries($now));
+    }
+
+    public function hasAnyUserPlan(): bool
+    {
+        return !empty($this->getPlanEntries());
     }
 
     /**
-     * SQL 内判定复用入口：持有任一有效实例的用户。
+     * SQL 粗筛：持有有效套餐的用户（用于统计等聚合查询）。
      */
     public function scopeWherePlanActive(Builder $query, ?int $now = null): Builder
     {
         $now ??= time();
         $table = $query->getModel()->getTable();
-
-        return $query->whereExists(fn ($q) => $q->selectRaw('1')
-            ->from('v2_user_plan')
-            ->whereColumn('v2_user_plan.user_id', "{$table}.id")
-            ->where(fn ($w) => $w->whereNull('expired_at')->orWhere('expired_at', '>', $now)));
-    }
-
-    /**
-     * SQL 内判定复用入口：有效实例已耗尽的用户（SUM(u+d) >= SUM(transfer_enable)）。
-     * 注意正向写法：耗尽 = 用量之和达到配额之和，禁写反。
-     */
-    public function scopeWherePlanExhausted(Builder $query, ?int $now = null): Builder
-    {
-        $now ??= time();
-        $table = $query->getModel()->getTable();
-        $valid = '(expired_at IS NULL OR expired_at > ?)';
-        $sum = fn (string $expr) => "(SELECT COALESCE(SUM({$expr}), 0) FROM v2_user_plan"
-            . " WHERE v2_user_plan.user_id = {$table}.id AND {$valid})";
-
-        // 无实例用户两边都是 0（0>=0 为真），必须先守卫“持有有效实例”。
-        return $query->wherePlanActive($now)
-            ->whereRaw("{$sum('u + d')} >= {$sum('transfer_enable')}", [$now, $now]);
-    }
-
-    /**
-     * SQL 内判定复用入口：持有有效实例且聚合剩余 > 0 的用户。
-     */
-    public function scopeWherePlanAvailable(Builder $query, ?int $now = null): Builder
-    {
-        $now ??= time();
-        $table = $query->getModel()->getTable();
-        $valid = '(expired_at IS NULL OR expired_at > ?)';
-        $sum = fn (string $expr) => "(SELECT COALESCE(SUM({$expr}), 0) FROM v2_user_plan"
-            . " WHERE v2_user_plan.user_id = {$table}.id AND {$valid})";
-
-        return $query->wherePlanActive($now)
-            ->whereRaw("{$sum('u + d')} < {$sum('transfer_enable')}", [$now, $now]);
-    }
-
-    public function hasActiveUserPlan(?int $now = null): bool
-    {
-        return $this->activeUserPlans($now)->exists();
+        $driver = $query->getConnection()->getDriverName();
+        if ($driver === 'sqlite') {
+            return $query->whereRaw(
+                "EXISTS (SELECT 1 FROM json_each({$table}.plans) jp WHERE json_extract(jp.value, '$.expired_at') IS NULL OR CAST(json_extract(jp.value, '$.expired_at') AS INTEGER) > ?)",
+                [$now]
+            );
+        }
+        if ($driver === 'mysql' || $driver === 'mariadb') {
+            return $query->whereRaw(
+                "EXISTS (SELECT 1 FROM JSON_TABLE({$table}.plans, '$[*]' COLUMNS (expired_at BIGINT PATH '$.expired_at')) jt WHERE jt.expired_at IS NULL OR jt.expired_at > ?)",
+                [$now]
+            );
+        }
+        return $query->whereNotNull('plans');
     }
 
     /**
      * 单用户聚合复用入口（内存求和）。
-     * 聚合语义（实时计算）：有效实例=未到期；配额/用量=有效实例之和；
-     * 到期=任一永久则 null 否则最晚；限速/设备=有效值 max；分组=有效实例 group_id 去重并集。
-     *
-     * @return array{is_active:bool,quota:int,used:int,used_u:int,used_d:int,remaining:int,expired_at:?int,speed_limit:?int,device_limit:?int,group_ids:int[],plan_id:?int,group_id:?int,next_reset_at:?int,active_count:int}
+     * 聚合语义：有效套餐=未到期；配额/用量=有效套餐之和；
+     * 到期=任一永久则 null 否则最晚；限速/设备=有效值 max；分组=去重并集。
      */
     public function getPlanAggregate(?int $now = null): array
     {
         $now ??= time();
+        $entries = $this->getActivePlanEntries($now);
 
-        if ($this->userPlansLoaded()) {
-            /** @var \Illuminate\Support\Collection<int, UserPlan> $plans */
-            $plans = $this->getRelation('userPlans');
+        return self::summarizeInstances($entries, $now);
+    }
 
-            return self::summarizeInstances($plans, $now);
+    public static function summarizeInstances(array $entries, int $now): array
+    {
+        $plans = array_values(array_filter($entries, fn (UserPlan $p) => $p->isActive($now)));
+        $groupIds = array_values(array_unique(array_map(fn (UserPlan $p) => (int) $p->group_id, $plans)));
+        sort($groupIds);
+        $planIds = array_values(array_unique(array_map(fn (UserPlan $p) => (int) $p->plan_id, $plans)));
+        $maxExpired = null;
+        $hasPermanent = false;
+        $maxSpeed = null;
+        $maxDevice = null;
+        $minNext = null;
+        foreach ($plans as $p) {
+            if ($p->expired_at === null) {
+                $hasPermanent = true;
+            } elseif ($maxExpired === null || $p->expired_at > $maxExpired) {
+                $maxExpired = $p->expired_at;
+            }
+            if ($p->speed_limit !== null && ($maxSpeed === null || $p->speed_limit > $maxSpeed)) {
+                $maxSpeed = $p->speed_limit;
+            }
+            if ($p->device_limit !== null && ($maxDevice === null || $p->device_limit > $maxDevice)) {
+                $maxDevice = $p->device_limit;
+            }
+            $next = self::nextResetTimestampForEntry($p, $now);
+            if ($next !== null && ($minNext === null || $next < $minNext)) {
+                $minNext = $next;
+            }
         }
 
-        if ($this->hasEagerPlanAggregate()) {
-            return self::normalizePlanAggregate(
-                (int) $this->getAttribute('plans_quota'),
-                (int) $this->getAttribute('plans_u'),
-                (int) $this->getAttribute('plans_d'),
-                (int) $this->getAttribute('plans_active_count'),
-                (int) $this->getAttribute('plans_permanent_count') > 0,
-                $this->getAttribute('plans_expired_max') !== null ? (int) $this->getAttribute('plans_expired_max') : null,
-                $this->getAttribute('plans_speed_max') !== null ? (int) $this->getAttribute('plans_speed_max') : null,
-                $this->getAttribute('plans_device_max') !== null ? (int) $this->getAttribute('plans_device_max') : null,
-                $this->activeUserPlans($now)->pluck('group_id')->map(fn ($v) => (int) $v)->unique()->sort()->values()->all(),
-                $this->activeUserPlans($now)->pluck('plan_id')->map(fn ($v) => (int) $v)->unique()->values()->all(),
-                $this->getAttribute('plans_next_min') !== null ? (int) $this->getAttribute('plans_next_min') : null
-            );
-        }
-
-        /** @var \Illuminate\Database\Eloquent\Collection<int, UserPlan> $instances */
-        $instances = $this->activeUserPlans($now)->get();
-
         return self::normalizePlanAggregate(
-            (int) $instances->sum('transfer_enable'),
-            (int) $instances->sum('u'),
-            (int) $instances->sum('d'),
-            $instances->count(),
-            $instances->contains(fn (UserPlan $p) => $p->expired_at === null),
-            $instances->max('expired_at') !== null ? (int) $instances->max('expired_at') : null,
-            $instances->max('speed_limit') !== null ? (int) $instances->max('speed_limit') : null,
-            $instances->max('device_limit') !== null ? (int) $instances->max('device_limit') : null,
-            $instances->pluck('group_id')->map(fn ($v) => (int) $v)->unique()->sort()->values()->all(),
-            $instances->pluck('plan_id')->map(fn ($v) => (int) $v)->unique()->values()->all(),
-            $instances->min(fn (UserPlan $p) => $p->next_reset_at !== null ? (int) $p->next_reset_at : null)
-        );
-    }
-
-    private function userPlansLoaded(): bool
-    {
-        return $this->relationLoaded('userPlans');
-    }
-
-    private function hasEagerPlanAggregate(): bool
-    {
-        return array_key_exists('plans_active_count', $this->attributes)
-            && array_key_exists('plans_quota', $this->attributes);
-    }
-
-    /**
-     * 实例集合 → 聚合数组（内存求和唯一实现）。
-     * getPlanAggregate 的 relation 预加载路径与节点下发共用：只看有效实例，
-     * 到期行调用方自行过滤或由 isActive 判断。
-     *
-     * @param \Illuminate\Support\Collection<int, UserPlan> $instances
-     * @return array{is_active:bool,quota:int,used:int,used_u:int,used_d:int,remaining:int,expired_at:?int,speed_limit:?int,device_limit:?int,group_ids:int[],plan_id:?int,group_id:?int,next_reset_at:?int,active_count:int}
-     */
-    public static function summarizeInstances($instances, int $now): array
-    {
-        $plans = $instances->filter(fn (UserPlan $p) => $p->isActive($now))->values();
-        $groupIds = $plans->map(fn (UserPlan $p) => (int) $p->group_id)->unique()->sort()->values()->all();
-        $planIds = $plans->map(fn (UserPlan $p) => (int) $p->plan_id)->unique()->values()->all();
-        $maxExpired = $plans->max(fn (UserPlan $p) => $p->expired_at !== null ? (int) $p->expired_at : null);
-        $maxSpeed = $plans->max(fn (UserPlan $p) => $p->speed_limit !== null ? (int) $p->speed_limit : null);
-        $maxDevice = $plans->max(fn (UserPlan $p) => $p->device_limit !== null ? (int) $p->device_limit : null);
-        $minNext = $plans->min(fn (UserPlan $p) => $p->next_reset_at !== null ? (int) $p->next_reset_at : null);
-
-        return self::normalizePlanAggregate(
-            (int) $plans->sum(fn (UserPlan $p) => (int) $p->transfer_enable),
-            (int) $plans->sum(fn (UserPlan $p) => (int) $p->u),
-            (int) $plans->sum(fn (UserPlan $p) => (int) $p->d),
-            $plans->count(),
-            $plans->contains(fn (UserPlan $p) => $p->expired_at === null),
-            $maxExpired !== null ? (int) $maxExpired : null,
-            $maxSpeed !== null ? (int) $maxSpeed : null,
-            $maxDevice !== null ? (int) $maxDevice : null,
+            (int) array_sum(array_map(fn (UserPlan $p) => $p->transfer_enable, $plans)),
+            (int) array_sum(array_map(fn (UserPlan $p) => $p->u, $plans)),
+            (int) array_sum(array_map(fn (UserPlan $p) => $p->d, $plans)),
+            count($plans),
+            $hasPermanent,
+            $maxExpired,
+            $maxSpeed,
+            $maxDevice,
             $groupIds,
             $planIds,
-            $minNext !== null ? (int) $minNext : null
+            $minNext
         );
     }
 
-    /**
-     * 三个复用入口的唯一归一出口：禁各写各的聚合 SQL/求和。
-     */
+    public static function nextResetTimestampForEntry(UserPlan $entry, ?int $afterTs = null): ?int
+    {
+        try {
+            $plan = Plan::find($entry->plan_id);
+            if (!$plan) {
+                return null;
+            }
+            $next = app(\App\Services\TrafficResetService::class)->calculateNextResetTimeForPlan(
+                $plan,
+                $entry->expired_at,
+                $afterTs ?? time()
+            );
+            return $next?->timestamp;
+        } catch (\Throwable) {
+            return null;
+        }
+    }
+
     public static function normalizePlanAggregate(
         int $quota,
         int $usedU,
@@ -419,7 +396,6 @@ class User extends Authenticatable
             'speed_limit' => $maxSpeedLimit,
             'device_limit' => $maxDeviceLimit,
             'group_ids' => $groupIds,
-            // 单 plan 单组时回填主表 plan_id/group_id，多值时 null（诚实未知）。
             'plan_id' => count($planIds) === 1 ? $planIds[0] : null,
             'group_id' => count($groupIds) === 1 ? $groupIds[0] : null,
             'next_reset_at' => $minNextResetAt,
@@ -470,206 +446,156 @@ class User extends Authenticatable
         return $this->hasMany(UserLoginLog::class, 'user_id', 'id');
     }
 
-    /**
-     * 检查用户是否处于活跃状态
-     */
     public function isActive(): bool
     {
-        if ($this->hasAnyUserPlan()) {
-            // 有任一有效实例即活跃（只看未到期，不看剩余额度）。
-            return !$this->banned && $this->hasActiveUserPlan();
+        if ($this->banned) {
+            return false;
         }
-        return !$this->banned &&
-               ($this->expired_at === null || $this->expired_at > time()) &&
-               $this->plan_id !== null;
+        if ($this->hasAnyUserPlan()) {
+            return $this->hasActiveUserPlan();
+        }
+        return false;
     }
 
-    /**
-     * 检查用户是否可用节点流量且充足
-     */
     public function isAvailable(): bool
     {
-        if ($this->hasAnyUserPlan()) {
-            // 活跃且聚合剩余>0。
-            if ($this->banned) {
-                return false;
-            }
-            $agg = $this->getPlanAggregate();
-            return $agg['is_active'] && $agg['remaining'] > 0;
+        if ($this->banned) {
+            return false;
         }
-        return $this->isActive() && $this->getRemainingTraffic() > 0;
+        $agg = $this->getPlanAggregate();
+        return $agg['is_active'] && $agg['remaining'] > 0;
     }
 
     /**
-     * 名下是否有实例行（迁移前无行的用户沿用主表语义，保证开开关窗口安全）。
-     */
-    public function hasAnyUserPlan(): bool
-    {
-        if ($this->relationLoaded('userPlans')) {
-            return $this->userPlans->isNotEmpty();
-        }
-
-        return $this->userPlans()->exists();
-    }
-
-    /**
-     * 多套餐 API 计算字段（legacy 字段名，值为实例聚合）。
-     * 无实例行时返回 []，调用方沿用主表（未迁移兼容）。
-     *
-     * @return array<string, int|null>
+     * 多套餐 API 计算字段（legacy 字段名，值为套餐聚合）。
      */
     public function getComputedPlanFields(?int $now = null): array
     {
         $now ??= time();
-        $rows = $this->relationLoaded('userPlans')
-            ? $this->userPlans
-            : UserPlan::query()->where('user_id', $this->id)->orderBy('id')->get();
-        $active = $rows->filter(fn (UserPlan $p) => $p->isActive($now))->values();
+        $entries = $this->getPlanEntries();
+        $active = array_values(array_filter($entries, fn (UserPlan $p) => $p->isActive($now)));
 
-        // 无有效实例时回退到最近一行（几乎都是已过期），保证 legacy 字段/管理端
-        // 不丢历史套餐信息；运行时不读这些字段（走 getPlanAggregate/scope）。
-        if ($active->isEmpty()) {
-            $latest = self::latestInstance($rows);
+        if (empty($active)) {
+            $latest = self::latestInstance($entries);
             if ($latest === null) {
                 return [];
             }
-
             return [
-                'transfer_enable' => (int) $latest->transfer_enable,
-                'u' => (int) $latest->u,
-                'd' => (int) $latest->d,
-                'expired_at' => $latest->expired_at !== null ? (int) $latest->expired_at : null,
-                'speed_limit' => $latest->speed_limit !== null ? (int) $latest->speed_limit : null,
-                'device_limit' => $latest->device_limit !== null ? (int) $latest->device_limit : null,
-                'plan_id' => (int) $latest->plan_id,
-                'group_id' => (int) $latest->group_id,
+                'transfer_enable' => $latest->transfer_enable,
+                'u' => $latest->u,
+                'd' => $latest->d,
+                'expired_at' => $latest->expired_at,
+                'speed_limit' => $latest->speed_limit,
+                'device_limit' => $latest->device_limit,
+                'plan_id' => $latest->plan_id,
+                'group_id' => $latest->group_id,
+                'next_reset_at' => null,
             ];
         }
 
         $agg = self::summarizeInstances($active, $now);
-        $planIds = $active->map(fn (UserPlan $p) => (int) $p->plan_id)->unique()->values();
-        $groupIds = $active->map(fn (UserPlan $p) => (int) $p->group_id)->unique()->values();
+        $planIds = array_values(array_unique(array_map(fn (UserPlan $p) => $p->plan_id, $active)));
+        $groupIds = array_values(array_unique(array_map(fn (UserPlan $p) => $p->group_id, $active)));
 
         return [
             'transfer_enable' => $agg['quota'],
-            'u' => (int) $active->sum(fn (UserPlan $p) => (int) $p->u),
-            'd' => (int) $active->sum(fn (UserPlan $p) => (int) $p->d),
+            'u' => $agg['used_u'],
+            'd' => $agg['used_d'],
             'expired_at' => $agg['expired_at'],
             'speed_limit' => $agg['speed_limit'],
             'device_limit' => $agg['device_limit'],
-            // 多行且 plan/分组不一致时置空（诚实未知），单套餐迁移用户不受影响。
-            'plan_id' => $planIds->count() === 1 ? $planIds->first() : null,
-            'group_id' => $groupIds->count() === 1 ? $groupIds->first() : null,
+            'plan_id' => count($planIds) === 1 ? $planIds[0] : null,
+            'group_id' => count($groupIds) === 1 ? $groupIds[0] : null,
+            'next_reset_at' => $agg['next_reset_at'],
         ];
     }
 
     /**
-     * 最近一行实例：到期时间最晚者优先（永久视为最晚），并列时取 id 最大。
-     * 无有效实例时的展示回退/编辑目标都用它。
-     *
-     * @param \Illuminate\Support\Collection<int, UserPlan> $rows
+     * 最近一条套餐：到期时间最晚者优先（永久视为最晚），并列取 created_at 更大者。
+     * @param array<int, UserPlan> $entries
      */
-    private static function latestInstance($rows): ?UserPlan
+    public static function latestInstance(array $entries): ?UserPlan
     {
         $latest = null;
-        foreach ($rows as $row) {
+        foreach ($entries as $entry) {
             if ($latest === null) {
-                $latest = $row;
+                $latest = $entry;
                 continue;
             }
-            $rowExpired = $row->expired_at ?? PHP_INT_MAX;
-            $latestExpired = $latest->expired_at ?? PHP_INT_MAX;
-            if ($rowExpired > $latestExpired
-                || ($rowExpired === $latestExpired && (int) $row->id > (int) $latest->id)) {
-                $latest = $row;
+            $e1 = $entry->expired_at ?? PHP_INT_MAX;
+            $e2 = $latest->expired_at ?? PHP_INT_MAX;
+            if ($e1 > $e2 || ($e1 === $e2 && ($entry->created_at > $latest->created_at
+                || ($entry->created_at === $latest->created_at && $entry->plan_id > $latest->plan_id)))) {
+                $latest = $entry;
             }
         }
-
         return $latest;
     }
 
     /**
-     * 管理端编辑目标行：有效实例优先（同 getComputedPlanFields 的展示口径），
-     * 无有效实例时回退到最近一行（含已过期），保证过期套餐可编辑续期。
-     *
-     * @param \Illuminate\Support\Collection<int, UserPlan> $rows
+     * 后台编辑目标记录：有效记录优先，否则回退到最近一条。
+     * @param array<int, UserPlan> $entries
      */
-    public static function latestCycleRowForEdit($rows, ?int $now = null): ?UserPlan
+    public static function latestCycleRowForEdit(array $entries, ?int $now = null): ?UserPlan
     {
         $now ??= time();
-        $active = $rows->filter(fn (UserPlan $p) => $p->isActive($now))->values();
-        if ($active->isNotEmpty()) {
-            return $active->sortByDesc('id')->first();
+        $active = array_values(array_filter($entries, fn (UserPlan $p) => $p->isActive($now)));
+        if (!empty($active)) {
+            usort($active, fn (UserPlan $a, UserPlan $b) => $b->created_at <=> $a->created_at ?: $b->plan_id <=> $a->plan_id);
+            return $active[0];
         }
-
-        return self::latestInstance($rows);
+        return self::latestInstance($entries);
     }
 
     /**
-     * plan_list：所有实例（含已过期，不再裁掉），耗尽行带 exhausted=true、
-     * 过期行带 is_active=false，前端据此置灰/标记；expired_at 直接 int。
-     * 仅展示用，运行时不读（走 getPlanAggregate/scope，只看有效实例）。
-     *
+     * plan_list：全部套餐明细（含已过期），耗尽/过期标记实时计算。
      * @return list<array<string, mixed>>
      */
     public function getPlanList(?int $now = null): array
     {
         $now ??= time();
-        if ($this->relationLoaded('userPlans')) {
-            $rows = $this->userPlans;
-        } else {
-            $rows = UserPlan::query()->with('plan:id,name')
-                ->where('user_id', $this->id)
-                ->orderBy('id')
-                ->get();
-        }
-
-        $planNames = $this->planNameMap($rows);
+        $entries = $this->getPlanEntries();
+        $planIds = array_map(fn (UserPlan $p) => $p->plan_id, $entries);
+        $planNames = Plan::query()->whereIn('id', $planIds)->pluck('name', 'id');
         $list = [];
-        foreach ($rows as $row) {
-            $used = (int) $row->u + (int) $row->d;
-            $quota = (int) $row->transfer_enable;
+        foreach ($entries as $entry) {
+            $used = $entry->u + $entry->d;
+            $quota = $entry->transfer_enable;
             $list[] = [
-                'id' => (int) $row->id,
-                'plan_id' => (int) $row->plan_id,
-                'kind' => $row->kind->value,
-                'name' => $planNames->get($row->plan_id, '已删除套餐'),
+                'plan_id' => $entry->plan_id,
+                'name' => $planNames->get($entry->plan_id, '已删除套餐'),
+                'group_id' => $entry->group_id,
                 'transfer_enable' => $quota,
-                'u' => (int) $row->u,
-                'd' => (int) $row->d,
+                'u' => $entry->u,
+                'd' => $entry->d,
                 'remaining' => max(0, $quota - $used),
-                'expired_at' => $row->expired_at !== null ? (int) $row->expired_at : null,
-                'speed_limit' => $row->speed_limit !== null ? (int) $row->speed_limit : null,
-                'device_limit' => $row->device_limit !== null ? (int) $row->device_limit : null,
-                'group_id' => (int) $row->group_id,
-                'sort_order' => (int) $row->sort_order,
+                'expired_at' => $entry->expired_at,
+                'last_reset_at' => $entry->last_reset_at,
+                'speed_limit' => $entry->speed_limit,
+                'device_limit' => $entry->device_limit,
+                'sort_order' => $entry->sort_order,
                 'exhausted' => $used >= $quota,
-                'is_active' => $row->isActive($now),
+                'is_active' => $entry->isActive($now),
             ];
         }
-
         return $list;
     }
 
     /**
-     * plan_id → 名称映射（1 次查询；已删套餐的行不出现在映射里，调用方回退）。
-     *
-     * @param \Illuminate\Support\Collection<int, UserPlan> $rows
-     * @return \Illuminate\Support\Collection<int|string, string>
-     */
-    private function planNameMap($rows): \Illuminate\Support\Collection
-    {
-        return Plan::query()->whereIn('id', $rows->pluck('plan_id')->all())->pluck('name', 'id');
-    }
-
-    /**
-     * 检查是否需要重置流量
+     * 检查是否需要重置流量（兼容旧调用，实际按套餐动态判断）。
      */
     public function shouldResetTraffic(): bool
     {
-        return $this->isActive() &&
-               $this->next_reset_at !== null &&
-               $this->next_reset_at <= time();
+        if (!$this->isActive()) {
+            return false;
+        }
+        $now = time();
+        foreach ($this->getActivePlanEntries($now) as $entry) {
+            if (app(\App\Services\TrafficResetService::class)->shouldResetInstance($entry, $now)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

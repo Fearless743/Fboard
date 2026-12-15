@@ -42,9 +42,8 @@ class ClearUser extends Command
         // 主表已无套餐列：无任何实例行 = 无套餐。
         $builder = User::query()
             ->whereNull('last_login_at')
-            ->whereNotExists(function ($q) {
-                $q->selectRaw('1')->from('v2_user_plan')
-                    ->whereColumn('v2_user_plan.user_id', 'v2_user.id');
+            ->where(function ($q) {
+                $q->whereNull('plans')->orWhere('plans', '[]')->orWhere('plans', '');
             });
         $count = $builder->count();
         if ($builder->delete()) {

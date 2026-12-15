@@ -31,6 +31,43 @@ class UserController extends Controller
 {
     use QueryOperators;
 
+    private function planTotalUsedSql(): string
+    {
+        $driver = (new User())->getConnection()->getDriverName();
+        if ($driver === 'sqlite') {
+            return "(SELECT COALESCE(SUM(CAST(json_extract(jp.value, '$.u') AS INTEGER) + CAST(json_extract(jp.value, '$.d') AS INTEGER)), 0) FROM json_each(v2_user.plans) jp)";
+        }
+        if ($driver === 'mysql' || $driver === 'mariadb') {
+            return "(SELECT COALESCE(SUM(jt.u + jt.d), 0) FROM JSON_TABLE(v2_user.plans, '$[*]' COLUMNS (u BIGINT PATH '$.u', d BIGINT PATH '$.d')) jt)";
+        }
+        return "(SELECT 0)";
+    }
+
+    private function applyPlanColumnWhere(Builder|QueryBuilder $query, string $field, mixed $value): bool
+    {
+        $driver = $query->getConnection()->getDriverName();
+        if (!in_array($field, ['plan_id', 'group_id'], true)) {
+            return false;
+        }
+        $jsonKey = $field === 'plan_id' ? '$.plan_id' : '$.group_id';
+        if ($driver === 'sqlite') {
+            $query->whereRaw(
+                "EXISTS (SELECT 1 FROM json_each(v2_user.plans) jp WHERE CAST(json_extract(jp.value, '{$jsonKey}') AS INTEGER) = ?)",
+                [(int) $value]
+            );
+            return true;
+        }
+        if ($driver === 'mysql' || $driver === 'mariadb') {
+            $col = $field === 'plan_id' ? 'plan_id' : 'group_id';
+            $query->whereRaw(
+                "EXISTS (SELECT 1 FROM JSON_TABLE(v2_user.plans, '$[*]' COLUMNS ({$col} BIGINT PATH '{$jsonKey}')) jt WHERE jt.{$col} = ?)",
+                [(int) $value]
+            );
+            return true;
+        }
+        return false;
+    }
+
     public function resetSecret(Request $request)
     {
         $user = User::find($request->input('id'));
@@ -115,12 +152,28 @@ class UserController extends Controller
 
         // 处理数组值的 'in' 操作
         if (is_array($value)) {
-            $query->whereIn($field === 'group_ids' ? 'group_id' : $field, $value);
+            if ($field === 'plan_id' || $field === 'group_id') {
+                $query->where(function ($q) use ($field, $value) {
+                    foreach ((array) $value as $v) {
+                        $this->applyPlanColumnWhere($q, $field, $v);
+                    }
+                });
+                return;
+            }
+            $query->whereIn($field, $value);
             return;
         }
 
         // 处理基于运算符的过滤
         if (!is_string($value) || !str_contains($value, ':')) {
+            if (in_array($field, ['plan_id', 'group_id'], true) && is_numeric($value)) {
+                $this->applyPlanColumnWhere($query, $field, (int) $value);
+                return;
+            }
+            if ($field === 'total_used') {
+                $query->whereRaw($this->planTotalUsedSql() . ' like ?', ["%{$value}%"]);
+                return;
+            }
             $query->where($field, 'like', "%{$value}%");
             return;
         }
@@ -134,9 +187,14 @@ class UserController extends Controller
                 : (int) $filterValue;
         }
 
-        // 处理计算字段（主表已无 u/d 列：用量聚合自 v2_user_plan）
+        if (in_array($field, ['plan_id', 'group_id'], true) && is_numeric($filterValue)) {
+            $this->applyPlanColumnWhere($query, $field, (int) $filterValue);
+            return;
+        }
+
+        // 处理计算字段（用量聚合自 v2_user.plans）
         $queryField = match ($field) {
-            'total_used' => DB::raw('(SELECT COALESCE(SUM(u + d), 0) FROM v2_user_plan WHERE v2_user_plan.user_id = v2_user.id)'),
+            'total_used' => DB::raw($this->planTotalUsedSql()),
             default => $field
         };
 
@@ -158,7 +216,7 @@ class UserController extends Controller
             $direction = !empty($sort['desc']) ? 'DESC' : 'ASC';
             // 计算字段需用表达式排序（selectRaw 别名在部分驱动/分页下不可靠）
             $orderField = match ($field) {
-                'total_used' => DB::raw('(SELECT COALESCE(SUM(u + d), 0) FROM v2_user_plan WHERE v2_user_plan.user_id = v2_user.id)'),
+                'total_used' => DB::raw($this->planTotalUsedSql()),
                 default => $field,
             };
             $builder->orderBy($orderField, $direction);
@@ -206,12 +264,9 @@ class UserController extends Controller
         $pageSize = $request->input('pageSize', 10);
 
         $userModel = User::query()
-            ->with(['plan:id,name', 'invite_user:id,email', 'group:id,name'])
+            ->with(['invite_user:id,email'])
             ->select((new User())->getTable() . '.*')
-            ->selectRaw('(SELECT COALESCE(SUM(u + d), 0) FROM v2_user_plan WHERE v2_user_plan.user_id = v2_user.id) as total_used');
-
-        // 聚合列一次查完 + 实例明细预加载（transform 里拼 plan_list，禁 N+1）
-        $userModel->withPlanAggregate()->with('userPlans');
+            ->selectRaw($this->planTotalUsedSql() . ' as total_used');
 
         $userModel = HookManager::filter('admin.user.fetch.query', $userModel, $request);
 
@@ -249,7 +304,7 @@ class UserController extends Controller
             $user = array_merge($user, $computed);
         }
         $user['plan_list'] = $model->getPlanList();
-        unset($user['userPlans'], $user['user_plans']);
+        unset($user['plans'], $user['userPlans'], $user['user_plans']);
         return HookManager::filter('admin.user.transform', $user, $model);
     }
 
@@ -261,9 +316,8 @@ class UserController extends Controller
             'id.required' => '用户ID不能为空'
         ]);
         $user = User::find($request->input('id'))->load('invite_user');
-        $user->loadMissing('userPlans');
         $detail = $user->toArray();
-        unset($detail['user_plans'], $detail['userPlans']);
+        unset($detail['plans'], $detail['user_plans'], $detail['userPlans']);
         $detail = array_merge($detail, $user->getComputedPlanFields());
         $detail['plan_list'] = $user->getPlanList();
         $detail = HookManager::filter('admin.user.detail', $detail, $request);
@@ -359,8 +413,6 @@ class UserController extends Controller
                 if (!$locked) {
                     throw new \RuntimeException('用户不存在');
                 }
-                UserPlan::query()->where('user_id', $user->id)->lockForUpdate()->get();
-
                 $base = $params;
                 unset(
                     $base['plans'],
@@ -383,7 +435,7 @@ class UserController extends Controller
 
                 $this->syncUserPlans($locked, $request, $params);
 
-                // 单套餐模式的 legacy 单字段编辑：映射到该用户唯一 cycle 行。
+                // 单套餐模式的 legacy 单字段编辑：映射到该用户套餐记录。
                 if (!UserPlan::isEnabled() && !$request->exists('plans') && empty($params['clear_plans'])) {
                     $this->applyLegacyPlanFields($locked, $params);
                 }
@@ -413,7 +465,6 @@ class UserController extends Controller
      * - 非空 plans = 全量期望集合：更新列出的行、新增无 id 的行、删除未列出的旧行；
      * - 可编辑：plan_id/expired_at/限速/设备数/总配额/已用上行/已用下行
      *   （transfer_enable/u/d 缺席=不碰）；sort_order 只读；
-     *   保存后按新值重算耗尽（u+d>=quota 打 exhausted_at，否则清除）；
      * - 新增行配额默认取 plan 快照，可用 transfer_enable 覆盖。
      */
     private function syncUserPlans(User $user, Request $request, array $params): void
@@ -424,7 +475,8 @@ class UserController extends Controller
             if ($request->exists('plans') && !empty($params['plans'])) {
                 throw new \RuntimeException('清空与 plans 不能同时提交');
             }
-            UserPlan::query()->where('user_id', $user->id)->delete();
+            $user->putPlanEntries([]);
+            $user->save();
             return;
         }
 
@@ -435,13 +487,14 @@ class UserController extends Controller
         if (!is_array($plans) || empty($plans)) {
             return;
         }
-
         if (!UserPlan::isEnabled() && count($plans) > 1) {
             throw new \RuntimeException('单套餐模式下每用户至多一个套餐');
         }
 
-        // 先校验全部 plan_id，再动任何行。
         $planIds = collect($plans)->pluck('plan_id')->map(fn ($id) => (int) $id)->unique()->all();
+        if (count($planIds) !== count($plans)) {
+            throw new \RuntimeException('套餐重复');
+        }
         $existingPlans = Plan::query()->whereIn('id', $planIds)->get()->keyBy('id');
         foreach ($planIds as $planId) {
             if (!$existingPlans->has($planId)) {
@@ -449,68 +502,51 @@ class UserController extends Controller
             }
         }
 
-        $existing = UserPlan::query()->where('user_id', $user->id)->get()->keyBy('id');
-        $keepIds = [];
-        $now = time();
-        foreach ($plans as $item) {
-            $rowId = isset($item['id']) ? (int) $item['id'] : 0;
-            $plan = $existingPlans->get((int) $item['plan_id']);
-            if ($rowId > 0) {
-                $row = $existing->get($rowId);
-                if (!$row) {
-                    throw new \RuntimeException("套餐实例不存在或不属于该用户: {$rowId}");
-                }
-                $row->forceFill([
-                    'plan_id' => $plan->id,
-                    'group_id' => $plan->group_id,
-                    'expired_at' => $item['expired_at'] ?? null,
-                    'speed_limit' => $item['speed_limit'] ?? null,
-                    'device_limit' => $item['device_limit'] ?? null,
-                ]);
-                if (array_key_exists('transfer_enable', $item) && $item['transfer_enable'] !== null) {
-                    $row->transfer_enable = (int) $item['transfer_enable'];
-                }
-                if (array_key_exists('u', $item) && $item['u'] !== null) {
-                    $row->u = (int) $item['u'];
-                }
-                if (array_key_exists('d', $item) && $item['d'] !== null) {
-                    $row->d = (int) $item['d'];
-                }
-                // 管理端覆盖写入后按新值重算耗尽：u+d>=quota 打点，否则清除。
-                $used = (int) $row->u + (int) $row->d;
-                $row->exhausted_at = $used >= (int) $row->transfer_enable ? $now : null;
-                $row->save();
-                $keepIds[] = $row->id;
-            } else {
-                $row = new UserPlan();
-                $row->forceFill([
-                    'user_id' => $user->id,
-                    'plan_id' => $plan->id,
-                    'kind' => UserPlan::KIND_CYCLE,
-                    'group_id' => $plan->group_id,
-                    'order_ids' => [],
-                    'transfer_enable' => isset($item['transfer_enable'])
-                        ? (int) $item['transfer_enable']
-                        : (int) $plan->transfer_enable * 1073741824,
-                    'u' => 0,
-                    'd' => 0,
-                    'expired_at' => $item['expired_at'] ?? null,
-                    'speed_limit' => $item['speed_limit'] ?? $plan->speed_limit,
-                    'device_limit' => $item['device_limit'] ?? $plan->device_limit,
-                    'sort_order' => 0,
-                ]);
-                $row->save();
-                $keepIds[] = $row->id;
-            }
+        $existing = [];
+        foreach ($user->getPlanEntries() as $entry) {
+            $existing[$entry->plan_id] = $entry;
         }
-
-        UserPlan::query()->where('user_id', $user->id)->whereNotIn('id', $keepIds)->delete();
+        $now = time();
+        $entries = [];
+        foreach ($plans as $item) {
+            $plan = $existingPlans->get((int) $item['plan_id']);
+            $planId = (int) $plan->id;
+            $entry = $existing[$planId] ?? new UserPlan();
+            if (!isset($existing[$planId])) {
+                $entry->plan_id = $planId;
+                $entry->order_ids = [];
+                $entry->transfer_enable = isset($item['transfer_enable'])
+                    ? (int) $item['transfer_enable']
+                    : (int) $plan->transfer_enable * 1073741824;
+                $entry->u = 0;
+                $entry->d = 0;
+                $entry->last_reset_at = null;
+                $entry->sort_order = 0;
+                $entry->created_at = $now;
+            }
+            $entry->group_id = (int) $plan->group_id;
+            $entry->expired_at = array_key_exists('expired_at', $item) && $item['expired_at'] !== null
+                ? (int) $item['expired_at'] : null;
+            $entry->speed_limit = array_key_exists('speed_limit', $item) && $item['speed_limit'] !== null
+                ? (int) $item['speed_limit'] : null;
+            $entry->device_limit = array_key_exists('device_limit', $item) && $item['device_limit'] !== null
+                ? (int) $item['device_limit'] : null;
+            if (array_key_exists('transfer_enable', $item) && $item['transfer_enable'] !== null) {
+                $entry->transfer_enable = (int) $item['transfer_enable'];
+            }
+            if (array_key_exists('u', $item) && $item['u'] !== null) {
+                $entry->u = (int) $item['u'];
+            }
+            if (array_key_exists('d', $item) && $item['d'] !== null) {
+                $entry->d = (int) $item['d'];
+            }
+            $entry->updated_at = $now;
+            $entries[] = $entry;
+        }
+        $user->putPlanEntries($entries);
+        $user->save();
     }
 
-    /**
-     * 单套餐模式的 legacy 单字段编辑：把 plan_id/expired_at/transfer_enable/u/d/
-     * speed_limit/device_limit 映射到该用户唯一 cycle 行（主表已无这些列）。
-     */
     private function applyLegacyPlanFields(User $user, array $params): void
     {
         $planFields = ['plan_id', 'expired_at', 'transfer_enable', 'u', 'd', 'speed_limit', 'device_limit'];
@@ -525,78 +561,67 @@ class UserController extends Controller
             return;
         }
 
-        $rows = UserPlan::query()
-            ->where('user_id', $user->id)
-            ->where('kind', UserPlan::KIND_CYCLE)
-            ->orderByDesc('id')
-            ->get();
-        // 无有效实例时允许回退到最近一行（含已过期）：管理员可给过期套餐
-        // 续期/改配额，超期行照样可编辑；返回 null 时沿用旧行为（无行则建行）。
-        $row = User::latestCycleRowForEdit($rows);
-
+        $entries = $user->getPlanEntries();
+        $now = time();
+        $target = User::latestCycleRowForEdit($entries, $now);
+        $targetPlanId = $target?->plan_id;
         if (isset($params['plan_id'])) {
             $plan = Plan::find((int) $params['plan_id']);
             if (!$plan) {
                 throw new \RuntimeException('订阅计划不存在');
             }
-            if (!$row) {
-                $row = new UserPlan();
-                $row->forceFill([
-                    'user_id' => $user->id,
-                    'plan_id' => $plan->id,
-                    'kind' => UserPlan::KIND_CYCLE,
-                    'group_id' => $plan->group_id,
-                    'order_ids' => [],
-                    'u' => 0,
-                    'd' => 0,
-                    'transfer_enable' => (int) $plan->transfer_enable * 1073741824,
-                    'sort_order' => 0,
-                ]);
+            $targetPlanId = (int) $plan->id;
+            $target = null;
+            foreach ($entries as $entry) {
+                if ($entry->plan_id === $targetPlanId) {
+                    $target = $entry;
+                    break;
+                }
+            }
+            if (!$target) {
+                $target = new UserPlan();
+                $target->plan_id = $targetPlanId;
+                $target->group_id = (int) $plan->group_id;
+                $target->order_ids = [];
+                $target->transfer_enable = (int) $plan->transfer_enable * 1073741824;
+                $target->u = 0;
+                $target->d = 0;
+                $target->expired_at = null;
+                $target->last_reset_at = null;
+                $target->speed_limit = $plan->speed_limit;
+                $target->device_limit = $plan->device_limit;
+                $target->sort_order = 0;
+                $target->created_at = $now;
             } else {
-                $row->plan_id = $plan->id;
-                $row->group_id = $plan->group_id;
+                $target->group_id = (int) $plan->group_id;
             }
         }
-
-        if (!$row) {
+        if (!$target) {
             return;
         }
-
         if (array_key_exists('expired_at', $params)) {
-            $row->expired_at = $params['expired_at'] !== null ? (int) $params['expired_at'] : null;
+            $target->expired_at = $params['expired_at'] !== null ? (int) $params['expired_at'] : null;
         }
         if (array_key_exists('transfer_enable', $params)) {
-            $row->transfer_enable = (int) $params['transfer_enable'];
+            $target->transfer_enable = (int) $params['transfer_enable'];
         }
         if (array_key_exists('u', $params)) {
-            $row->u = (int) $params['u'];
+            $target->u = (int) $params['u'];
         }
         if (array_key_exists('d', $params)) {
-            $row->d = (int) $params['d'];
+            $target->d = (int) $params['d'];
         }
         if (array_key_exists('speed_limit', $params)) {
-            $row->speed_limit = $params['speed_limit'] !== null ? (int) $params['speed_limit'] : null;
+            $target->speed_limit = $params['speed_limit'] !== null ? (int) $params['speed_limit'] : null;
         }
         if (array_key_exists('device_limit', $params)) {
-            $row->device_limit = $params['device_limit'] !== null ? (int) $params['device_limit'] : null;
+            $target->device_limit = $params['device_limit'] !== null ? (int) $params['device_limit'] : null;
         }
-        // 管理端覆盖写入后按新值重算耗尽：u+d>=quota 打点，否则清除。
-        $used = (int) $row->u + (int) $row->d;
-        $row->exhausted_at = $used >= (int) $row->transfer_enable ? time() : null;
-        $row->save();
+        $target->updated_at = $now;
 
-        // 单套餐：退役其它有效行。
-        $this->retireOtherCycles($user->id, (int) $row->id);
-    }
-
-    private function retireOtherCycles(int $userId, int $keepId): void
-    {
-        $now = time();
-        UserPlan::query()
-            ->where('user_id', $userId)
-            ->where('id', '!=', $keepId)
-            ->where(fn ($q) => $q->whereNull('expired_at')->orWhere('expired_at', '>', $now))
-            ->update(['expired_at' => $now]);
+        $newEntries = [$target];
+        $user->putPlanEntries($newEntries);
+        $user->save();
     }
 
     // Export users to CSV.
@@ -617,7 +642,6 @@ class UserController extends Controller
 
         // 优化查询：使用with预加载plan关系，避免N+1问题
         $query = User::query()
-            ->with('plan:id,name')
             ->orderBy('id', 'asc')
             ->select([
                 'id',
@@ -627,7 +651,6 @@ class UserController extends Controller
                 'token'
             ]);
 
-        $query->with('userPlans');
 
         if ($scope === 'selected') {
             $query->whereIn('id', $userIds);
@@ -904,8 +927,6 @@ class UserController extends Controller
         $sort = $request->input('sort') ? $request->input('sort') : 'created_at';
 
         $builder = User::query()
-            ->with('plan:id,name')
-            ->with('userPlans')
             ->orderBy('id', 'desc');
 
         if ($scope === 'filtered') {
@@ -926,10 +947,10 @@ class UserController extends Controller
         $builder->chunk($chunkSize, function ($users) use ($subject, $content, $appName, $appUrl) {
             foreach ($users as $user) {
                 // 与列表同一聚合入口；多实例时套餐名用分号拼接
-                $planName = $user->plan?->name ?? '';
-                $expiredAt = $user->expired_at;
-                $quota = (int) ($user->transfer_enable ?? 0);
-                $used = (int) (($user->u ?? 0) + ($user->d ?? 0));
+                $planName = '';
+                $expiredAt = null;
+                $quota = 0;
+                $used = 0;
                 $computed = $user->getComputedPlanFields();
                 if (!empty($computed)) {
                     $quota = (int) $computed['transfer_enable'];

@@ -24,16 +24,11 @@ class UserService
      */
     public function getResetDay(User $user): ?int
     {
-        // 实例表是唯一数据源：取全部有效 cycle 行最早的下次重置，还有多少天。
-        $rows = UserPlan::query()->where('user_id', $user->id)->get();
         $now = time();
         $next = null;
-        foreach ($rows as $row) {
-            if (!$row->isActive($now) || $row->next_reset_at === null) {
-                continue;
-            }
-            $ts = (int) $row->next_reset_at;
-            if ($next === null || $ts < $next) {
+        foreach ($user->getActivePlanEntries($now) as $entry) {
+            $ts = User::nextResetTimestampForEntry($entry, $now);
+            if ($ts !== null && ($next === null || $ts < $next)) {
                 $next = $ts;
             }
         }
@@ -43,7 +38,6 @@ class UserService
         if ($next <= $now) {
             return 0;
         }
-
         return (int) ceil(($next - $now) / 86400);
     }
 
@@ -54,27 +48,19 @@ class UserService
 
     public function getAvailableUsers()
     {
-        // 实例表是唯一数据源：持有有效实例且聚合剩余 > 0。
         return User::query()
             ->where('banned', 0)
-            ->wherePlanAvailable()
-            ->get();
+            ->whereNotNull('plans')
+            ->get()
+            ->filter(fn (User $u) => $u->isAvailable())
+            ->values();
     }
 
     public function getUnAvailbaleUsers()
     {
-        // 无有效实例（未迁移/无套餐/全部过期）的用户。
-        $now = time();
-
-        return User::query()
-            ->whereNotExists(function ($q) use ($now) {
-                $q->selectRaw('1')->from('v2_user_plan')
-                    ->whereColumn('v2_user_plan.user_id', 'v2_user.id')
-                    ->where(function ($w) use ($now) {
-                        $w->whereNull('expired_at')->orWhere('expired_at', '>', $now);
-                    });
-            })
-            ->get();
+        return User::query()->get()->filter(function (User $u) {
+            return empty($u->getActivePlanEntries());
+        })->values();
     }
 
     public function getUsersByIds($ids)
@@ -146,38 +132,20 @@ class UserService
      */
     public function getUserTrafficInfo(User $user): array
     {
-        // 检查是否需要重置流量
         app(TrafficResetService::class)->checkAndReset($user, TrafficResetLog::SOURCE_USER_ACCESS);
-
-        // 重新获取用户数据（可能已被重置）
         $user->refresh();
-        // 同一聚合入口：legacy 字段名返回计算值（仅内存，不落库）。
-        $upload = 0;
-        $download = 0;
-        $quota = 0;
-        $nextResetAt = null;
-        $rows = UserPlan::query()->where('user_id', $user->id)->get();
         $now = time();
-        foreach ($rows as $row) {
-            if (!$row->isActive($now)) {
-                continue;
-            }
-            $upload += (int) $row->u;
-            $download += (int) $row->d;
-            $quota += (int) $row->transfer_enable;
-            if ($row->next_reset_at !== null && ($nextResetAt === null || (int) $row->next_reset_at < $nextResetAt)) {
-                $nextResetAt = (int) $row->next_reset_at;
-            }
-        }
-        $used = $upload + $download;
+        $agg = $user->getPlanAggregate($now);
+        $nextResetAt = $agg['next_reset_at'];
+        $used = $agg['used'];
 
         return [
-            'upload' => $upload,
-            'download' => $download,
+            'upload' => $agg['used_u'],
+            'download' => $agg['used_d'],
             'total_used' => $used,
-            'total_available' => $quota,
-            'remaining' => max(0, $quota - $used),
-            'usage_percentage' => $quota > 0 ? min(100, ($used / $quota) * 100) : 0,
+            'total_available' => $agg['quota'],
+            'remaining' => $agg['remaining'],
+            'usage_percentage' => $agg['quota'] > 0 ? min(100, ($used / $agg['quota']) * 100) : 0,
             'next_reset_at' => $nextResetAt,
             'last_reset_at' => $user->last_reset_at,
             'reset_count' => $user->reset_count,
@@ -219,7 +187,7 @@ class UserService
     /**
      * 设置可选字段（仅账号/关系字段）。
      * 套餐字段（plan_id/group_id/transfer_enable/expired_at/speed_limit/device_limit）
-     * 已迁到 v2_user_plan，由 draftInitialPlan + seedInitialPlanRow() 处理。
+     * 已迁到 plans，由 draftInitialPlan + seedInitialPlanRow() 处理。
      */
     private function setOptionalFields(User $user, array $data): void
     {
@@ -234,7 +202,7 @@ class UserService
 
     /**
      * 注册/批量生成后（用户已 save）调用：按 draftInitialPlan 建 cycle 首行。
-     * 主表已无套餐列，意图只在内存 draft 中，这里落到 v2_user_plan。
+     * 主表已无套餐列，意图只在内存 draft 中，这里落到 plans。
      */
     public function seedInitialPlanRow(User $user): void
     {
@@ -242,35 +210,29 @@ class UserService
         if (!$draft || empty($draft['plan_id']) || (int) $draft['transfer_enable'] <= 0) {
             return;
         }
-        $exists = UserPlan::query()
-            ->where('user_id', $user->id)
-            ->where('plan_id', $draft['plan_id'])
-            ->where('kind', UserPlan::KIND_CYCLE)
-            ->exists();
-        if ($exists) {
+        if ($user->getPlanEntry((int) $draft['plan_id']) !== null) {
             return;
         }
+        $now = time();
+        $entry = new UserPlan();
+        $entry->plan_id = (int) $draft['plan_id'];
+        $entry->group_id = (int) $draft['group_id'];
+        $entry->order_ids = [];
+        $entry->transfer_enable = (int) $draft['transfer_enable'];
+        $entry->u = 0;
+        $entry->d = 0;
+        $entry->expired_at = $draft['expired_at'] !== null ? (int) $draft['expired_at'] : null;
+        $entry->last_reset_at = null;
+        $entry->speed_limit = $draft['speed_limit'];
+        $entry->device_limit = $draft['device_limit'];
+        $entry->sort_order = 0;
+        $entry->created_at = $now;
+        $entry->updated_at = $now;
 
-        $plan = Plan::find($draft['plan_id']);
-        $expiredAt = $draft['expired_at'] !== null ? (int) $draft['expired_at'] : null;
-        $row = new UserPlan();
-        $row->forceFill([
-            'user_id' => $user->id,
-            'plan_id' => $draft['plan_id'],
-            'kind' => UserPlan::KIND_CYCLE,
-            'group_id' => $draft['group_id'],
-            'order_ids' => [],
-            'transfer_enable' => (int) $draft['transfer_enable'],
-            'u' => 0,
-            'd' => 0,
-            'expired_at' => $expiredAt,
-            'speed_limit' => $draft['speed_limit'],
-            'device_limit' => $draft['device_limit'],
-            'sort_order' => 0,
-        ]);
-        $next = app(TrafficResetService::class)->calculateNextResetTimeForPlan($plan, $expiredAt);
-        $row->next_reset_at = $next?->timestamp;
-        $row->save();
+        $entries = $user->getPlanEntries();
+        $entries[] = $entry;
+        $user->putPlanEntries($entries);
+        $user->save();
     }
 
     /**

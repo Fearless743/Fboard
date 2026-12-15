@@ -265,16 +265,8 @@ class OrderService
     private function setOrderTypeMulti(User $user): void
     {
         $order = $this->order;
-        if ($order->period === Plan::PERIOD_ONETIME) {
-            $order->type = Order::TYPE_NEW_PURCHASE;
-            return;
-        }
-        $hasCycleRow = UserPlan::query()
-            ->where('user_id', $user->id)
-            ->where('plan_id', $order->plan_id)
-            ->where('kind', UserPlan::KIND_CYCLE)
-            ->exists();
-        $order->type = $hasCycleRow ? Order::TYPE_RENEWAL : Order::TYPE_NEW_PURCHASE;
+        $hasPlan = $user->getPlanEntry((int) $order->plan_id) !== null;
+        $order->type = $hasPlan ? Order::TYPE_RENEWAL : Order::TYPE_NEW_PURCHASE;
     }
 
     public function setVipDiscount(User $user)
@@ -453,179 +445,137 @@ class OrderService
     }
 
     /**
-     * 多套餐开通：单写实例表（v2_user 已无套餐列）。
-     * 调用时用户行已加锁；此处再锁该用户全部实例行（三铁律③），cycle 行复用不断行。
+     * 多套餐开通：直接读写 v2_user.plans（调用时用户行已加锁）。
      */
     private function openMultiPlan(Order $order, Plan $plan): void
     {
         if ((int) $order->type === Order::TYPE_UPGRADE) {
-            // 多套餐下升级折抵禁用：升级分支不可达，收到升级单直接失败，提示按新购下单。
             throw new \RuntimeException('多套餐模式下不支持升级折抵，请按新购下单');
         }
 
-        // 先锁用户全部实例行，再做找行/建行业务。
-        UserPlan::query()->where('user_id', $this->user->id)->lockForUpdate()->get();
-
-        $row = match ((string) $order->period) {
-            Plan::PERIOD_ONETIME => $this->openPack($order, $plan),
-            Plan::PERIOD_RESET_TRAFFIC => $this->openResetPackage($order, $plan),
-            default => $this->openCycle($order, $plan),
-        };
-
-        // 单套餐模式：每人至多一个有效实例行，新购/换套餐替换其它有效行。
-        if ($row && !UserPlan::isEnabled()) {
-            $this->retireOtherRows((int) $row->id);
-        }
-    }
-
-    /**
-     * 单套餐：退役该用户其它有效实例行（保留 $keepId）。
-     */
-    private function retireOtherRows(int $keepId): void
-    {
         $now = time();
-        UserPlan::query()
-            ->where('user_id', $this->user->id)
-            ->where('id', '!=', $keepId)
-            ->where(fn ($q) => $q->whereNull('expired_at')->orWhere('expired_at', '>', $now))
-            ->update(['expired_at' => $now]);
-    }
+        $entries = $this->user->getPlanEntries();
+        $orderPlanId = (int) $plan->id;
 
-    /**
-     * 周期套餐：按 (user, plan, kind=1) 找最新行，不管过没过期。
-     * - 有效期内购买=续费：配额累加、到期顺延、用量保留；
-     * - 已过期后购买=新周期：复用同一行，配额覆盖、u/d 清零、到期从 now 起算。
-     * 两者都追加 order_ids，不断史。禁止过期建新行，禁止盲建。
-     */
-    private function openCycle(Order $order, Plan $plan): UserPlan
-    {
-        $row = UserPlan::query()
-            ->where('user_id', $this->user->id)
-            ->where('plan_id', $plan->id)
-            ->where('kind', UserPlan::KIND_CYCLE)
-            ->orderBy('id', 'desc')
-            ->first();
+        if ((string) $order->period === Plan::PERIOD_RESET_TRAFFIC) {
+            $this->resetPlanByOrder($order, $plan, $entries, $now);
+            return;
+        }
 
         $quota = (int) $plan->transfer_enable * 1073741824;
-        $now = time();
-
-        if (!$row) {
-            $row = new UserPlan();
-            $row->forceFill([
-                'user_id' => $this->user->id,
-                'plan_id' => $plan->id,
-                'kind' => UserPlan::KIND_CYCLE,
-                'group_id' => $plan->group_id,
-                'order_ids' => [],
-                'u' => 0,
-                'd' => 0,
-                'sort_order' => 0,
-            ]);
-            $row->transfer_enable = $quota;
-            $row->expired_at = $this->getTime((string) $order->period, $now);
-        } elseif ($row->isActive($now)) {
-            // 续费：累加配额、顺延到期（基准用实例自身的 expired_at）、用量保留
-            $row->transfer_enable = (int) $row->transfer_enable + $quota;
-            $row->expired_at = $this->getTime((string) $order->period, (int) $row->expired_at);
-        } else {
-            // 新周期：覆盖配额、清零用量、到期从 now 起算（防旧剩余额度白送）
-            $row->transfer_enable = $quota;
-            $row->u = 0;
-            $row->d = 0;
-            $row->exhausted_at = null;
-            $row->expired_at = $this->getTime((string) $order->period, $now);
-        }
-
-        $row->group_id = $plan->group_id;
-        $row->speed_limit = $plan->speed_limit;
-        $row->device_limit = $plan->device_limit;
-        $row->next_reset_at = $this->nextResetForPlan($plan, $row->expired_at);
-        $row->appendOrderId((int) $order->id);
-        $row->save();
-
-        return $row;
-    }
-
-    /**
-     * 流量包：永远新建 pack 行；同事务退役同 plan 已耗尽的 pack 行
-     * （u+d >= 配额的行 expired_at=now，行保留备查；有剩余额度的包行不动）。
-     */
-    private function openPack(Order $order, Plan $plan): UserPlan
-    {
-        $row = new UserPlan();
-        $row->forceFill([
-            'user_id' => $this->user->id,
-            'plan_id' => $plan->id,
-            'kind' => UserPlan::KIND_PACK,
-            'group_id' => $plan->group_id,
-            'order_ids' => [(int) $order->id],
-            'transfer_enable' => (int) $plan->transfer_enable * 1073741824,
-            'u' => 0,
-            'd' => 0,
-            'expired_at' => null,
-            'speed_limit' => $plan->speed_limit,
-            'device_limit' => $plan->device_limit,
-            'sort_order' => 0,
-        ]);
-        $row->next_reset_at = $this->nextResetForPlan($plan, $row->expired_at);
-        $row->save();
-
-        $now = time();
-        $retired = UserPlan::query()
-            ->where('user_id', $this->user->id)
-            ->where('plan_id', $plan->id)
-            ->where('kind', UserPlan::KIND_PACK)
-            ->where('id', '!=', $row->id)
-            ->whereRaw('u + d >= transfer_enable')
-            ->get();
-        foreach ($retired as $old) {
-            $old->expired_at = $now;
-            if ($old->exhausted_at === null) {
-                $old->exhausted_at = $now;
+        $period = (string) $order->period;
+        $existingIndex = null;
+        foreach ($entries as $i => $entry) {
+            if ($entry->plan_id === $orderPlanId) {
+                $existingIndex = $i;
+                break;
             }
-            $old->save();
         }
 
-        return $row;
+        // 购买其他套餐时清理：已过期套餐、已耗尽的永久套餐（当前订单 plan 除外）。
+        $entries = array_values(array_filter($entries, function (UserPlan $entry) use ($orderPlanId, $now) {
+            if ($entry->plan_id === $orderPlanId) {
+                return true;
+            }
+            $expired = $entry->expired_at !== null && $entry->expired_at <= $now;
+            $permanentExhausted = $entry->expired_at === null && $entry->isExhausted();
+            return !$expired && !$permanentExhausted;
+        }));
+
+        if ($existingIndex === null) {
+            $entry = new UserPlan();
+            $entry->plan_id = $orderPlanId;
+            $entry->group_id = (int) $plan->group_id;
+            $entry->order_ids = [(int) $order->id];
+            $entry->transfer_enable = $quota;
+            $entry->u = 0;
+            $entry->d = 0;
+            $entry->expired_at = $period === Plan::PERIOD_ONETIME ? null : $this->getTime($period, $now);
+            $entry->last_reset_at = null;
+            $entry->speed_limit = $plan->speed_limit;
+            $entry->device_limit = $plan->device_limit;
+            $entry->sort_order = 0;
+            $entry->created_at = $now;
+            $entry->updated_at = $now;
+            $entries[] = $entry;
+        } else {
+            $entry = $entries[$existingIndex];
+            if ($entry->isActive($now)) {
+                $entry->transfer_enable += $quota;
+                if ($period === Plan::PERIOD_ONETIME) {
+                    $entry->expired_at = null;
+                } else {
+                    $base = $entry->expired_at ?? $now;
+                    $entry->expired_at = $this->getTime($period, $base);
+                }
+            } else {
+                $entry->transfer_enable = $quota;
+                $entry->u = 0;
+                $entry->d = 0;
+                $entry->last_reset_at = null;
+                $entry->expired_at = $period === Plan::PERIOD_ONETIME ? null : $this->getTime($period, $now);
+            }
+            $entry->group_id = (int) $plan->group_id;
+            $entry->speed_limit = $plan->speed_limit;
+            $entry->device_limit = $plan->device_limit;
+            $entry->appendOrderId((int) $order->id);
+            $entry->updated_at = $now;
+            $entries[$existingIndex] = $entry;
+        }
+
+        if (!UserPlan::isEnabled()) {
+            // 单套餐模式：替换其它有效套餐（标记为立即过期，随后按清理规则移除）。
+            foreach ($entries as $entry) {
+                if ($entry->plan_id !== $orderPlanId && $entry->isActive($now)) {
+                    $entry->expired_at = $now;
+                    $entry->updated_at = $now;
+                }
+            }
+            $entries = array_values(array_filter($entries, fn (UserPlan $e) => $e->plan_id === $orderPlanId));
+        }
+
+        $this->user->putPlanEntries($entries);
     }
 
     /**
-     * 重置包：只重置订单 plan 对应的 cycle 行（配额/到期不动，
-     * next_reset_at 按规则重算），追加订单 id；pack 行不参与。
-     * 清零走统一 resetInstance（force=true），与 cron/手动同一函数。
+     * 重置包：只清零订单 plan 对应且未过期的套餐，追加 order_ids。
      */
-    private function openResetPackage(Order $order, Plan $plan): ?UserPlan
+    private function resetPlanByOrder(Order $order, Plan $plan, array $entries, int $now): void
     {
-        $row = UserPlan::query()
-            ->where('user_id', $this->user->id)
-            ->where('plan_id', $plan->id)
-            ->where('kind', UserPlan::KIND_CYCLE)
-            ->orderBy('id', 'desc')
-            ->first();
-
-        if (!$row) {
-            throw new \RuntimeException('该套餐没有可重置的周期实例');
+        $index = null;
+        foreach ($entries as $i => $entry) {
+            if ($entry->plan_id === (int) $plan->id) {
+                $index = $i;
+                break;
+            }
         }
-
-        if (!app(TrafficResetService::class)->resetInstance($row, TrafficResetLog::SOURCE_ORDER, true)) {
-            throw new \RuntimeException('周期实例重置失败');
+        if ($index === null || !$entries[$index]->isActive($now)) {
+            throw new \RuntimeException('该套餐不存在或已过期，无法重置');
         }
+        $entry = $entries[$index];
+        $oldU = $entry->u;
+        $oldD = $entry->d;
+        $entry->u = 0;
+        $entry->d = 0;
+        $entry->last_reset_at = $now;
+        $entry->appendOrderId((int) $order->id);
+        $entry->updated_at = $now;
+        $entries[$index] = $entry;
+        $this->user->putPlanEntries($entries);
 
-        $row = UserPlan::query()->whereKey($row->id)->first();
-        $row->appendOrderId((int) $order->id);
-        $row->save();
-
-        return $row;
-    }
-
-    /**
-     * 实例 next_reset_at：锚定实例自身的 expired_at（各行独立周期）。
-     */
-    private function nextResetForPlan(Plan $plan, ?int $expiredAt): ?int
-    {
-        $next = app(TrafficResetService::class)->calculateNextResetTimeForPlan($plan, $expiredAt);
-
-        return $next?->timestamp;
+        TrafficResetLog::create([
+            'user_id' => $this->user->id,
+            'reset_type' => TrafficResetLog::TYPE_PURCHASE,
+            'reset_time' => now(),
+            'old_upload' => $oldU,
+            'old_download' => $oldD,
+            'old_total' => $oldU + $oldD,
+            'new_upload' => 0,
+            'new_download' => 0,
+            'new_total' => 0,
+            'trigger_source' => TrafficResetLog::SOURCE_ORDER,
+            'metadata' => ['plan_id' => $entry->plan_id],
+        ]);
     }
 
     /**

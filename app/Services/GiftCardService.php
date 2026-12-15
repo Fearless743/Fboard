@@ -223,65 +223,75 @@ class GiftCardService
     }
 
     /**
-     * 多套餐目标行：plan 卡找该 plan 的 cycle 行（没有则建，配额按 plan 快照），
-     * 纯流量/设备/有效期奖励找扣减顺序首个有效 cycle 行，都没有则回退主表。
+     * 取目标套餐：指定 plan 则找或建该 plan 一条；否则取扣减顺序首个有效套餐。
      */
     private function resolveGiftRow(?Plan $plan): ?UserPlan
     {
-        // 先锁用户全部实例行，与订单/管理端一致。
-        UserPlan::query()->where('user_id', $this->user->id)->lockForUpdate()->get();
-
+        $entries = $this->user->getPlanEntries();
+        $now = time();
         if ($plan) {
-            $row = UserPlan::query()
-                ->where('user_id', $this->user->id)
-                ->where('plan_id', $plan->id)
-                ->where('kind', UserPlan::KIND_CYCLE)
-                ->orderBy('id', 'desc')
-                ->first();
-            if (!$row) {
-                $row = new UserPlan();
-                $row->forceFill([
-                    'user_id' => $this->user->id,
-                    'plan_id' => $plan->id,
-                    'kind' => UserPlan::KIND_CYCLE,
-                    'group_id' => $plan->group_id,
-                    'order_ids' => [],
-                    'transfer_enable' => (int) $plan->transfer_enable * 1073741824,
-                    'u' => 0,
-                    'd' => 0,
-                    'expired_at' => null,
-                    'speed_limit' => $plan->speed_limit,
-                    'device_limit' => $plan->device_limit,
-                    'sort_order' => 0,
-                ]);
-                $row->save();
+            foreach ($entries as $entry) {
+                if ($entry->plan_id === (int) $plan->id) {
+                    return $entry;
+                }
             }
-
-            return $row;
+            $entry = new UserPlan();
+            $entry->plan_id = (int) $plan->id;
+            $entry->group_id = (int) $plan->group_id;
+            $entry->order_ids = [];
+            $entry->transfer_enable = (int) $plan->transfer_enable * 1073741824;
+            $entry->u = 0;
+            $entry->d = 0;
+            $entry->expired_at = null;
+            $entry->last_reset_at = null;
+            $entry->speed_limit = $plan->speed_limit;
+            $entry->device_limit = $plan->device_limit;
+            $entry->sort_order = 0;
+            $entry->created_at = $now;
+            $entry->updated_at = $now;
+            $entries[] = $entry;
+            $this->user->putPlanEntries($entries);
+            $this->user->save();
+            return $entry;
         }
 
-        $query = UserPlan::query()->where('user_id', $this->user->id);
-        UserPlan::applyDeductionOrder($query);
+        $active = array_values(array_filter($entries, fn (UserPlan $e) => $e->isActive($now)));
+        $ordered = UserPlan::sortForDeduction($active);
+        return $ordered[0] ?? null;
+    }
 
-        return $query->where('kind', UserPlan::KIND_CYCLE)->first();
+    private function updateGiftEntry(int $planId, callable $mutator): void
+    {
+        $entries = $this->user->getPlanEntries();
+        foreach ($entries as $i => $entry) {
+            if ($entry->plan_id === $planId) {
+                $mutator($entry);
+                $entry->updated_at = time();
+                $entries[$i] = $entry;
+                $this->user->putPlanEntries($entries);
+                $this->user->save();
+                return;
+            }
+        }
     }
 
     private function grantTransfer(int $bytes): void
     {
         $row = $this->resolveGiftRow(null);
         if ($row) {
-            $row->transfer_enable = (int) $row->transfer_enable + $bytes;
-            $row->save();
+            $this->updateGiftEntry($row->plan_id, function (UserPlan $entry) use ($bytes) {
+                $entry->transfer_enable += $bytes;
+            });
         }
-        // 无有效 cycle 行则不落（主表已无 transfer_enable 列）。
     }
 
     private function grantDeviceLimit(int $count): void
     {
         $row = $this->resolveGiftRow(null);
         if ($row) {
-            $row->device_limit = ((int) $row->device_limit) + $count;
-            $row->save();
+            $this->updateGiftEntry($row->plan_id, function (UserPlan $entry) use ($count) {
+                $entry->device_limit = ((int) $entry->device_limit) + $count;
+            });
         }
     }
 
@@ -289,31 +299,53 @@ class GiftCardService
     {
         $plan = isset($rewards['plan_id']) ? Plan::find($rewards['plan_id']) : null;
         $row = $this->resolveGiftRow($plan);
-        if ($row) {
-            app(TrafficResetService::class)->resetInstance($row, TrafficResetLog::SOURCE_GIFT_CARD, true);
+        if (!$row) {
+            return;
         }
+        $now = time();
+        $oldU = $row->u;
+        $oldD = $row->d;
+        $this->updateGiftEntry($row->plan_id, function (UserPlan $entry) use ($now) {
+            $entry->u = 0;
+            $entry->d = 0;
+            $entry->last_reset_at = $now;
+        });
+        TrafficResetLog::create([
+            'user_id' => $this->user->id,
+            'reset_type' => TrafficResetLog::TYPE_PURCHASE,
+            'reset_time' => now(),
+            'old_upload' => $oldU,
+            'old_download' => $oldD,
+            'old_total' => $oldU + $oldD,
+            'new_upload' => 0,
+            'new_download' => 0,
+            'new_total' => 0,
+            'trigger_source' => TrafficResetLog::SOURCE_GIFT_CARD,
+            'metadata' => ['plan_id' => $row->plan_id],
+        ]);
     }
 
     private function grantPlan(Plan $plan, array $rewards): void
     {
-        // 已有行不断行：配额不清零（礼包 transfer 另计），只刷新快照并顺延有效期。
         $row = $this->resolveGiftRow($plan);
-        $row->group_id = $plan->group_id;
-        $row->speed_limit = $plan->speed_limit;
-        $row->device_limit = $plan->device_limit;
+        if (!$row) {
+            return;
+        }
+        $now = time();
         $validityDays = (int) ($rewards['plan_validity_days'] ?? 0);
-        if ($validityDays > 0) {
-            $base = $row->expired_at ? max((int) $row->expired_at, time()) : time();
-            $row->expired_at = $base + $validityDays * 86400;
-        }
-        $row->next_reset_at = app(TrafficResetService::class)
-            ->calculateNextResetTimeForPlan($plan, $row->expired_at)?->timestamp;
-        $row->save();
-
-        if (isset($rewards['transfer_enable']) && $rewards['transfer_enable'] > 0) {
-            $row->transfer_enable = (int) $row->transfer_enable + (int) $rewards['transfer_enable'];
-            $row->save();
-        }
+        $extraTransfer = (int) ($rewards['transfer_enable'] ?? 0);
+        $this->updateGiftEntry($row->plan_id, function (UserPlan $entry) use ($plan, $validityDays, $extraTransfer, $now) {
+            $entry->group_id = (int) $plan->group_id;
+            $entry->speed_limit = $plan->speed_limit;
+            $entry->device_limit = $plan->device_limit;
+            if ($validityDays > 0) {
+                $base = $entry->expired_at ? max((int) $entry->expired_at, $now) : $now;
+                $entry->expired_at = $base + $validityDays * 86400;
+            }
+            if ($extraTransfer > 0) {
+                $entry->transfer_enable += $extraTransfer;
+            }
+        });
     }
 
     private function grantExpireDays(int $days): void
@@ -322,9 +354,11 @@ class GiftCardService
         if (!$row) {
             return;
         }
-        $base = $row->expired_at ? max((int) $row->expired_at, time()) : time();
-        $row->expired_at = $base + $days * 86400;
-        $row->save();
+        $now = time();
+        $this->updateGiftEntry($row->plan_id, function (UserPlan $entry) use ($days, $now) {
+            $base = $entry->expired_at ? max((int) $entry->expired_at, $now) : $now;
+            $entry->expired_at = $base + $days * 86400;
+        });
     }
 
     /**
@@ -359,15 +393,22 @@ class GiftCardService
         if (isset($rewards['transfer_enable']) && $rewards['transfer_enable'] > 0) {
             $inviteTransfer = intval($rewards['transfer_enable'] * $rate);
             if ($inviteTransfer > 0) {
-                $row = UserPlan::query()->where('user_id', $inviteUser->id)
-                    ->where('kind', UserPlan::KIND_CYCLE)
-                    ->orderBy('id', 'desc')
-                    ->first();
-                if ($row) {
-                    $row->transfer_enable = (int) $row->transfer_enable + $inviteTransfer;
-                    $row->save();
+                $entries = $inviteUser->getPlanEntries();
+                $active = array_values(array_filter($entries, fn (UserPlan $e) => $e->isActive()));
+                $ordered = UserPlan::sortForDeduction($active);
+                if (!empty($ordered)) {
+                    $target = $ordered[0]->plan_id;
+                    foreach ($entries as $i => $entry) {
+                        if ($entry->plan_id === $target) {
+                            $entry->transfer_enable += $inviteTransfer;
+                            $entry->updated_at = time();
+                            $entries[$i] = $entry;
+                            break;
+                        }
+                    }
+                    $inviteUser->putPlanEntries($entries);
+                    $inviteUser->save();
                 }
-                // 邀请人无实例行则不落（主表已无 transfer_enable 列）。
                 $inviteRewards['transfer_enable'] = $inviteTransfer;
             }
         }

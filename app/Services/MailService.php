@@ -70,7 +70,6 @@ class MailService
         ];
 
         User::select('id', 'email', 'remind_expire', 'remind_traffic')
-            ->with('userPlans')
             ->where(function ($query) {
                 $query->where('remind_expire', true)
                     ->orWhere('remind_traffic', true);

@@ -23,16 +23,6 @@ class PlanController extends Controller
         $plans = Plan::orderBy('sort', 'ASC')
             ->with([
                 'group:id,name'
-            ])
-            ->addSelect([
-                'users_count' => UserPlan::selectRaw('COUNT(DISTINCT user_id)')
-                    ->whereColumn('plan_id', 'v2_plan.id'),
-                'active_users_count' => UserPlan::selectRaw('COUNT(DISTINCT user_id)')
-                    ->whereColumn('plan_id', 'v2_plan.id')
-                    ->where(function ($q) {
-                        $q->where('expired_at', '>', time())
-                          ->orWhereNull('expired_at');
-                    }),
             ]);
 
         // 名称模糊搜索（含拼音支持）
@@ -45,6 +35,36 @@ class PlanController extends Controller
                 perPage: $pageSize,
                 page: $current
             );
+
+        $now = time();
+        $planIds = collect($plans->items())->pluck('id')->map(fn ($id) => (int) $id)->all();
+        $counts = [];
+        if (!empty($planIds)) {
+            User::query()->whereNotNull('plans')->orderBy('id')->chunkById(500, function ($users) use (&$counts, $planIds, $now) {
+                foreach ($users as $user) {
+                    $seen = [];
+                    $activeSeen = [];
+                    foreach ($user->getPlanEntries() as $entry) {
+                        if (in_array($entry->plan_id, $planIds, true)) {
+                            $seen[$entry->plan_id] = true;
+                            if ($entry->isActive($now)) {
+                                $activeSeen[$entry->plan_id] = true;
+                            }
+                        }
+                    }
+                    foreach ($seen as $pid => $v) {
+                        $counts[$pid]['users'] = ($counts[$pid]['users'] ?? 0) + 1;
+                    }
+                    foreach ($activeSeen as $pid => $v) {
+                        $counts[$pid]['active'] = ($counts[$pid]['active'] ?? 0) + 1;
+                    }
+                }
+            });
+        }
+        foreach ($plans->items() as $plan) {
+            $plan->setAttribute('users_count', (int) ($counts[$plan->id]['users'] ?? 0));
+            $plan->setAttribute('active_users_count', (int) ($counts[$plan->id]['active'] ?? 0));
+        }
 
         return response([
             'data' => $plans->items(),
@@ -74,12 +94,27 @@ class PlanController extends Controller
             DB::beginTransaction();
             try {
                 if ($request->input('force_update')) {
-                    User::where('plan_id', $plan->id)->update([
-                        'group_id' => $params['group_id'],
-                        'transfer_enable' => $params['transfer_enable'] * 1073741824,
-                        'speed_limit' => $params['speed_limit'],
-                        'device_limit' => $params['device_limit'],
-                    ]);
+                    $quota = (int) $params['transfer_enable'] * 1073741824;
+                    User::query()->whereNotNull('plans')->orderBy('id')->chunkById(500, function ($users) use ($plan, $params, $quota) {
+                        foreach ($users as $user) {
+                            $entries = $user->getPlanEntries();
+                            $changed = false;
+                            foreach ($entries as $entry) {
+                                if ($entry->plan_id === (int) $plan->id) {
+                                    $entry->group_id = (int) $params['group_id'];
+                                    $entry->transfer_enable = $quota;
+                                    $entry->speed_limit = $params['speed_limit'] !== null ? (int) $params['speed_limit'] : null;
+                                    $entry->device_limit = $params['device_limit'] !== null ? (int) $params['device_limit'] : null;
+                                    $entry->updated_at = time();
+                                    $changed = true;
+                                }
+                            }
+                            if ($changed) {
+                                $user->putPlanEntries($entries);
+                                $user->save();
+                            }
+                        }
+                    });
                 }
                 $plan->update($params);
                 DB::commit();
@@ -133,13 +168,20 @@ class PlanController extends Controller
             return $this->fail([400201, '该订阅下存在未完成订单无法删除']);
         }
 
-        // 仅拦截未过期订阅（含永久 expired_at=null）；已过期用户允许删除
-        $hasActiveUsers = UserPlan::where('plan_id', $planId)
-            ->where(function ($query) {
-                $query->where('expired_at', '>', time())
-                    ->orWhereNull('expired_at');
-            })
-            ->exists();
+        $now = time();
+        $hasActiveUsers = false;
+        User::query()->whereNotNull('plans')->orderBy('id')->chunkById(500, function ($users) use (&$hasActiveUsers, $planId, $now) {
+            if ($hasActiveUsers) {
+                return;
+            }
+            foreach ($users as $user) {
+                $entry = $user->getPlanEntry((int) $planId);
+                if ($entry && $entry->isActive($now)) {
+                    $hasActiveUsers = true;
+                    return;
+                }
+            }
+        });
         if ($hasActiveUsers) {
             return $this->fail([400201, '该订阅下存在用户无法删除']);
         }
@@ -156,8 +198,17 @@ class PlanController extends Controller
 
         DB::beginTransaction();
         try {
-            // 解除该套餐的实例关联后再删套餐（已校验无活跃实例）。
-            UserPlan::where('plan_id', $planId)->delete();
+            // 解除该套餐的用户记录后再删套餐（已校验无活跃实例）。
+            User::query()->whereNotNull('plans')->orderBy('id')->chunkById(500, function ($users) use ($planId) {
+                foreach ($users as $user) {
+                    $entries = $user->getPlanEntries();
+                    $filtered = array_values(array_filter($entries, fn ($e) => $e->plan_id !== (int) $planId));
+                    if (count($filtered) !== count($entries)) {
+                        $user->putPlanEntries($filtered);
+                        $user->save();
+                    }
+                }
+            });
             $result = $plan->delete();
             DB::commit();
         } catch (\Exception $e) {

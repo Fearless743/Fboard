@@ -40,6 +40,7 @@ class ConfigSave extends FormRequest
         // subscribe
         'plan_change_enable' => '',
         'multi_plan_enable' => 'boolean',
+        'multi_plan_user_sort_enable' => 'boolean',
         'reset_traffic_method' => 'in:0,1,2,3,4',
         'surplus_enable' => '',
         'new_order_event_id' => '',

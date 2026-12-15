@@ -2,536 +2,416 @@
 
 namespace App\Services;
 
-use App\Enums\UserPlanKind;
 use App\Jobs\NodeUserSyncJob;
-use App\Models\User;
 use App\Models\Plan;
 use App\Models\TrafficResetLog;
+use App\Models\User;
 use App\Models\UserPlan;
 use Carbon\Carbon;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
-use Illuminate\Support\Facades\Cache;
 use App\Services\Plugin\HookManager;
 
 /**
- * Service for handling traffic reset.
+ * 流量重置（多套餐：每个套餐独立按规则实时计算是否到重置时间，不再存储 next_reset_at）。
  */
 class TrafficResetService
 {
-  /**
-   * Check if a user's traffic should be reset and perform the reset.
-   */
-  public function checkAndReset(User $user, string $triggerSource = TrafficResetLog::SOURCE_AUTO): bool
-  {
-    // 实例表是唯一数据源：无条件走实例重置。
-    return $this->checkAndResetUserInstances($user, $triggerSource);
-  }
-
-  /**
-   * 多套餐：逐个检查用户名下 cycle 行，各行按自己的 next_reset_at 重置。
-   */
-  public function checkAndResetUserInstances(User $user, string $triggerSource): bool
-  {
-    $reset = false;
-    $rows = UserPlan::query()
-      ->where('user_id', $user->id)
-      ->where('kind', UserPlan::KIND_CYCLE)
-      ->orderBy('id')
-      ->get();
-    foreach ($rows as $row) {
-      if ($this->resetInstance($row, $triggerSource, false)) {
-        $reset = true;
-      }
+    public function checkAndReset(User $user, string $triggerSource = TrafficResetLog::SOURCE_AUTO): bool
+    {
+        $now = time();
+        $reset = false;
+        foreach ($user->getActivePlanEntries($now) as $entry) {
+            if ($this->resetEntry($user->id, $entry->plan_id, $triggerSource, false)) {
+                $reset = true;
+            }
+        }
+        if ($reset) {
+            $user->refresh();
+        }
+        return $reset;
     }
 
-    return $reset;
-  }
+    /**
+     * 重置单个套餐用量（统一入口：自动/手动/订单/礼品卡）。
+     * force=false 时按动态规则二次确认是否到期。
+     */
+    public function resetEntry(int $userId, int $planId, string $triggerSource = TrafficResetLog::SOURCE_MANUAL, bool $force = true): bool
+    {
+        $now = time();
+        $resetDone = false;
 
-  /**
-   * 多套餐统一实例重置：cron/手动/订单调同一函数。
-   * - 仅 cycle 行：按各自 next_reset_at 清 u/d 并推周期；
-   * - pack 行不清零（用完即止，到期退出聚合），直接返回 false；
-   * - force=false 时事务内二次确认（到期且有效才动）；
-   * - 手动（force=true）对耗尽实例同样生效。
-   */
-  public function resetInstance(UserPlan $instance, string $triggerSource = TrafficResetLog::SOURCE_MANUAL, bool $force = true): bool
-  {
-    $now = time();
-    $resetDone = false;
-    $userId = (int) $instance->user_id;
+        try {
+            $resetDone = DB::transaction(function () use ($userId, $planId, $triggerSource, $force, $now) {
+                $user = User::query()->whereKey($userId)->lockForUpdate()->first();
+                if (!$user) {
+                    return false;
+                }
+                $entries = $user->getPlanEntries();
+                $index = null;
+                foreach ($entries as $i => $entry) {
+                    if ($entry->plan_id === $planId) {
+                        $index = $i;
+                        break;
+                    }
+                }
+                if ($index === null) {
+                    return false;
+                }
+                $entry = $entries[$index];
+                if (!$entry->isActive($now)) {
+                    return false;
+                }
+                if (!$force && !$this->shouldResetInstance($entry, $now)) {
+                    return false;
+                }
 
-    try {
-      $resetDone = DB::transaction(function () use ($instance, $triggerSource, $force, $now) {
-        // 必须在事务内重读并加行锁：用调用方传进来的模型做读改写会读到
-        // 事务外的陈旧快照。
-        $fresh = UserPlan::query()->whereKey($instance->getKey())->lockForUpdate()->first();
-        if (!$fresh) {
-          return false;
+                $oldUpload = $entry->u;
+                $oldDownload = $entry->d;
+                $entry->u = 0;
+                $entry->d = 0;
+                $entry->last_reset_at = $now;
+                $entry->updated_at = $now;
+                $entries[$index] = $entry;
+                $user->putPlanEntries($entries);
+                $user->last_reset_at = $now;
+                $user->save();
+
+                $plan = Plan::query()->find($entry->plan_id);
+                TrafficResetLog::create([
+                    'user_id' => $user->id,
+                    'reset_type' => $this->getResetTypeFromPlan($plan),
+                    'reset_time' => now(),
+                    'old_upload' => $oldUpload,
+                    'old_download' => $oldDownload,
+                    'old_total' => $oldUpload + $oldDownload,
+                    'new_upload' => 0,
+                    'new_download' => 0,
+                    'new_total' => 0,
+                    'trigger_source' => $triggerSource,
+                    'metadata' => [
+                        'plan_id' => $entry->plan_id,
+                    ],
+                ]);
+
+                return true;
+            });
+        } catch (\Exception $e) {
+            Log::error(__('traffic_reset.reset_failed'), [
+                'user_id' => $userId,
+                'plan_id' => $planId,
+                'error' => $e->getMessage(),
+                'trigger_source' => $triggerSource,
+            ]);
+            return false;
         }
-        if ($fresh->kind !== UserPlanKind::Cycle) {
-          return false;
+
+        if ($resetDone) {
+            $user = User::query()->whereKey($userId)->first(['id', 'token']);
+            if ($user) {
+                $this->clearUserCache($user);
+                HookManager::call('traffic.reset.after', $user);
+            }
+            NodeUserSyncJob::dispatch($userId, 'updated');
         }
-        if (!$force && !$this->shouldResetInstance($fresh, $now)) {
-          return false;
+
+        return $resetDone;
+    }
+
+    /**
+     * 兼容旧签名（旧调用点逐步改为 resetEntry）。
+     */
+    public function resetInstance(UserPlan $instance, string $triggerSource = TrafficResetLog::SOURCE_MANUAL, bool $force = true, ?int $userId = null): bool
+    {
+        if ($userId === null) {
+            return false;
+        }
+        return $this->resetEntry($userId, $instance->plan_id, $triggerSource, $force);
+    }
+
+    /**
+     * 套餐是否到自动重置点：有效且按规则算出的下一个重置时间已到。
+     */
+    public function shouldResetInstance(UserPlan $instance, ?int $now = null): bool
+    {
+        $now ??= time();
+        if (!$instance->isActive($now)) {
+            return false;
+        }
+        $plan = Plan::find($instance->plan_id);
+        if (!$plan) {
+            return false;
+        }
+        $marker = $instance->last_reset_at ?? $instance->created_at ?? $now;
+        $next = $this->calculateNextResetTimeForPlan($plan, $instance->expired_at, $marker);
+        return $next !== null && $next->timestamp <= $now;
+    }
+
+    /**
+     * 用户全部有效套餐中最早的下一次重置时间。
+     */
+    public function calculateNextResetTime(User $user): ?Carbon
+    {
+        $earliest = null;
+        foreach ($user->getActivePlanEntries() as $entry) {
+            $plan = Plan::find($entry->plan_id);
+            if (!$plan) {
+                continue;
+            }
+            $next = $this->calculateNextResetTimeForPlan($plan, $entry->expired_at, time());
+            if ($next !== null && ($earliest === null || $next->timestamp < $earliest->timestamp)) {
+                $earliest = $next;
+            }
+        }
+        return $earliest;
+    }
+
+    /**
+     * 按套餐规则计算 afterTs 之后的下一次重置时间。
+     */
+    public function calculateNextResetTimeForPlan(?Plan $plan, ?int $expiredAt, ?int $afterTs = null): ?Carbon
+    {
+        if (
+            !$plan
+            || $plan->reset_traffic_method === Plan::RESET_TRAFFIC_NEVER
+            || ($plan->reset_traffic_method === Plan::RESET_TRAFFIC_FOLLOW_SYSTEM
+                && (int) admin_setting('reset_traffic_method', Plan::RESET_TRAFFIC_MONTHLY) === Plan::RESET_TRAFFIC_NEVER)
+            || $expiredAt === null
+        ) {
+            return null;
         }
 
-        $oldUpload = (int) $fresh->u;
-        $oldDownload = (int) $fresh->d;
+        $resetMethod = $plan->reset_traffic_method;
+        if ($resetMethod === Plan::RESET_TRAFFIC_FOLLOW_SYSTEM) {
+            $resetMethod = (int) admin_setting('reset_traffic_method', Plan::RESET_TRAFFIC_MONTHLY);
+            if ($resetMethod === Plan::RESET_TRAFFIC_NEVER) {
+                $resetMethod = Plan::RESET_TRAFFIC_MONTHLY;
+            }
+        }
 
-        $plan = Plan::query()->find($fresh->plan_id);
-        $nextResetTime = $this->calculateNextResetTimeForPlan($plan, $fresh->expired_at);
+        $from = $afterTs !== null
+            ? Carbon::createFromTimestamp($afterTs, config('app.timezone'))
+            : Carbon::now(config('app.timezone'));
 
-        $fresh->forceFill([
-          'u' => 0,
-          'd' => 0,
-          'next_reset_at' => $nextResetTime ? $nextResetTime->timestamp : null,
-        ])->save();
+        return match ($resetMethod) {
+            Plan::RESET_TRAFFIC_FIRST_DAY_MONTH => $this->getNextMonthFirstDay($from),
+            Plan::RESET_TRAFFIC_MONTHLY => $this->getNextMonthlyResetAt($expiredAt, $from),
+            Plan::RESET_TRAFFIC_FIRST_DAY_YEAR => $this->getNextYearFirstDay($from),
+            Plan::RESET_TRAFFIC_YEARLY => $this->getNextYearlyResetAt($expiredAt, $from),
+            default => null,
+        };
+    }
 
-        // 实例重置同步刷新 user.last_reset_at：TrafficFetchJob 的 reportTs
-        // 防回拨依赖它丢弃重置前收到的 report。用 query 更新，不触发 User 事件。
-        User::query()->whereKey($fresh->user_id)->update(['last_reset_at' => $now]);
+    private function getNextMonthFirstDay(Carbon $from): Carbon
+    {
+        return $from->copy()->startOfMonth()->addMonth();
+    }
 
-        TrafficResetLog::create([
-          'user_id' => $fresh->user_id,
-          'reset_type' => $this->getResetTypeFromPlan($plan),
-          'reset_time' => now(),
-          'old_upload' => $oldUpload,
-          'old_download' => $oldDownload,
-          'old_total' => $oldUpload + $oldDownload,
-          'new_upload' => 0,
-          'new_download' => 0,
-          'new_total' => 0,
-          'trigger_source' => $triggerSource,
-          'metadata' => [
-            'user_plan_id' => $fresh->id,
-            'plan_id' => $fresh->plan_id,
-          ],
+    private function getNextMonthlyResetAt(int $expiredAt, Carbon $from): Carbon
+    {
+        $expired = Carbon::createFromTimestamp($expiredAt, config('app.timezone'));
+        $resetDay = $expired->day;
+        $resetTime = [$expired->hour, $expired->minute, $expired->second];
+
+        $target = $from->copy()->day(1)->setTime(...$resetTime);
+        $lastDay = $target->daysInMonth;
+        $target = $from->copy()->startOfMonth()->day(min($resetDay, $lastDay))->setTime(...$resetTime);
+        if ($target->timestamp > $from->timestamp) {
+            return $target;
+        }
+        $nextMonth = $from->copy()->startOfMonth()->addMonth();
+        $lastDay = $nextMonth->daysInMonth;
+        return $nextMonth->day(min($resetDay, $lastDay))->setTime(...$resetTime);
+    }
+
+    private function getNextYearFirstDay(Carbon $from): Carbon
+    {
+        return $from->copy()->startOfYear()->addYear();
+    }
+
+    private function getNextYearlyResetAt(int $expiredAt, Carbon $from): Carbon
+    {
+        $expired = Carbon::createFromTimestamp($expiredAt, config('app.timezone'));
+        $resetMonth = $expired->month;
+        $resetDay = $expired->day;
+        $resetTime = [$expired->hour, $expired->minute, $expired->second];
+
+        $base = $from->copy()->startOfYear()->month($resetMonth);
+        $lastDay = $base->daysInMonth;
+        $target = $base->day(min($resetDay, $lastDay))->setTime(...$resetTime);
+        if ($target->timestamp > $from->timestamp) {
+            return $target;
+        }
+        $nextYear = $from->copy()->startOfYear()->addYear()->month($resetMonth);
+        $lastDay = $nextYear->daysInMonth;
+        return $nextYear->day(min($resetDay, $lastDay))->setTime(...$resetTime);
+    }
+
+    private function getResetTypeFromPlan(?Plan $plan): string
+    {
+        if (!$plan) {
+            return TrafficResetLog::TYPE_MANUAL;
+        }
+        $resetMethod = $plan->reset_traffic_method;
+        if ($resetMethod === Plan::RESET_TRAFFIC_FOLLOW_SYSTEM) {
+            $resetMethod = (int) admin_setting('reset_traffic_method', Plan::RESET_TRAFFIC_MONTHLY);
+        }
+        return match ($resetMethod) {
+            Plan::RESET_TRAFFIC_FIRST_DAY_MONTH => TrafficResetLog::TYPE_FIRST_DAY_MONTH,
+            Plan::RESET_TRAFFIC_MONTHLY => TrafficResetLog::TYPE_MONTHLY,
+            Plan::RESET_TRAFFIC_FIRST_DAY_YEAR => TrafficResetLog::TYPE_FIRST_DAY_YEAR,
+            Plan::RESET_TRAFFIC_YEARLY => TrafficResetLog::TYPE_YEARLY,
+            default => TrafficResetLog::TYPE_MANUAL,
+        };
+    }
+
+    private function clearUserCache(User $user): void
+    {
+        foreach ([
+            "user_traffic_{$user->id}",
+            "user_reset_status_{$user->id}",
+            "user_subscription_{$user->token}",
+        ] as $key) {
+            Cache::forget($key);
+        }
+    }
+
+    /**
+     * 定时批量检查：动态判断所有持有套餐的用户（不再按 next_reset_at 列筛选）。
+     */
+    public function batchCheckReset(int $batchSize = 100, ?callable $progressCallback = null): array
+    {
+        $startTime = microtime(true);
+        $totalResetCount = 0;
+        $totalProcessedCount = 0;
+        $batchNumber = 1;
+        $errors = [];
+        $lastProcessedId = 0;
+
+        HookManager::call('traffic.batch_reset.before', [
+            'batch_size' => $batchSize,
         ]);
 
-        return true;
-      });
-    } catch (\Exception $e) {
-      Log::error(__('traffic_reset.reset_failed'), [
-        'user_plan_id' => $instance->id,
-        'user_id' => $userId,
-        'error' => $e->getMessage(),
-        'trigger_source' => $triggerSource,
-      ]);
+        try {
+            do {
+                $users = User::query()
+                    ->where('id', '>', $lastProcessedId)
+                    ->where('banned', 0)
+                    ->whereNotNull('plans')
+                    ->orderBy('id')
+                    ->limit($batchSize)
+                    ->get();
 
-      return false;
-    }
+                if ($users->isEmpty()) {
+                    break;
+                }
 
-    if ($resetDone) {
-      // 事务外：清缓存、调钩子、通知节点把恢复可用的用户加回去。
-      // 传 User 模型给钩子/缓存清理，保持与单套餐一致的形态。
-      $user = User::query()->whereKey($userId)->first(['id', 'token']);
-      if ($user) {
-        $this->clearUserCache($user);
-        HookManager::call('traffic.reset.after', $user);
-      }
-      // 主表已无套餐列：实例清零后无需回写，读侧由 User accessor 实时聚合。
-      NodeUserSyncJob::dispatch($userId, 'updated');
-    }
+                if ($progressCallback) {
+                    $progressCallback([
+                        'batch_number' => $batchNumber,
+                        'batch_size' => $users->count(),
+                        'total_processed' => $totalProcessedCount,
+                    ]);
+                }
 
-    return $resetDone;
-  }
+                foreach ($users as $user) {
+                    try {
+                        if ($this->checkAndReset($user, TrafficResetLog::SOURCE_CRON)) {
+                            $totalResetCount++;
+                        }
+                        $totalProcessedCount++;
+                        $lastProcessedId = $user->id;
+                    } catch (\Exception $e) {
+                        $error = [
+                            'user_id' => $user->id,
+                            'email' => $user->email,
+                            'error' => $e->getMessage(),
+                            'batch' => $batchNumber,
+                            'timestamp' => now()->toDateTimeString(),
+                        ];
+                        $errors[] = $error;
+                        Log::error('User traffic reset failed', $error);
+                        $totalProcessedCount++;
+                        $lastProcessedId = $user->id;
+                    }
+                }
 
-  /**
-   * 实例是否到重置点：有效（未到期）且 next_reset_at 已到。
-   * 过期行即使 next_reset_at 到期也不动（等续购按新周期复用）。
-   */
-  public function shouldResetInstance(UserPlan $instance, ?int $now = null): bool
-  {
-    $now ??= time();
-
-    return $instance->kind === UserPlanKind::Cycle
-      && $instance->isActive($now)
-      && $instance->next_reset_at !== null
-      && (int) $instance->next_reset_at <= $now;
-  }
-
-  /**
-   * Calculate the next traffic reset time for a user.
-   */
-  public function calculateNextResetTime(User $user): ?Carbon
-  {
-    if (!$user->plan) {
-      return null;
-    }
-
-    return $this->calculateNextResetTimeForPlan($user->plan, $user->expired_at);
-  }
-
-  /**
-   * 按 (plan, expired_at) 计算下次重置时间。
-   * 多套餐实例重置与订单开通共用此入口：cycle 行按各自 expired_at 锚定周期。
-   */
-  public function calculateNextResetTimeForPlan(?Plan $plan, ?int $expiredAt): ?Carbon
-  {
-    if (
-      !$plan
-      || $plan->reset_traffic_method === Plan::RESET_TRAFFIC_NEVER
-      || ($plan->reset_traffic_method === Plan::RESET_TRAFFIC_FOLLOW_SYSTEM
-        && (int) admin_setting('reset_traffic_method', Plan::RESET_TRAFFIC_MONTHLY) === Plan::RESET_TRAFFIC_NEVER)
-      || $expiredAt === NULL
-    ) {
-      return null;
-    }
-
-    $resetMethod = $plan->reset_traffic_method;
-
-    if ($resetMethod === Plan::RESET_TRAFFIC_FOLLOW_SYSTEM) {
-      $resetMethod = (int) admin_setting('reset_traffic_method', Plan::RESET_TRAFFIC_MONTHLY);
-      if ($resetMethod === Plan::RESET_TRAFFIC_NEVER) {
-        // plan 显式跟随但系统未配置有效方式：退回按月（与历史默认一致），
-        // 避免新购/重置后 next_reset_at 为空导致 cron 永远扫不到该实例。
-        // 注：FOLLOW_SYSTEM 常量即 null，DB 取出已是 int，此处只拦 NEVER。
-        $resetMethod = Plan::RESET_TRAFFIC_MONTHLY;
-      }
-    }
-
-    $now = Carbon::now(config('app.timezone'));
-
-    return match ($resetMethod) {
-      Plan::RESET_TRAFFIC_FIRST_DAY_MONTH => $this->getNextMonthFirstDay($now),
-      Plan::RESET_TRAFFIC_MONTHLY => $this->getNextMonthlyResetAt($expiredAt, $now),
-      Plan::RESET_TRAFFIC_FIRST_DAY_YEAR => $this->getNextYearFirstDay($now),
-      Plan::RESET_TRAFFIC_YEARLY => $this->getNextYearlyResetAt($expiredAt, $now),
-      default => null,
-    };
-  }
-
-  /**
-   * Get the first day of the next month.
-   */
-  private function getNextMonthFirstDay(Carbon $from): Carbon
-  {
-    return $from->copy()->addMonth()->startOfMonth();
-  }
-
-  /**
-   * Get the next monthly reset time based on the user's expiration date.
-   *
-   * Logic:
-   * 1. If the user has no expiration date, reset on the 1st of each month.
-   * 2. If the user has an expiration date, use the day of that date as the monthly reset day.
-   * 3. Prioritize the reset day in the current month if it has not passed yet.
-   * 4. Handle cases where the day does not exist in a month (e.g., 31st in February).
-   */
-  /**
-   * Get the next monthly reset time anchored at the given expiration timestamp.
-   *
-   * Logic:
-   * 1. If the user has no expiration date, reset on the 1st of each month.
-   * 2. If the user has an expiration date, use the day of that date as the monthly reset day.
-   * 3. Prioritize the reset day in the current month if it has not passed yet.
-   * 4. Handle cases where the day does not exist in a month (e.g., 31st in February).
-   */
-  private function getNextMonthlyResetAt(int $expiredAt, Carbon $from): Carbon
-  {
-    $expired = Carbon::createFromTimestamp($expiredAt, config('app.timezone'));
-    $resetDay = $expired->day;
-    $resetTime = [$expired->hour, $expired->minute, $expired->second];
-    
-    $currentMonthTarget = $from->copy()->day($resetDay)->setTime(...$resetTime);
-    if ($currentMonthTarget->timestamp > $from->timestamp) {
-      return $currentMonthTarget;
-    }
-    
-    $nextMonthTarget = $from->copy()->startOfMonth()->addMonths(1)->day($resetDay)->setTime(...$resetTime);
-    
-    if ($nextMonthTarget->month !== ($from->month % 12) + 1) {
-      $nextMonth = ($from->month % 12) + 1;
-      $nextYear = $from->year + ($from->month === 12 ? 1 : 0);
-      $lastDayOfNextMonth = Carbon::create($nextYear, $nextMonth, 1)->endOfMonth()->day;
-      $targetDay = min($resetDay, $lastDayOfNextMonth);
-      $nextMonthTarget = Carbon::create($nextYear, $nextMonth, $targetDay)->setTime(...$resetTime);
-    }
-    
-    return $nextMonthTarget;
-  }
-
-  /**
-   * Get the first day of the next year.
-   */
-  private function getNextYearFirstDay(Carbon $from): Carbon
-  {
-    return $from->copy()->addYear()->startOfYear();
-  }
-
-  /**
-   * Get the next yearly reset time based on the user's expiration date.
-   *
-   * Logic:
-   * 1. If the user has no expiration date, reset on January 1st of each year.
-   * 2. If the user has an expiration date, use the month and day of that date as the yearly reset date.
-   * 3. Prioritize the reset date in the current year if it has not passed yet.
-   * 4. Handle the case of February 29th in a leap year.
-   */
-  /**
-   * Get the next yearly reset time anchored at the given expiration timestamp.
-   *
-   * Logic:
-   * 1. If the user has no expiration date, reset on January 1st of each year.
-   * 2. If the user has an expiration date, use the month and day of that date as the yearly reset date.
-   * 3. Prioritize the reset date in the current year if it has not passed yet.
-   * 4. Handle the case of February 29th in a leap year.
-   */
-  private function getNextYearlyResetAt(int $expiredAt, Carbon $from): Carbon
-  {
-    $expired = Carbon::createFromTimestamp($expiredAt, config('app.timezone'));
-    $resetMonth = $expired->month;
-    $resetDay = $expired->day;
-    $resetTime = [$expired->hour, $expired->minute, $expired->second];
-
-    $currentYearTarget = $from->copy()->month($resetMonth)->day($resetDay)->setTime(...$resetTime);
-    if ($currentYearTarget->timestamp > $from->timestamp) {
-      return $currentYearTarget;
-    }
-    
-    $nextYearTarget = $from->copy()->startOfYear()->addYears(1)->month($resetMonth)->day($resetDay)->setTime(...$resetTime);
-    
-    if ($nextYearTarget->month !== $resetMonth) {
-      $nextYear = $from->year + 1;
-      $lastDayOfMonth = Carbon::create($nextYear, $resetMonth, 1)->endOfMonth()->day;
-      $targetDay = min($resetDay, $lastDayOfMonth);
-      $nextYearTarget = Carbon::create($nextYear, $resetMonth, $targetDay)->setTime(...$resetTime);
-    }
-    
-    return $nextYearTarget;
-  }
-
-
-  /**
-   * Get the reset type from the user's plan.
-   */
-  private function getResetTypeFromPlan(?Plan $plan): string
-  {
-    if (!$plan) {
-      return TrafficResetLog::TYPE_MANUAL;
-    }
-
-    $resetMethod = $plan->reset_traffic_method;
-
-    if ($resetMethod === Plan::RESET_TRAFFIC_FOLLOW_SYSTEM) {
-      $resetMethod = (int) admin_setting('reset_traffic_method', Plan::RESET_TRAFFIC_MONTHLY);
-    }
-
-    return match ($resetMethod) {
-      Plan::RESET_TRAFFIC_FIRST_DAY_MONTH => TrafficResetLog::TYPE_FIRST_DAY_MONTH,
-      Plan::RESET_TRAFFIC_MONTHLY => TrafficResetLog::TYPE_MONTHLY,
-      Plan::RESET_TRAFFIC_FIRST_DAY_YEAR => TrafficResetLog::TYPE_FIRST_DAY_YEAR,
-      Plan::RESET_TRAFFIC_YEARLY => TrafficResetLog::TYPE_YEARLY,
-      Plan::RESET_TRAFFIC_NEVER => TrafficResetLog::TYPE_MANUAL,
-      default => TrafficResetLog::TYPE_MANUAL,
-    };
-  }
-
-  /**
-   * Clear user-related cache.
-   */
-  private function clearUserCache(User $user): void
-  {
-    $cacheKeys = [
-      "user_traffic_{$user->id}",
-      "user_reset_status_{$user->id}",
-      "user_subscription_{$user->token}",
-    ];
-
-    foreach ($cacheKeys as $key) {
-      Cache::forget($key);
-    }
-  }
-
-  /**
-   * Batch check and reset users. Processes all eligible users in batches.
-   */
-  public function batchCheckReset(int $batchSize = 100, ?callable $progressCallback = null): array
-  {
-    $startTime = microtime(true);
-    $totalResetCount = 0;
-    $totalProcessedCount = 0;
-    $batchNumber = 1;
-    $errors = [];
-    $lastProcessedId = 0;
-
-    HookManager::call('traffic.batch_reset.before', [
-      'batch_size' => $batchSize,
-    ]);
-
-    try {
-      do {
-        $users = User::where('next_reset_at', '<=', time())
-          ->whereNotNull('next_reset_at')
-          ->where('id', '>', $lastProcessedId)
-          ->where(function ($query) {
-            $query->where('expired_at', '>', time())
-              ->orWhereNull('expired_at');
-          })
-          ->where('banned', 0)
-          ->whereNotNull('plan_id')
-          ->orderBy('id')
-          ->limit($batchSize)
-          ->get();
-
-        if ($users->isEmpty()) {
-          break;
-        }
-
-        $batchResetCount = 0;
-
-        if ($progressCallback) {
-          $progressCallback([
-            'batch_number' => $batchNumber,
-            'batch_size' => $users->count(),
-            'total_processed' => $totalProcessedCount,
-          ]);
-        }
-
-        foreach ($users as $user) {
-          try {
-            if ($this->checkAndReset($user, TrafficResetLog::SOURCE_CRON)) {
-              $batchResetCount++;
-              $totalResetCount++;
-            }
-            $totalProcessedCount++;
-            $lastProcessedId = $user->id;
-          } catch (\Exception $e) {
-            $error = [
-              'user_id' => $user->id,
-              'email' => $user->email,
-              'error' => $e->getMessage(),
-              'batch' => $batchNumber,
-              'timestamp' => now()->toDateTimeString(),
+                $batchNumber++;
+                if ($batchNumber % 10 === 0) {
+                    gc_collect_cycles();
+                }
+                if ($batchNumber % 5 === 0) {
+                    usleep(100000);
+                }
+            } while (true);
+        } catch (\Exception $e) {
+            Log::error('Batch traffic reset task failed with an exception', [
+                'error' => $e->getMessage(),
+                'trace' => $e->getTraceAsString(),
+                'total_processed' => $totalProcessedCount,
+                'total_reset' => $totalResetCount,
+                'last_processed_id' => $lastProcessedId,
+            ]);
+            $errors[] = [
+                'type' => 'system_error',
+                'error' => $e->getMessage(),
+                'batch' => $batchNumber,
+                'last_processed_id' => $lastProcessedId,
+                'timestamp' => now()->toDateTimeString(),
             ];
-            $batchErrors[] = $error;
-            $errors[] = $error;
-
-            Log::error('User traffic reset failed', $error);
-
-            $totalProcessedCount++;
-            $lastProcessedId = $user->id;
-          }
         }
 
-        $batchNumber++;
+        $result = [
+            'total_processed' => $totalProcessedCount,
+            'total_reset' => $totalResetCount,
+            'total_batches' => max(0, $batchNumber - 1),
+            'error_count' => count($errors),
+            'errors' => $errors,
+            'duration' => round(microtime(true) - $startTime, 2),
+            'batch_size' => $batchSize,
+            'last_processed_id' => $lastProcessedId,
+            'completed_at' => now()->toDateTimeString(),
+        ];
 
-        if ($batchNumber % 10 === 0) {
-          gc_collect_cycles();
+        HookManager::call('traffic.batch_reset.after', $result);
+        return $result;
+    }
+
+    /**
+     * 重置时间实时计算，无需写入初始值。
+     */
+    public function setInitialResetTime(User $user): void
+    {
+    }
+
+    public function getUserResetHistory(User $user, int $limit = 10): \Illuminate\Database\Eloquent\Collection
+    {
+        return $user->trafficResetLogs()
+            ->orderBy('reset_time', 'desc')
+            ->limit($limit)
+            ->get();
+    }
+
+    public function canReset(User $user): bool
+    {
+        if ($user->banned) {
+            return false;
         }
+        return !empty($user->getActivePlanEntries());
+    }
 
-        if ($batchNumber % 5 === 0) {
-          usleep(100000);
+    public function manualReset(User $user, array $metadata = []): bool
+    {
+        if ($user->banned) {
+            return false;
         }
-
-      } while (true);
-
-    } catch (\Exception $e) {
-      Log::error('Batch traffic reset task failed with an exception', [
-        'error' => $e->getMessage(),
-        'trace' => $e->getTraceAsString(),
-        'total_processed' => $totalProcessedCount,
-        'total_reset' => $totalResetCount,
-        'last_processed_id' => $lastProcessedId,
-      ]);
-
-      $errors[] = [
-        'type' => 'system_error',
-        'error' => $e->getMessage(),
-        'batch' => $batchNumber,
-        'last_processed_id' => $lastProcessedId,
-        'timestamp' => now()->toDateTimeString(),
-      ];
+        $reset = false;
+        foreach ($user->getActivePlanEntries() as $entry) {
+            if ($this->resetEntry($user->id, $entry->plan_id, TrafficResetLog::SOURCE_MANUAL, true)) {
+                $reset = true;
+            }
+        }
+        return $reset;
     }
-
-    $totalDuration = round(microtime(true) - $startTime, 2);
-
-    $result = [
-      'total_processed' => $totalProcessedCount,
-      'total_reset' => $totalResetCount,
-      'total_batches' => $batchNumber - 1,
-      'error_count' => count($errors),
-      'errors' => $errors,
-      'duration' => $totalDuration,
-      'batch_size' => $batchSize,
-      'last_processed_id' => $lastProcessedId,
-      'completed_at' => now()->toDateTimeString(),
-    ];
-
-    HookManager::call('traffic.batch_reset.after', $result);
-
-    return $result;
-  }
-
-  /**
-   * Set the initial reset time for a new user.
-   */
-  public function setInitialResetTime(User $user): void
-  {
-    if ($user->next_reset_at !== null) {
-      return;
-    }
-
-    $nextResetTime = $this->calculateNextResetTime($user);
-
-    if ($nextResetTime) {
-      $user->update(['next_reset_at' => $nextResetTime->timestamp]);
-    }
-  }
-
-  /**
-   * Get the user's traffic reset history.
-   */
-  public function getUserResetHistory(User $user, int $limit = 10): \Illuminate\Database\Eloquent\Collection
-  {
-    return $user->trafficResetLogs()
-      ->orderBy('reset_time', 'desc')
-      ->limit($limit)
-      ->get();
-  }
-
-  /**
-   * Check if the user is eligible for traffic reset.
-   */
-  public function canReset(User $user): bool
-  {
-    if ($user->banned) {
-      return false;
-    }
-    $query = UserPlan::query()
-      ->where('user_id', $user->id)
-      ->where('kind', UserPlan::KIND_CYCLE);
-    UserPlan::applyActive($query, time());
-
-    return $query->exists();
-  }
-
-  /**
-   * Manually reset a user's traffic (Admin function).
-   */
-  public function manualReset(User $user, array $metadata = []): bool
-  {
-    // 手动重置该用户全部有效 cycle 行（force=true，耗尽实例同样生效）；
-    // pack 行不清零。
-    if ($user->banned) {
-      return false;
-    }
-    $now = time();
-    $rows = UserPlan::query()
-      ->where('user_id', $user->id)
-      ->where('kind', UserPlan::KIND_CYCLE)
-      ->orderBy('id')
-      ->get()
-      ->filter(fn (UserPlan $row) => $row->isActive($now))
-      ->values();
-    $reset = false;
-    foreach ($rows as $row) {
-      if ($this->resetInstance($row, TrafficResetLog::SOURCE_MANUAL, true)) {
-        $reset = true;
-      }
-    }
-
-    return $reset;
-  }
 }

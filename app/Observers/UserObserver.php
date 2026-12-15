@@ -6,9 +6,7 @@ use App\Jobs\NodeUserSyncJob;
 use App\Models\User;
 
 /**
- * v2_user 只保留账号字段；套餐字段已迁 v2_user_plan。
- * 套餐变更（开通/续费/重置/编辑）由各写路径显式派发 NodeUserSyncJob，
- * 此处只处理账号级字段（uuid/banned）变更。
+ * v2_user 套餐数据保存在 plans JSON 列；套餐变更触发节点同步。
  */
 class UserObserver
 {
@@ -16,7 +14,7 @@ class UserObserver
 
   public function updated(User $user): void
   {
-    if ($user->wasChanged(['uuid', 'banned'])) {
+    if ($user->wasChanged(['uuid', 'banned', 'plans'])) {
       NodeUserSyncJob::dispatch($user->id, 'updated');
     }
   }

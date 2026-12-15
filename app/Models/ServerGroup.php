@@ -27,11 +27,6 @@ class ServerGroup extends Model
     /**
      * 该组下的套餐实例（v2_user 已无 group_id 列）。
      */
-    public function userPlans(): HasMany
-    {
-        return $this->hasMany(UserPlan::class, 'group_id', 'id');
-    }
-
     public function servers()
     {
         // 同时匹配字符串和整型两种存储形式，避免 JSON_CONTAINS 类型不匹配

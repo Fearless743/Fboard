@@ -56,6 +56,13 @@ class TrafficFetchJob implements ShouldQueue
         $reportTs = (int) ($this->reportTs ?: time());
         $now = time();
         $touched = [];
+        // 节点流量只扣该节点所属权限组的套餐；未配置分组时保持兼容（全部有效套餐）。
+        $serverGroupIds = $this->server['group_ids'] ?? [];
+        if (is_string($serverGroupIds)) {
+            $decodedGroups = json_decode($serverGroupIds, true);
+            $serverGroupIds = is_array($decodedGroups) ? $decodedGroups : [];
+        }
+        $serverGroupIds = array_values(array_unique(array_map('intval', (array) $serverGroupIds)));
 
         foreach ($this->data as $uid => $v) {
             $uid = (int) $uid;
@@ -65,7 +72,7 @@ class TrafficFetchJob implements ShouldQueue
                 continue;
             }
 
-            $charged = DB::transaction(function () use ($uid, $uInc, $dInc, $reportTs, $now) {
+            $charged = DB::transaction(function () use ($uid, $uInc, $dInc, $reportTs, $now, $serverGroupIds) {
                 $row = DB::table('v2_user')->where('id', $uid)->lockForUpdate()->first();
                 if (!$row) {
                     return false;
@@ -79,6 +86,12 @@ class TrafficFetchJob implements ShouldQueue
                     }
                 }
                 $active = array_values(array_filter($entries, fn (UserPlan $p) => $p->isActive($now)));
+                if (!empty($serverGroupIds)) {
+                    $active = array_values(array_filter(
+                        $active,
+                        fn (UserPlan $p) => in_array($p->group_id, $serverGroupIds, true)
+                    ));
+                }
                 if (empty($active)) {
                     return false;
                 }

@@ -259,4 +259,33 @@ class UserPlanJsonTest extends TestCase
         $this->assertArrayNotHasKey('exhausted_at', $list[0]);
         $this->assertArrayNotHasKey('next_reset_at', $list[0]);
     }
+
+    public function test_traffic_deduction_respects_node_groups(): void
+    {
+        admin_setting(['multi_plan_enable' => 1, 'multi_plan_user_sort_enable' => 0]);
+        [$user, $planA, $planB, $group] = $this->seedBasics();
+        $group2 = new ServerGroup();
+        $group2->forceFill(['name' => 'g2', 'created_at' => time(), 'updated_at' => time()]);
+        $group2->save();
+        $now = time();
+        $user->putPlanEntries([
+            $this->entry($planA->id, $group->id, ['transfer_enable' => 100, 'expired_at' => $now + 30 * 86400]),
+            $this->entry($planB->id, $group2->id, ['transfer_enable' => 1000, 'expired_at' => $now + 86400]),
+        ]);
+        $user->save();
+
+        // 节点只属于 group2：只扣 group2 的套餐，即使它的 sort_order/到期更晚
+        Redis::shouldReceive('sadd')->once();
+        (new TrafficFetchJob(['rate' => 1, 'group_ids' => [$group2->id]], [$user->id => [50, 50]], 'vmess', time()))->handle();
+        $user->refresh();
+        $this->assertSame(0, $user->getPlanEntry($planA->id)->u + $user->getPlanEntry($planA->id)->d);
+        $this->assertSame(100, $user->getPlanEntry($planB->id)->u + $user->getPlanEntry($planB->id)->d);
+
+        // 节点属于 group：超出的部分记在该组套餐上，不串扣 group2 套餐
+        Redis::shouldReceive('sadd')->once();
+        (new TrafficFetchJob(['rate' => 1, 'group_ids' => [$group->id]], [$user->id => [70, 60]], 'vmess', time()))->handle();
+        $user->refresh();
+        $this->assertSame(130, $user->getPlanEntry($planA->id)->u + $user->getPlanEntry($planA->id)->d);
+        $this->assertSame(100, $user->getPlanEntry($planB->id)->u + $user->getPlanEntry($planB->id)->d);
+    }
 }

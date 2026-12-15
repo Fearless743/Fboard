@@ -167,7 +167,7 @@ class GiftCardService
                 'template_name' => $this->template->name,
                 'sync_user_id' => $redeemedUserId,
             ];
-        });
+        }, 3);
     }
 
     /**
@@ -370,7 +370,8 @@ class GiftCardService
             return null;
         }
 
-        $inviteUser = User::find($this->user->invite_user_id);
+        // 行锁：并发兑换/下单/流量上报时，邀请人的 plans 读改写不得丢失更新。
+        $inviteUser = User::query()->lockForUpdate()->find($this->user->invite_user_id);
         if (!$inviteUser) {
             return null;
         }

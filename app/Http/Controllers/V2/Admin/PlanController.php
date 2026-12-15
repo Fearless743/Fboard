@@ -97,7 +97,12 @@ class PlanController extends Controller
                     $quota = (int) $params['transfer_enable'] * 1073741824;
                     User::query()->whereNotNull('plans')->orderBy('id')->chunkById(500, function ($users) use ($plan, $params, $quota) {
                         foreach ($users as $user) {
-                            $entries = $user->getPlanEntries();
+                            // 逐行加锁后再读改写 plans，避免覆盖并发流量扣减/其它订单写入。
+                            $locked = User::query()->whereKey($user->id)->lockForUpdate()->first();
+                            if (!$locked) {
+                                continue;
+                            }
+                            $entries = $locked->getPlanEntries();
                             $changed = false;
                             foreach ($entries as $entry) {
                                 if ($entry->plan_id === (int) $plan->id) {
@@ -110,8 +115,8 @@ class PlanController extends Controller
                                 }
                             }
                             if ($changed) {
-                                $user->putPlanEntries($entries);
-                                $user->save();
+                                $locked->putPlanEntries($entries);
+                                $locked->save();
                             }
                         }
                     });
@@ -198,14 +203,28 @@ class PlanController extends Controller
 
         DB::beginTransaction();
         try {
-            // 解除该套餐的用户记录后再删套餐（已校验无活跃实例）。
+            // 解除该套餐的用户记录后再删套餐（事务内加锁并二次确认无活跃实例）。
             User::query()->whereNotNull('plans')->orderBy('id')->chunkById(500, function ($users) use ($planId) {
                 foreach ($users as $user) {
-                    $entries = $user->getPlanEntries();
+                    $locked = User::query()->whereKey($user->id)->lockForUpdate()->first();
+                    if (!$locked) {
+                        continue;
+                    }
+                    $entries = $locked->getPlanEntries();
+                    $entry = null;
+                    foreach ($entries as $e) {
+                        if ($e->plan_id === (int) $planId) {
+                            $entry = $e;
+                            break;
+                        }
+                    }
+                    if ($entry && $entry->isActive(time())) {
+                        throw new \RuntimeException('该订阅下存在用户无法删除');
+                    }
                     $filtered = array_values(array_filter($entries, fn ($e) => $e->plan_id !== (int) $planId));
                     if (count($filtered) !== count($entries)) {
-                        $user->putPlanEntries($filtered);
-                        $user->save();
+                        $locked->putPlanEntries($filtered);
+                        $locked->save();
                     }
                 }
             });

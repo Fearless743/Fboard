@@ -96,7 +96,7 @@ class TrafficResetService
                 ]);
 
                 return true;
-            });
+            }, 3);
         } catch (\Exception $e) {
             Log::error(__('traffic_reset.reset_failed'), [
                 'user_id' => $userId,

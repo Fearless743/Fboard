@@ -134,7 +134,7 @@ class TrafficFetchJob implements ShouldQueue
                     't' => $now,
                 ]);
                 return true;
-            });
+            }, 3);
 
             if ($charged) {
                 $touched[] = $uid;

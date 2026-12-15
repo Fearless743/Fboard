@@ -439,7 +439,7 @@ class UserController extends Controller
                 if (!UserPlan::isEnabled() && !$request->exists('plans') && empty($params['clear_plans'])) {
                     $this->applyLegacyPlanFields($locked, $params);
                 }
-            });
+            }, 3);
 
             // 管理端实例 diff 不走 observer（只改实例表），显式通知节点。
             if ($request->exists('plans') || !empty($params['clear_plans'])) {

@@ -300,7 +300,7 @@ class UserController extends Controller
             }
             $locked->putPlanEntries($entries);
             $locked->save();
-        });
+        }, 3);
 
         return $this->success(true);
     }

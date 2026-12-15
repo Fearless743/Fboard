@@ -186,7 +186,7 @@ class OrderService
                 throw new \RuntimeException('订单信息保存失败');
             }
             $opened = true;
-        });
+        }, 3);
 
         if (!$opened) {
             // 幂等：已是 COMPLETED 时不重复触发事件/钩子副作用

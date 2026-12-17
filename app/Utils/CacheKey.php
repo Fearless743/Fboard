@@ -4,6 +4,9 @@ namespace App\Utils;
 
 class CacheKey
 {
+    /** @var array<string, bool> 键名模式匹配结果记忆表 */
+    private static array $patternCache = [];
+
     // 核心缓存键定义
     const CORE_KEYS = [
         'EMAIL_VERIFY_CODE' => '邮箱验证码',
@@ -56,15 +59,22 @@ class CacheKey
 
     /**
      * 检查键名是否匹配允许的模式
+     *
+     * 结果按「键模板」记忆化：节点列表一次要拼上千个缓存键，模板只有几十种，
+     * 每次都跑 8 条正则纯属浪费。键模板本身是静态字符串，缓存不会过期。
      */
     private static function matchesPattern(string $key): bool
     {
+        if (isset(self::$patternCache[$key])) {
+            return self::$patternCache[$key];
+        }
+
         foreach (self::ALLOWED_PATTERNS as $pattern) {
             $regex = '/^' . str_replace('*', '[A-Za-z0-9_]+', $pattern) . '$/';
             if (preg_match($regex, $key)) {
-                return true;
+                return self::$patternCache[$key] = true;
             }
         }
-        return false;
+        return self::$patternCache[$key] = false;
     }
 }

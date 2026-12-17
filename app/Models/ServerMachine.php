@@ -6,6 +6,7 @@ use App\Traits\HasPinyinSearch;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Support\Str;
+use App\Models\Concerns\SerializesAttributesFast;
 
 /**
  * App\Models\ServerMachine
@@ -24,6 +25,7 @@ use Illuminate\Support\Str;
  */
 class ServerMachine extends Model
 {
+    use SerializesAttributesFast;
     use HasPinyinSearch;
 
     protected $table = 'v2_server_machine';

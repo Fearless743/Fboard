@@ -4,9 +4,11 @@ namespace App\Models;
 
 use App\Traits\HasPinyinSearch;
 use Illuminate\Database\Eloquent\Model;
+use App\Models\Concerns\SerializesAttributesFast;
 
 class Notice extends Model
 {
+    use SerializesAttributesFast;
     use HasPinyinSearch;
 
     protected $table = 'v2_notice';

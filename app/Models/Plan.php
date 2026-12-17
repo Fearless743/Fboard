@@ -9,6 +9,7 @@ use InvalidArgumentException;
 use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Relations\HasOne;
 use App\Traits\HasPinyinSearch;
+use App\Models\Concerns\SerializesAttributesFast;
 
 /**
  * App\Models\Plan
@@ -36,6 +37,7 @@ use App\Traits\HasPinyinSearch;
  */
 class Plan extends Model
 {
+    use SerializesAttributesFast;
     use HasFactory;
     use HasPinyinSearch;
 

@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
+use App\Models\Concerns\SerializesAttributesFast;
 
 /**
  * App\Models\StatUser
@@ -18,6 +19,7 @@ use Illuminate\Database\Eloquent\Model;
  */
 class StatUser extends Model
 {
+    use SerializesAttributesFast;
     protected $table = 'v2_stat_user';
     protected $dateFormat = 'U';
     protected $guarded = ['id'];

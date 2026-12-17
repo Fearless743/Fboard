@@ -7,6 +7,7 @@ use App\Jobs\SendTelegramJob;
 use App\Models\User;
 use App\Services\Plugin\HookManager;
 use Illuminate\Http\Client\PendingRequest;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 
@@ -57,6 +58,54 @@ class TelegramService
     public function getMe(): object
     {
         return $this->request('getMe');
+    }
+
+    /**
+     * 读取 Bot 自身信息（带缓存）。
+     *
+     * 前端拉取 Bot 用户名只是展示用途，Bot 的 username 对同一 token 是稳定值。
+     * 原先每次请求都打一次 Telegram API（timeout 30s × retry 3），网络不通时
+     * 单次接口耗时可达数十秒；这里按 bot token 缓存成功结果，并用短超时快速失败。
+     */
+    public function getMeCached(int $ttlSeconds = 3600): object
+    {
+        $cacheKey = 'telegram:getMe:' . md5($this->apiUrl);
+
+        $cached = Cache::get($cacheKey);
+        if (is_array($cached) && isset($cached['username'])) {
+            return (object) ['ok' => true, 'result' => (object) $cached];
+        }
+
+        // 最近失败过就快速失败，避免前端轮询把 3s 超时叠加成雪崩
+        if (Cache::get($cacheKey . ':failed')) {
+            throw new ApiException('Telegram 服务错误: 最近请求失败，稍后重试');
+        }
+
+        // 展示型读取不值得等 30s × 3 次重试：单独用一个短超时请求
+        try {
+            $response = Http::timeout(3)
+                ->withHeaders(['Accept' => 'application/json'])
+                ->get($this->apiUrl . 'getMe');
+        } catch (\Throwable $e) {
+            Cache::put($cacheKey . ':failed', 1, 60);
+            throw new ApiException('Telegram 服务错误: ' . $e->getMessage());
+        }
+
+        if (!$response->successful()) {
+            throw new ApiException("Telegram 服务错误: HTTP {$response->status()}");
+        }
+
+        $data = $response->object();
+        if (!isset($data->ok) || !$data->ok) {
+            throw new ApiException('Telegram 服务错误: ' . ($data->description ?? '无效响应'));
+        }
+
+        $result = (array) ($data->result ?? []);
+        if (isset($result['username'])) {
+            Cache::put($cacheKey, $result, $ttlSeconds);
+        }
+
+        return $data;
     }
 
     public function setWebhook(string $url, ?string $secretToken = null): object

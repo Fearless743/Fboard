@@ -11,6 +11,7 @@ use App\Models\StatServer;
 use App\Models\StatUser;
 use App\Models\Ticket;
 use App\Models\User;
+use App\Services\ServerService;
 use App\Services\StatisticalService;
 use Illuminate\Http\Request;
 
@@ -23,10 +24,8 @@ class StatController extends Controller
     }
     public function getOverride(Request $request)
     {
-        // 获取在线节点数
-        $onlineNodes = Server::all()->filter(function ($server) {
-            return !!$server->is_online;
-        })->count();
+        // 获取在线节点数（批量预热运行时缓存，避免逐节点走属性访问器）
+        $onlineNodes = ServerService::countOnlineServers();
         // 获取在线设备数和在线用户数
         $onlineDevices = User::where('t', '>=', time() - 600)
             ->sum('online_count');
@@ -265,10 +264,8 @@ class StatController extends Controller
         $todayStart = strtotime('today');
         $yesterdayStart = strtotime('-1 day', $todayStart);
 
-        // 获取在线节点数
-        $onlineNodes = Server::all()->filter(function ($server) {
-            return !!$server->is_online;
-        })->count();
+        // 获取在线节点数（批量预热运行时缓存，避免逐节点走属性访问器）
+        $onlineNodes = ServerService::countOnlineServers();
 
         // 获取在线设备数和在线用户数
         $onlineDevices = User::where('t', '>=', time() - 600)

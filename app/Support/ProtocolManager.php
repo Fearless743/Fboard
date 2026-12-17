@@ -17,6 +17,20 @@ class ProtocolManager
 
     protected array $pluginScanPaths = [];
 
+    /**
+     * 按类缓存的协议 flags，避免每次匹配都反射 + 实例化。
+     *
+     * @var array<class-string, array<int, string>>
+     */
+    protected array $flagsCache = [];
+
+    /**
+     * 按 flag 缓存的匹配结果（含未匹配的 null）。
+     *
+     * @var array<string, string|null>
+     */
+    protected array $flagMatchCache = [];
+
     public function __construct(Container $container)
     {
         $this->container = $container;
@@ -95,6 +109,8 @@ class ProtocolManager
     {
         $this->registered = false;
         $this->protocolClasses = [];
+        $this->flagsCache = [];
+        $this->flagMatchCache = [];
         return $this;
     }
 
@@ -115,8 +131,7 @@ class ProtocolManager
                     if (!$reflection->isInstantiable()) {
                         return [];
                     }
-                    $instanceForFlags = $reflection->newInstanceWithoutConstructor();
-                    return $instanceForFlags->flags;
+                    return $this->protocolFlags($class, $reflection);
                 } catch (\ReflectionException $e) {
                     report($e);
                     return [];
@@ -130,6 +145,12 @@ class ProtocolManager
 
     public function matchProtocolClassName(string $flag): ?string
     {
+        // 同一个 flag 在一次请求内可能被查多次（订阅 + 客户端信息解析），
+        // 每次都要反射全部协议类并实例化取 flags，代价不小。
+        if (array_key_exists($flag, $this->flagMatchCache)) {
+            return $this->flagMatchCache[$flag];
+        }
+
         foreach (array_reverse($this->getProtocolClasses()) as $protocolClassString) {
             try {
                 $reflection = new \ReflectionClass($protocolClassString);
@@ -138,18 +159,36 @@ class ProtocolManager
                     continue;
                 }
 
-                $instanceForFlags = $reflection->newInstanceWithoutConstructor();
-                $flags = $instanceForFlags->flags;
+                $flags = $this->protocolFlags($protocolClassString, $reflection);
 
-                if (collect($flags)->contains(fn($f) => stripos($flag, (string) $f) !== false)) {
-                    return $protocolClassString;
+                foreach ($flags as $f) {
+                    if (stripos($flag, (string) $f) !== false) {
+                        return $this->flagMatchCache[$flag] = $protocolClassString;
+                    }
                 }
             } catch (\ReflectionException $e) {
                 report($e);
                 continue;
             }
         }
-        return null;
+        return $this->flagMatchCache[$flag] = null;
+    }
+
+    /**
+     * 协议类的 flags 列表（按类缓存，避免重复反射 + 实例化）。
+     *
+     * @return array<int, string>
+     */
+    private function protocolFlags(string $protocolClassString, ?\ReflectionClass $reflection = null): array
+    {
+        if (isset($this->flagsCache[$protocolClassString])) {
+            return $this->flagsCache[$protocolClassString];
+        }
+
+        $reflection ??= new \ReflectionClass($protocolClassString);
+        $instance = $reflection->newInstanceWithoutConstructor();
+
+        return $this->flagsCache[$protocolClassString] = (array) $instance->flags;
     }
 
     public function matchProtocol($flag, $user, $servers, $clientInfo = [])

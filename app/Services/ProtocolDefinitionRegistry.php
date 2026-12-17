@@ -18,6 +18,16 @@ class ProtocolDefinitionRegistry
     private bool $loaded = false;
     private bool $initializing = false;
 
+    /**
+     * 协议配置 cast 结构缓存（按 type）。定义变化时由 invalidate() 失效。
+     *
+     * @var array<string, array<string, array{type: string, default: mixed, fields?: array}>>|null
+     */
+    private ?array $castConfigurations = null;
+
+    /** 定义版本号：register / reset 时递增，供外部缓存做失效判断 */
+    private int $revision = 0;
+
     public function register(ProtocolDefinition $definition): void
     {
         $this->definitions[$definition->type] = $definition;
@@ -27,6 +37,68 @@ class ProtocolDefinitionRegistry
                 $this->aliases[$alias] = $definition->type;
             }
         }
+        $this->invalidate();
+    }
+
+    /**
+     * 定义发生变化时递增版本号并清空派生缓存。
+     */
+    public function invalidate(): void
+    {
+        $this->castConfigurations = null;
+        $this->revision++;
+    }
+
+    /**
+     * 定义版本号。外部若缓存了由定义派生的结果，可用它判断是否需要重建。
+     */
+    public function revision(): int
+    {
+        return $this->revision;
+    }
+
+    /**
+     * 各协议 configFields 的 cast 结构（type/default/fields），按定义版本缓存。
+     *
+     * protocol_settings 访问器每个节点都要用它做类型转换，原本每次都要遍历全部
+     * 协议定义重新构建；节点列表一次几百个节点时这部分开销可观。
+     *
+     * @return array<string, array<string, array{type: string, default: mixed, fields?: array}>>
+     */
+    public function getCastConfigurations(): array
+    {
+        if ($this->castConfigurations !== null) {
+            return $this->castConfigurations;
+        }
+
+        $configs = [];
+        foreach ($this->getAll() as $type => $definition) {
+            $configs[$type] = self::convertConfigFieldsToCastingFormat(
+                $definition->configFields,
+            );
+        }
+
+        return $this->castConfigurations = $configs;
+    }
+
+    /**
+     * 只保留 cast 需要的字段描述，丢掉表单/校验等无关元数据。
+     */
+    private static function convertConfigFieldsToCastingFormat(array $fields): array
+    {
+        $result = [];
+        foreach ($fields as $key => $field) {
+            if (isset($field["type"])) {
+                $result[$key] = [
+                    "type" => $field["type"],
+                    "default" => $field["default"] ?? null,
+                ];
+                if ($field["type"] === "object" && isset($field["fields"])) {
+                    $result[$key]["fields"] = $field["fields"];
+                }
+            }
+        }
+        return $result;
     }
 
     public function registerFromArray(
@@ -122,6 +194,7 @@ class ProtocolDefinitionRegistry
         $this->definitions = [];
         $this->aliases = [];
         $this->loaded = false;
+        $this->invalidate();
     }
 
     private function loadIfNeeded(): void

@@ -5,9 +5,11 @@ namespace App\Models;
 use App\Services\PlanService;
 use App\Traits\HasPinyinSearch;
 use Illuminate\Database\Eloquent\Model;
+use App\Models\Concerns\SerializesAttributesFast;
 
 class Coupon extends Model
 {
+    use SerializesAttributesFast;
     use HasPinyinSearch;
 
     protected $table = 'v2_coupon';

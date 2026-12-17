@@ -5,6 +5,7 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use App\Models\Concerns\SerializesAttributesFast;
 
 /**
  * App\Models\Order
@@ -43,6 +44,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
  */
 class Order extends Model
 {
+    use SerializesAttributesFast;
     protected $table = 'v2_order';
     protected $dateFormat = 'U';
     // 白名单收窄为现行合法写键子集：三处 new Order([...]) 并集（OrderService::createFromRequest、

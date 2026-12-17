@@ -3,22 +3,33 @@
 namespace App\Services\Plugin;
 
 use Symfony\Component\HttpFoundation\Response as SymfonyResponse;
-use Illuminate\Support\Facades\App;
 
 class HookManager
 {
     /**
+     * 进程内 hook 注册表。
+     *
+     * 早期实现把 hook 存在容器绑定（'hook.actions' / 'hook.filters'）里，靠
+     * `App::instance()` 覆盖写回。这在 Octane 常驻进程下有两个问题：
+     *
+     *  1. `App::make()` 返回的是数组副本，`register*()` 每次都要「取全量 → 改 →
+     *     写回」，注册表越大单次成本越高；
+     *  2. `forgetInstance()` / Octane 的 flush 只清容器实例，清不掉这份数据；
+     *     插件每次请求重新 boot 就再追加一遍，`protocols.definitions` 会累积到
+     *     数千个回调，boot 耗时随请求数线性上升。
+     *
+     * 改为类静态属性后，`reset()` 是唯一的重置入口，语义清晰且 O(1) 清空。
+     */
+    private static array $actions = [];
+
+    private static array $filters = [];
+
+    /**
      * Container for storing action hooks
-     * 
-     * Uses request() to store hook data within the cycle to avoid Octane memory leaks
      */
     public static function getActions(): array
     {
-        if (!App::has('hook.actions')) {
-            App::instance('hook.actions', []);
-        }
-
-        return App::make('hook.actions');
+        return self::$actions;
     }
 
     /**
@@ -26,11 +37,7 @@ class HookManager
      */
     public static function getFilters(): array
     {
-        if (!App::has('hook.filters')) {
-            App::instance('hook.filters', []);
-        }
-
-        return App::make('hook.filters');
+        return self::$filters;
     }
 
     /**
@@ -38,7 +45,7 @@ class HookManager
      */
     protected static function setActions(array $actions): void
     {
-        App::instance('hook.actions', $actions);
+        self::$actions = $actions;
     }
 
     /**
@@ -46,7 +53,7 @@ class HookManager
      */
     protected static function setFilters(array $filters): void
     {
-        App::instance('hook.filters', $filters);
+        self::$filters = $filters;
     }
 
     /**
@@ -280,7 +287,7 @@ class HookManager
      */
     public static function reset(): void
     {
-        App::instance('hook.actions', []);
-        App::instance('hook.filters', []);
+        self::$actions = [];
+        self::$filters = [];
     }
 }

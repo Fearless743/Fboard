@@ -9,6 +9,7 @@ use Illuminate\Foundation\Auth\User as Authenticatable;
 use Laravel\Sanctum\HasApiTokens;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use App\Models\Concerns\SerializesAttributesFast;
 
 /**
  * App\Models\User
@@ -65,6 +66,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
  */
 class User extends Authenticatable
 {
+    use SerializesAttributesFast;
     use HasApiTokens;
     protected $table = 'v2_user';
     protected $dateFormat = 'U';

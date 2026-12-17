@@ -8,6 +8,7 @@ use App\Models\ServerRoute;
 use App\Models\User;
 use App\Services\Plugin\HookManager;
 use App\Utils\CacheKey;
+use App\Utils\ServerCacheBag;
 use App\Utils\Helper;
 use App\WebSocket\NodeEventHandlers;
 use Illuminate\Support\Facades\Cache;
@@ -18,24 +19,64 @@ class ServerService
 {
 
     /**
+     * 统计当前在线节点数。
+     *
+     * 管理端仪表盘原先用 `Server::all()->filter(fn ($s) => $s->is_online)`，
+     * 会把全部节点读进内存并为每个节点单独走一次属性访问器（每次一次缓存读）。
+     * 这里改成「一次批量预热 + 逐条比对」，语义完全一致。
+     */
+    public static function countOnlineServers(): int
+    {
+        ServerCacheBag::flush();
+        try {
+            $servers = Server::get(['id', 'type', 'parent_id']);
+            ServerCacheBag::warm($servers, ['LAST_CHECK_AT']);
+
+            $now = time();
+            $count = 0;
+            foreach ($servers as $server) {
+                $type = strtoupper((string) $server->getAttributes()['type']);
+                $id = (int) ($server->getAttributes()['parent_id'] ?? 0) ?: (int) $server->getAttributes()['id'];
+                $lastCheckAt = ServerCacheBag::getFor($type, $id, 'LAST_CHECK_AT');
+
+                // 与 Server::isOnline 访问器同一判定：空值视为离线，窗口为 CHECK_INTERVAL
+                if ($lastCheckAt && $now - Server::CHECK_INTERVAL <= $lastCheckAt) {
+                    $count++;
+                }
+            }
+
+            return $count;
+        } finally {
+            ServerCacheBag::flush();
+        }
+    }
+
+    /**
      * 获取所有服务器列表
      * @return Collection
      */
     public static function getAllServers(): Collection
     {
-        $query = Server::orderBy('sort', 'ASC');
+        // 一次 Cache::many 预热全部节点的运行时缓存，避免访问器逐键打缓存
+        ServerCacheBag::flush();
+        try {
+            $servers = Server::orderBy('sort', 'ASC')->get();
+            ServerCacheBag::warm($servers);
 
-        return $query->get()->append([
-            'last_check_at',
-            'last_push_at',
-            'online',
-            'is_online',
-            'available_status',
-            'cache_key',
-            'load_status',
-            'metrics',
-            'online_conn'
-        ]);
+            return $servers->append([
+                'last_check_at',
+                'last_push_at',
+                'online',
+                'is_online',
+                'available_status',
+                'cache_key',
+                'load_status',
+                'metrics',
+                'online_conn'
+            ]);
+        } finally {
+            ServerCacheBag::flush();
+        }
     }
 
     /**
@@ -56,6 +97,22 @@ class ServerService
      */
     public static function getAvailableServers(User $user): array
     {
+        // 请求级批量预热：一次 Cache::many 读完全部节点的运行时缓存，
+        // 之后每个节点的 last_check_at / online 等访问器只读内存。
+        ServerCacheBag::flush();
+
+        try {
+            return self::buildAvailableServers($user);
+        } finally {
+            ServerCacheBag::flush();
+        }
+    }
+
+    /**
+     * @return array<int, array<string, mixed>>
+     */
+    private static function buildAvailableServers(User $user): array
+    {
         $servers = Server::where(function ($query) use ($user) {
                 $groupId = (string) $user->group_id;
                 // 同时匹配字符串和整型两种存储形式，避免 JSON_CONTAINS 类型不匹配
@@ -70,48 +127,69 @@ class ServerService
             })
             ->orderBy('sort', 'ASC')
             ->with('machine')
-            ->get()
-            ->append(['last_check_at', 'last_push_at', 'online', 'is_online', 'available_status', 'cache_key', 'server_key']);
+            ->get();
 
-        $servers = collect($servers)->map(function ($server) use ($user) {
+        // 列表只需三项运行时状态，少读两类缓存键
+        ServerCacheBag::warm($servers, ServerCacheBag::SUFFIXES_LIST);
+
+        $registry = app(ProtocolDefinitionRegistry::class);
+        /** @var array<int|string, array|null> $machines 同一台机器只序列化一次 */
+        $machines = [];
+        $rows = [];
+
+        foreach ($servers as $server) {
             // 虚拟节点继承父节点配置（合并后会同步 appends，避免 is_online 等字段丢失）
-            if ($server->type === 'virtual') {
+            if ($server->type === Server::TYPE_VIRTUAL) {
                 $server = $server->getEffectiveAttribute();
             }
+
+            // 先取属性数组，再就地修正字段：
+            // 写模型属性每处都要走 setAttribute 的 mutator/cast/日期判定（约 1µs/次），
+            // 直接改数组既省这些开销，又能保持键顺序与 $server->toArray() 完全一致
+            // （port / rate 是已有列，改值不移动位置；ports / password / reality_mlkem
+            //  是新增键，追加顺序与原来写模型的顺序相同）。
+            $server->setAppends([]);
+            $row = $server->attributesToArray();
+
             // 判断动态端口
-            if (str_contains((string) $server->port, '-')) {
-                $port = $server->port;
-                $server->port = (int) Helper::randomPort($port);
-                $server->ports = $port;
+            $rawPort = (string) $row['port'];
+            if (str_contains($rawPort, '-')) {
+                $row['port'] = (int) Helper::randomPort($rawPort);
+                $row['ports'] = $rawPort;
             } else {
-                $server->port = (int) $server->port;
+                $row['port'] = (int) $rawPort;
             }
-            $server->password = $server->generateServerPassword($user);
-            $server->rate = $server->getCurrentRate();
-            $server->reality_mlkem = self::shouldEmitRealityMlkem($server);
+
+            $definition = $registry->get((string) $server->type);
+            $row['password'] = $definition
+                ? $definition->generatePassword($server, $user)
+                : (string) $user->uuid;
+            $row['rate'] = $server->getCurrentRate();
+            $row['reality_mlkem'] = self::shouldEmitRealityMlkem($server);
 
             // 订阅下发前将 REALITY 密钥规范为 RawURL Base64，避免客户端报 invalid REALITY public key
-            $protocolSettings = $server->protocol_settings;
-            if (is_array($protocolSettings) && !empty($protocolSettings['reality_settings']) && is_array($protocolSettings['reality_settings'])) {
-                $protocolSettings['reality_settings'] = Helper::normalizeRealitySettings($protocolSettings['reality_settings']);
-                $server->protocol_settings = $protocolSettings;
+            if (!empty($row['protocol_settings']['reality_settings']) && is_array($row['protocol_settings']['reality_settings'])) {
+                $row['protocol_settings']['reality_settings'] = Helper::normalizeRealitySettings($row['protocol_settings']['reality_settings']);
             }
 
-            // 确保序列化字段完整（虚拟节点合并 / 部分路径可能未 append）
-            $server->append([
-                'last_check_at',
-                'last_push_at',
-                'online',
-                'is_online',
-                'available_status',
-                'cache_key',
-                'server_key',
-            ]);
+            // 运行时字段由 runtimeState() 一次算出，避免 6 个访问器逐个走框架反射；
+            // machine 关系按 machine_id 去重，10 台机器不再被序列化 300 次。
+            $row += $server->runtimeState();
+            $row['server_key'] = $definition?->resolveServerKey($server);
 
-            return $server;
-        })->toArray();
+            if ($server->relationLoaded('machine')) {
+                $machine = $server->getRelation('machine');
+                if ($machine === null) {
+                    $row['machine'] = null;
+                } else {
+                    $row['machine'] = $machines[$server->getAttributes()['machine_id']] ??= $machine->toArray();
+                }
+            }
 
-        return $servers;
+            $rows[] = $row;
+        }
+
+        return $rows;
     }
 
     /**
@@ -124,12 +202,22 @@ class ServerService
      */
     public static function shouldEmitRealityMlkem(Server $server): bool
     {
+        // 走协议访问器（内部有实例级 memo）以保证 trojan 旧字段回填与按协议定义
+        // cast 的语义不变；这里只省掉 data_get 的路径解析与 machine 关系访问器。
         $settings = $server->protocol_settings ?? [];
-        return self::decideRealityMlkem(
-            (int) data_get($settings, 'tls', 0),
-            data_get($settings, 'reality_settings.support_x25519mlkem768', null),
-            (string) data_get($server, 'machine.load_status.version', ''),
-        );
+        $reality = $settings['reality_settings'] ?? null;
+        $manual = is_array($reality) ? ($reality['support_x25519mlkem768'] ?? null) : null;
+
+        $version = '';
+        if ($server->relationLoaded('machine')) {
+            $machine = $server->getRelation('machine');
+            if ($machine !== null) {
+                $loadStatus = $machine->load_status;
+                $version = (string) (is_array($loadStatus) ? ($loadStatus['version'] ?? '') : '');
+            }
+        }
+
+        return self::decideRealityMlkem((int) ($settings['tls'] ?? 0), $manual, $version);
     }
 
     /**

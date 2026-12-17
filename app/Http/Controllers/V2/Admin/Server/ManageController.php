@@ -10,6 +10,7 @@ use App\Models\Server;
 use App\Models\ServerGroup;
 use App\Services\Plugin\HookManager;
 use App\Services\ServerService;
+use App\Utils\ServerCacheBag;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -57,11 +58,15 @@ class ManageController extends Controller
             });
         }
 
-        $enrich = function ($item) {
-            $item["groups"] = ServerGroup::whereIn(
-                "id",
-                $item["group_ids"] ?? [],
-            )->get(["name", "id"]);
+        $enrich = function ($item) use (&$groupCache) {
+            // 同一批节点往往共用相同的权限组组合：按「id 集合」缓存查询结果，
+            // 既保留 whereIn 的原查询语义与返回顺序，又避免每行都查一次（N+1）
+            $groupIds = $item["group_ids"] ?? [];
+            $cacheKey = implode(',', $groupIds);
+            if (!isset($groupCache[$cacheKey])) {
+                $groupCache[$cacheKey] = ServerGroup::whereIn("id", $groupIds)->get(["name", "id"]);
+            }
+            $item["groups"] = $groupCache[$cacheKey];
             $item["parent"] = $item->parent;
             // online / available_status 等为 Attribute，需 append 才会进入 JSON
             $item->append([
@@ -77,11 +82,22 @@ class ManageController extends Controller
             return $item;
         };
 
+        /** @var array<string, \Illuminate\Support\Collection> $groupCache 权限组查询结果缓存 */
+        $groupCache = [];
+
+        // 运行时字段（online / last_check_at / available_status）走节点缓存：
+        // 一次 Cache::many 预热整批，避免每个节点 × 每个字段各打一次缓存
+        $warm = static function (iterable $servers): void {
+            ServerCacheBag::flush();
+            ServerCacheBag::warm($servers, ServerCacheBag::SUFFIXES_LIST);
+        };
+
         // 以下两类值依赖缓存访问器（status 见 available_status / online），无法用 SQL 排序，
         // 需先取匹配集合再在内存中过滤/排序后分页。
         $needInMemory = $onlineSort || ($statusFilter !== "" && $statusFilter !== null && is_numeric($statusFilter));
         if ($needInMemory) {
             $collection = $query->get();
+            $warm($collection);
 
             // 按运行状态过滤
             $status = (int) $statusFilter;
@@ -120,6 +136,7 @@ class ManageController extends Controller
         }
 
         $servers = $query->paginate($pageSize, ["*"], "page", $current);
+        $warm($servers->getCollection());
         $servers->getCollection()->transform($enrich);
 
         return $this->paginate($servers);

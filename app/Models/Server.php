@@ -5,14 +5,14 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\App;
 use App\Traits\HasPinyinSearch;
-use App\Utils\CacheKey;
 use App\Utils\Helper;
+use App\Utils\ServerCacheBag;
 use App\Models\User;
 use App\Services\ProtocolDefinitionRegistry;
 use Illuminate\Database\Eloquent\Casts\Attribute;
+use App\Models\Concerns\SerializesAttributesFast;
 
 /**
  * App\Models\Server
@@ -63,6 +63,7 @@ use Illuminate\Database\Eloquent\Casts\Attribute;
  */
 class Server extends Model
 {
+    use SerializesAttributesFast;
     use HasPinyinSearch;
 
     /**
@@ -158,34 +159,8 @@ class Server extends Model
 
     public static function getProtocolConfigurations(): array
     {
-        $registry = app(ProtocolDefinitionRegistry::class);
-        $configs = [];
-
-        foreach ($registry->getAll() as $type => $definition) {
-            $configs[$type] = self::convertConfigFieldsToCastingFormat(
-                $definition->configFields,
-            );
-        }
-
-        return $configs;
-    }
-
-    private static function convertConfigFieldsToCastingFormat(
-        array $fields,
-    ): array {
-        $result = [];
-        foreach ($fields as $key => $field) {
-            if (isset($field["type"])) {
-                $result[$key] = [
-                    "type" => $field["type"],
-                    "default" => $field["default"] ?? null,
-                ];
-                if ($field["type"] === "object" && isset($field["fields"])) {
-                    $result[$key]["fields"] = $field["fields"];
-                }
-            }
-        }
-        return $result;
+        // 由注册表按定义版本缓存：节点列表里 protocol_settings 访问器每个节点都要用
+        return app(ProtocolDefinitionRegistry::class)->getCastConfigurations();
     }
 
     private function castValueWithConfig($value, array $config)
@@ -253,14 +228,41 @@ class Server extends Model
         return $settings;
     }
 
+    /**
+     * 上次 protocol_settings 访问器的入参与结果（实例级 memo）。
+     *
+     * 节点列表 / 订阅路径会在同一节点上多次读 protocol_settings（REALITY 判断、
+     * 密钥规范化、toArray 序列化各一次），而 json_decode + 按协议定义 cast 的
+     * 结果只取决于原始 JSON 与节点类型，重复计算纯属浪费。
+     *
+     * @var array{type: string|null, raw: string, value: array}|null
+     */
+    private ?array $protocolSettingsMemo = null;
+
     public function getProtocolSettingsAttribute($value)
     {
-        $settings = json_decode($value, true) ?? [];
-        if ($this->type === 'trojan') {
+        $raw = is_string($value) ? $value : null;
+        $type = $this->type;
+
+        if ($raw !== null
+            && $this->protocolSettingsMemo !== null
+            && $this->protocolSettingsMemo['raw'] === $raw
+            && $this->protocolSettingsMemo['type'] === $type) {
+            return $this->protocolSettingsMemo['value'];
+        }
+
+        $settings = json_decode((string) $value, true) ?? [];
+        if ($type === 'trojan') {
             $settings = self::normalizeTrojanTlsSettings($settings);
         }
-        $configs = self::getProtocolConfigurations()[$this->type] ?? [];
-        return $this->castSettingsWithConfig($settings, $configs);
+        $configs = self::getProtocolConfigurations()[$type] ?? [];
+        $settings = $this->castSettingsWithConfig($settings, $configs);
+
+        if ($raw !== null) {
+            $this->protocolSettingsMemo = ['type' => $type, 'raw' => $raw, 'value' => $settings];
+        }
+
+        return $settings;
     }
 
     public function setProtocolSettingsAttribute($value)
@@ -422,20 +424,74 @@ class Server extends Model
 
     public function getAvailableStatusAttribute(): int
     {
+        return $this->computeAvailableStatus();
+    }
+
+    /**
+     * 一次算出列表需要的运行时字段（与逐个访问器输出完全一致）。
+     *
+     * 节点列表 / 订阅一次要序列化几百个节点，逐个走 Eloquent 的
+     * mutateAttributeForArray → 反射 → Attribute 闭包 会产生数倍开销；
+     * 这里直接读取已预热的运行时缓存并复用同一份时间基准。
+     *
+     * 键顺序与访问器 append 顺序保持一致：
+     * last_check_at, last_push_at, online, is_online, available_status, cache_key。
+     *
+     * @return array<string, mixed>
+     */
+    public function runtimeState(): array
+    {
         $now = time();
-        if (
-            !$this->last_check_at ||
-            $now - self::CHECK_INTERVAL >= $this->last_check_at
-        ) {
+        // 直接读原始属性，避开 type / parent_id / id 的属性访问器链路
+        $rawType = (string) ($this->attributes['type'] ?? '');
+        $rawId = (int) ($this->attributes['id'] ?? 0);
+        $type = strtoupper($rawType);
+        $id = (int) ($this->attributes['parent_id'] ?? 0) ?: $rawId;
+
+        $lastCheckAt = ServerCacheBag::getFor($type, $id, 'LAST_CHECK_AT');
+        $lastPushAt = ServerCacheBag::getFor($type, $id, 'LAST_PUSH_AT');
+        $isOnline = $this->computeIsOnline($lastCheckAt, $now);
+
+        return [
+            'last_check_at' => $lastCheckAt,
+            'last_push_at' => $lastPushAt,
+            'online' => ServerCacheBag::getFor($type, $id, 'ONLINE_USER') ?? 0,
+            'is_online' => $isOnline,
+            'available_status' => $this->computeAvailableStatus($lastCheckAt, $lastPushAt, $now),
+            'cache_key' => "{$rawType}-{$rawId}-{$this->updated_at}-{$isOnline}",
+        ];
+    }
+
+    private function computeIsOnline(mixed $lastCheckAt, ?int $now = null): int
+    {
+        // last_check_at 为空视为离线；窗口与 CHECK_INTERVAL 一致
+        if (!$lastCheckAt) {
+            return 0;
+        }
+
+        return ($now ?? time()) - self::CHECK_INTERVAL > $lastCheckAt ? 0 : 1;
+    }
+
+    private function computeAvailableStatus(mixed $lastCheckAt = null, mixed $lastPushAt = null, ?int $now = null): int
+    {
+        $now ??= time();
+        $lastCheckAt ??= $this->last_check_at;
+
+        if (!$lastCheckAt || $now - self::CHECK_INTERVAL >= $lastCheckAt) {
             return self::STATUS_OFFLINE;
         }
-        if (
-            !$this->last_push_at ||
-            $now - self::CHECK_INTERVAL >= $this->last_push_at
-        ) {
+
+        $lastPushAt ??= $this->last_push_at;
+        if (!$lastPushAt || $now - self::CHECK_INTERVAL >= $lastPushAt) {
             return self::STATUS_ONLINE_NO_PUSH;
         }
+
         return self::STATUS_ONLINE;
+    }
+
+    private function computeCacheKey(int $isOnline): string
+    {
+        return "{$this->type}-{$this->id}-{$this->updated_at}-{$isOnline}";
     }
 
     /**
@@ -565,17 +621,14 @@ class Server extends Model
 
     /**
      * 最后检查时间访问器
+     *
+     * 走 ServerCacheBag：列表入口一次 Cache::many 预热后，这里只读内存，
+     * 避免每节点每次访问都打一次缓存（Redis 下即一次 RTT）。
      */
     protected function lastCheckAt(): Attribute
     {
         return Attribute::make(
-            get: function () {
-                $type = strtoupper($this->type);
-                $serverId = $this->parent_id ?: $this->id;
-                return Cache::get(
-                    CacheKey::get("SERVER_{$type}_LAST_CHECK_AT", $serverId),
-                );
-            },
+            get: fn () => ServerCacheBag::get($this, "LAST_CHECK_AT"),
         );
     }
 
@@ -585,13 +638,7 @@ class Server extends Model
     protected function lastPushAt(): Attribute
     {
         return Attribute::make(
-            get: function () {
-                $type = strtoupper($this->type);
-                $serverId = $this->parent_id ?: $this->id;
-                return Cache::get(
-                    CacheKey::get("SERVER_{$type}_LAST_PUSH_AT", $serverId),
-                );
-            },
+            get: fn () => ServerCacheBag::get($this, "LAST_PUSH_AT"),
         );
     }
 
@@ -601,13 +648,7 @@ class Server extends Model
     protected function online(): Attribute
     {
         return Attribute::make(
-            get: function () {
-                $type = strtoupper($this->type);
-                $serverId = $this->parent_id ?: $this->id;
-                return Cache::get(
-                    CacheKey::get("SERVER_{$type}_ONLINE_USER", $serverId),
-                ) ?? 0;
-            },
+            get: fn () => ServerCacheBag::get($this, "ONLINE_USER") ?? 0,
         );
     }
 
@@ -617,13 +658,7 @@ class Server extends Model
     protected function isOnline(): Attribute
     {
         return Attribute::make(
-            get: function () {
-                // last_check_at 为空视为离线；窗口与 CHECK_INTERVAL 一致
-                if (!$this->last_check_at) {
-                    return 0;
-                }
-                return time() - self::CHECK_INTERVAL > $this->last_check_at ? 0 : 1;
-            },
+            get: fn () => $this->computeIsOnline($this->last_check_at),
         );
     }
 
@@ -633,9 +668,7 @@ class Server extends Model
     protected function cacheKey(): Attribute
     {
         return Attribute::make(
-            get: function () {
-                return "{$this->type}-{$this->id}-{$this->updated_at}-{$this->is_online}";
-            },
+            get: fn () => $this->computeCacheKey($this->is_online),
         );
     }
 
@@ -659,13 +692,7 @@ class Server extends Model
     protected function metrics(): Attribute
     {
         return Attribute::make(
-            get: function () {
-                $type = strtoupper($this->type);
-                $serverId = $this->parent_id ?: $this->id;
-                return Cache::get(
-                    CacheKey::get("SERVER_{$type}_METRICS", $serverId),
-                );
-            },
+            get: fn () => ServerCacheBag::get($this, "METRICS"),
         );
     }
 
@@ -700,13 +727,7 @@ class Server extends Model
     protected function loadStatus(): Attribute
     {
         return Attribute::make(
-            get: function () {
-                $type = strtoupper($this->type);
-                $serverId = $this->parent_id ?: $this->id;
-                return Cache::get(
-                    CacheKey::get("SERVER_{$type}_LOAD_STATUS", $serverId),
-                );
-            },
+            get: fn () => ServerCacheBag::get($this, "LOAD_STATUS"),
         );
     }
 

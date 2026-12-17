@@ -77,7 +77,7 @@ class Plugin extends AbstractPlugin implements PaymentInterface
                     ['value' => 'redirect', 'label' => '跳转（默认，取 payurl 跳转）'],
                     ['value' => 'qrcode', 'label' => '二维码（取 qrcode 扫码）'],
                 ],
-                'description' => '统一调用网关 mapi.php 下单：跳转取响应 payurl，二维码取响应 qrcode（字段缺失时互为兜底）。'
+                'description' => '统一调用网关 mapi.php 下单：跳转优先取响应 payurl/urlscheme，二维码优先取 qrcode；一种取不到时自动兜底另一种（复用同一次下单结果，不重复开单）。'
             ],
             'return_url_enabled' => [
                 'label' => '跳转通知地址（return_url）',
@@ -128,9 +128,10 @@ class Plugin extends AbstractPlugin implements PaymentInterface
         $params['sign'] = md5($str);
         $params['sign_type'] = 'MD5';
 
-        // 统一走 mapi.php 下单：文档约定 payurl/qrcode/urlscheme 只返回其一。
-        // 支付方式为硬约束——跳转只收跳转链接、二维码只收二维码，类型不符直接报错，
-        // 避免用户选了跳转却被展示二维码。旧 submit_method/未知 pay_mode 回落跳转。
+        // 统一走 mapi.php 下单（每次 pay 只发一次下单请求）：文档约定 payurl/qrcode/urlscheme
+        // 只返回其一。用户选择的支付方式只决定优先级——跳转优先 payurl/urlscheme，
+        // 二维码优先 qrcode；所选类型缺失时用同一次响应里的另一种兜底，避免用户无法支付。
+        // 旧 submit_method/未知 pay_mode 回落跳转。
         try {
             $resp = Http::asForm()->timeout(15)->post($base . '/mapi.php', $params)->json();
         } catch (\Throwable) {
@@ -143,22 +144,44 @@ class Plugin extends AbstractPlugin implements PaymentInterface
         }
 
         $isQrcode = strtolower((string) $this->getConfig('pay_mode', 'redirect')) === 'qrcode';
-        $fields = $isQrcode ? [['qrcode', 0]] : [['payurl', 1], ['urlscheme', 1]];
-        foreach ($fields as [$field, $type]) {
+
+        $target = $this->resolvePayTarget($resp['qrcode'] ?? null, $this->firstPayLink($resp), $isQrcode);
+        if ($target === null) {
+            throw new ApiException('网关未返回支付内容');
+        }
+        return $target;
+    }
+
+    /** 响应里第一个非空跳转字段（payurl 优先，其次 urlscheme）。 */
+    private function firstPayLink(array $resp): ?string
+    {
+        foreach (['payurl', 'urlscheme'] as $field) {
             if (isset($resp[$field]) && is_string($resp[$field]) && $resp[$field] !== '') {
-                return ['type' => $type, 'data' => $resp[$field]];
+                return $resp[$field];
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 按用户选择的模式给出支付目标：所选类型优先，缺失时用同一次响应里的另一种兜底
+     * （不重新下单）。无任何可用字段时返回 null。
+     * type：0 二维码、1 跳转链接。
+     */
+    private function resolvePayTarget(mixed $qrcode, mixed $link, bool $isQrcode): ?array
+    {
+        $qrcode = is_string($qrcode) && $qrcode !== '' ? $qrcode : null;
+        $link = is_string($link) && $link !== '' ? $link : null;
+
+        $candidates = $isQrcode ? [[$qrcode, 0], [$link, 1]] : [[$link, 1], [$qrcode, 0]];
+
+        foreach ($candidates as [$data, $type]) {
+            if ($data !== null) {
+                return ['type' => $type, 'data' => $data];
             }
         }
 
-        $hasQrcode = isset($resp['qrcode']) && is_string($resp['qrcode']) && $resp['qrcode'] !== '';
-        $hasPayLink = false;
-        foreach (['payurl', 'urlscheme'] as $field) {
-            $hasPayLink = $hasPayLink || (isset($resp[$field]) && is_string($resp[$field]) && $resp[$field] !== '');
-        }
-        if ($isQrcode) {
-            throw new ApiException($hasPayLink ? '网关未返回二维码，请将支付方式切换为「跳转」' : '网关未返回支付内容');
-        }
-        throw new ApiException($hasQrcode ? '该通道仅返回二维码，请将支付方式切换为「二维码」' : '网关未返回支付内容');
+        return null;
     }
 
     private function isV2(): bool
@@ -277,43 +300,28 @@ class Plugin extends AbstractPlugin implements PaymentInterface
             throw new ApiException('网关响应验签失败');
         }
 
-        // 模式为硬约束：跳转只接受 jump/urlscheme/html，二维码只接受 qrcode，类型不符报错
-        $payType = $resp['pay_type'] ?? '';
+        // 所选模式只决定优先级：pay_type/pay_info 能识别就用它，识别不了再用同一次响应里
+        // 的 payurl/qrcode 字段兜底（不重新下单）。jsapi 等前端无法消费的类型仍报错。
+        $payType = strtolower((string) ($resp['pay_type'] ?? ''));
         $payInfo = $resp['pay_info'] ?? null;
-        if (!is_string($payInfo) || $payInfo === '') {
-            $hasQrcode = isset($resp['qrcode']) && is_string($resp['qrcode']) && $resp['qrcode'] !== '';
-            $payurl = $resp['payurl'] ?? null;
-            $hasPayLink = is_string($payurl) && $payurl !== '';
-            if ($isQrcode && $hasQrcode) {
-                return ['type' => 0, 'data' => $resp['qrcode']];
-            }
-            if (!$isQrcode && $hasPayLink) {
-                return ['type' => 1, 'data' => $payurl];
-            }
-            if ($hasQrcode || $hasPayLink) {
-                throw new ApiException($isQrcode
-                    ? '网关未返回二维码，请将支付方式切换为「跳转」'
-                    : '该通道仅返回二维码，请将支付方式切换为「二维码」');
-            }
-            throw new ApiException('网关未返回支付内容');
+        $payInfo = is_string($payInfo) && $payInfo !== '' ? $payInfo : null;
+        $type = match ($payType) {
+            'qrcode' => 0,
+            'jump', 'urlscheme' => 1,
+            'html' => 2,
+            default => null,
+        };
+        if ($type !== null && $payInfo !== null) {
+            return ['type' => $type, 'data' => $payInfo];
         }
 
-        if ($isQrcode) {
-            if ($payType === 'qrcode') {
-                return ['type' => 0, 'data' => $payInfo];
-            }
-            throw new ApiException('网关未返回二维码（返回类型 ' . (string) $payType . '），请将支付方式切换为「跳转」');
+        $target = $this->resolvePayTarget($resp['qrcode'] ?? null, $this->firstPayLink($resp), $isQrcode);
+        if ($target === null) {
+            throw new ApiException($payType !== '' && $type === null
+                ? '网关返回不支持的支付方式：' . $payType
+                : '网关未返回支付内容');
         }
-        if (in_array($payType, ['jump', 'urlscheme'], true)) {
-            return ['type' => 1, 'data' => $payInfo];
-        }
-        if ($payType === 'html') {
-            return ['type' => 2, 'data' => $payInfo];
-        }
-        if ($payType === 'qrcode') {
-            throw new ApiException('该通道仅返回二维码，请将支付方式切换为「二维码」');
-        }
-        throw new ApiException('网关返回不支持的支付方式：' . (string) $payType);
+        return $target;
     }
 
     public function notify($params): array|bool

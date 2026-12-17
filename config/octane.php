@@ -71,7 +71,9 @@ return [
         RequestReceived::class => [
             ...Octane::prepareApplicationForNextOperation(),
             ...Octane::prepareApplicationForNextRequest(),
-            //
+            // 清空插件 hook 注册表：插件每请求会重新 boot 注册 hook，
+            // 不清空会让同一 hook 的回调随请求数累积（工单通知重复派发等）。
+            \App\Listeners\ResetPluginHooks::class,
         ],
 
         RequestHandled::class => [

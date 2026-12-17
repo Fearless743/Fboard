@@ -74,6 +74,20 @@ class KnowledgeController extends Controller
         return $this->success($knowledges);
     }
 
+    public function getCategory(Request $request)
+    {
+        // 与用户侧知识库列表口径一致：仅返回已展示文章的类目，保持首次出现顺序
+        $categories = Knowledge::where('show', 1)
+            ->orderBy('sort', 'ASC')
+            ->orderBy('id', 'ASC')
+            ->pluck('category')
+            ->unique()
+            ->values()
+            ->all();
+
+        return $this->success($categories);
+    }
+
     private function buildKnowledgeQuery(array $select = ['*'])
     {
         return Knowledge::select($select)->where('show', 1);

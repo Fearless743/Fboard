@@ -41,7 +41,9 @@ class UserController extends Controller
     {
         $user = $request->user();
         $authService = new AuthService($user);
-        return $this->success($authService->removeSession($request->input('session_id')));
+        // 未传 session_id 时按空字符串处理（无匹配即 no-op），避免类型错误 500
+        $sessionId = (string) ($request->input('session_id') ?? '');
+        return $this->success($authService->removeSession($sessionId));
     }
 
     public function checkLogin(Request $request)

@@ -3,6 +3,7 @@
 namespace App\Jobs;
 
 use App\Models\User;
+use App\Services\NodeSyncService;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
@@ -101,6 +102,56 @@ class TrafficFetchJob implements ShouldQueue
 
         if (!empty($touched)) {
             Redis::sadd('traffic:pending_check', ...$touched);
+            $this->notifyUnavailableUsers($touched);
+        }
+    }
+
+    /**
+     * 流量入库后立即摘除已过期/超额/封禁用户，不再等待每分钟的
+     * check:traffic-exceeded 定时命令。
+     *
+     * 对在线节点的推送仍走 Redis pub/sub，节点端收到 remove 会断开该用户
+     * 的活跃连接；定时命令继续作为队列/离线节点下的兜底重试。
+     *
+     * @param  array<int, int>  $userIds
+     */
+    private function notifyUnavailableUsers(array $userIds): void
+    {
+        if (empty($userIds)) {
+            return;
+        }
+
+        $now = time();
+        $users = User::toBase()
+            ->whereIn('id', $userIds)
+            ->whereNotNull('group_id')
+            ->where(function ($query) use ($now) {
+                $query->where('banned', '!=', 0)
+                    ->orWhereNull('transfer_enable')
+                    ->orWhere('transfer_enable', '<=', 0)
+                    ->orWhere(function ($q) {
+                        $q->where('transfer_enable', '>', 0)
+                            ->whereRaw('u + d >= transfer_enable');
+                    })
+                    ->orWhere(function ($q) use ($now) {
+                        $q->whereNotNull('expired_at')
+                            ->where('expired_at', '<=', $now);
+                    });
+            })
+            ->select(['id', 'uuid', 'group_id'])
+            ->get();
+
+        if ($users->isEmpty()) {
+            return;
+        }
+
+        foreach ($users->groupBy('group_id') as $groupId => $groupUsers) {
+            NodeSyncService::notifyUsersRemovedFromGroup((int) $groupId, $groupUsers->map(
+                fn ($u) => [
+                    'id' => (int) $u->id,
+                    'uuid' => (string) ($u->uuid ?? ''),
+                ]
+            )->all());
         }
     }
 }

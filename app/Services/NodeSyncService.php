@@ -51,8 +51,7 @@ class NodeSyncService
      */
     public static function notifyUsersUpdatedByGroup(int $groupId): void
     {
-        $servers = Server::whereJsonContains('group_ids', (string) $groupId)
-            ->get();
+        $servers = self::serversForGroup($groupId);
 
         foreach ($servers as $server) {
             if (!self::isNodeOnline($server->id))
@@ -64,6 +63,71 @@ class NodeSyncService
     }
 
     /**
+     * 按权限组查找节点。
+     *
+     * group_ids 的 setter 只保证新写入的是字符串数组，历史整型数据只查字符串
+     * 形态会匹配不到，因此同时匹配 string/int 两种 JSON 值。
+     */
+    private static function serversForGroup(int $groupId)
+    {
+        return Server::where(function ($query) use ($groupId) {
+            $query->whereJsonContains('group_ids', (string) $groupId)
+                ->orWhereJsonContains('group_ids', (int) $groupId);
+        })->get();
+    }
+
+    /**
+     * 批量向权限组内在线节点推送用户移除 delta。
+     *
+     * remove payload 顺带携带用户当前 UUID，供新节点端按凭证/连接映射断开活跃连接；
+     * 旧节点端只读取 id，忽略 uuid 字段，保持兼容。
+     *
+     * @param  array<int, array{id?:int|string, uuid?:string|null}|int>  $users
+     * @return int 实际推送的在线节点数
+     */
+    public static function notifyUsersRemovedFromGroup(int $groupId, array $users): int
+    {
+        if ($groupId <= 0 || empty($users)) {
+            return 0;
+        }
+
+        $payload = [];
+        foreach ($users as $user) {
+            $id = is_array($user) ? (int) ($user['id'] ?? 0) : (int) $user;
+            if ($id <= 0) {
+                continue;
+            }
+            $row = ['id' => $id];
+            $uuid = is_array($user) ? trim((string) ($user['uuid'] ?? '')) : '';
+            if ($uuid !== '') {
+                $row['uuid'] = $uuid;
+            }
+            $payload[] = $row;
+        }
+        if (empty($payload)) {
+            return 0;
+        }
+
+        $servers = self::serversForGroup($groupId);
+        $delivered = 0;
+        foreach ($servers as $server) {
+            if (!self::isNodeOnline($server->id)) {
+                continue;
+            }
+            // 避免单次 WS 消息过大：每批最多 1000 个用户。
+            foreach (array_chunk($payload, 1000) as $chunk) {
+                self::push($server->id, 'sync.user.delta', [
+                    'action' => 'remove',
+                    'users' => $chunk,
+                ]);
+            }
+            $delivered++;
+        }
+
+        return $delivered;
+    }
+
+    /**
      * Push user changes (add/remove) to affected nodes
      */
     public static function notifyUserChanged(User $user): void
@@ -71,7 +135,7 @@ class NodeSyncService
         if (!$user->group_id)
             return;
 
-        $servers = Server::whereJsonContains('group_ids', (string) $user->group_id)->get();
+        $servers = self::serversForGroup((int) $user->group_id);
         foreach ($servers as $server) {
             if (!self::isNodeOnline($server->id))
                 continue;
@@ -96,7 +160,10 @@ class NodeSyncService
             } else {
                 self::push($server->id, 'sync.user.delta', [
                     'action' => 'remove',
-                    'users' => [['id' => $user->id]],
+                    'users' => [[
+                        'id' => $user->id,
+                        'uuid' => (string) $user->uuid,
+                    ]],
                 ]);
             }
         }
@@ -105,20 +172,17 @@ class NodeSyncService
     /**
      * Push user removal from a specific group's nodes
      */
-    public static function notifyUserRemovedFromGroup(int $userId, int $groupId): void
+    public static function notifyUserRemovedFromGroup(int $userId, int $groupId, ?string $uuid = null): void
     {
-        $servers = Server::whereJsonContains('group_ids', (string) $groupId)
-            ->get();
-
-        foreach ($servers as $server) {
-            if (!self::isNodeOnline($server->id))
-                continue;
-
-            self::push($server->id, 'sync.user.delta', [
-                'action' => 'remove',
-                'users' => [['id' => $userId]],
-            ]);
+        if ($userId <= 0 || $groupId <= 0) {
+            return;
         }
+
+        $user = ['id' => $userId];
+        if ($uuid !== null && trim($uuid) !== '') {
+            $user['uuid'] = trim($uuid);
+        }
+        self::notifyUsersRemovedFromGroup($groupId, [$user]);
     }
 
     /**

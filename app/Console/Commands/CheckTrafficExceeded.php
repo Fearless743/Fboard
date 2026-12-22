@@ -22,12 +22,20 @@ class CheckTrafficExceeded extends Command
 
         $pendingUserIds = array_map('intval', $this->pendingMembers());
 
+        $now = time();
         $exceededUsers = User::toBase()
             ->whereIn('id', $pendingUserIds)
-            ->whereRaw('u + d >= transfer_enable')
-            ->where('transfer_enable', '>', 0)
             ->where('banned', 0)
-            ->select(['id', 'group_id'])
+            ->where(function ($query) use ($now) {
+                $query->where(function ($q) {
+                    $q->where('transfer_enable', '>', 0)
+                        ->whereRaw('u + d >= transfer_enable');
+                })->orWhere(function ($q) use ($now) {
+                    $q->whereNotNull('expired_at')
+                        ->where('expired_at', '<=', $now);
+                });
+            })
+            ->select(['id', 'uuid', 'group_id'])
             ->get();
 
         // 处理成功才移除。原实现用 spop（不可逆）：只要出现「节点当时离线」
@@ -64,6 +72,11 @@ class CheckTrafficExceeded extends Command
                         ->orWhereJsonContains('group_ids', (int) $groupId);
                 })->get();
 
+                $payloadUsers = $users->map(fn ($u) => [
+                    'id' => (int) $u->id,
+                    'uuid' => (string) ($u->uuid ?? ''),
+                ])->all();
+
                 $delivered = 0;
                 foreach ($servers as $server) {
                     if (!NodeSyncService::isNodeOnline($server->id)) {
@@ -72,7 +85,7 @@ class CheckTrafficExceeded extends Command
 
                     NodeSyncService::push($server->id, 'sync.user.delta', [
                         'action' => 'remove',
-                        'users' => array_map(fn($id) => ['id' => $id], $userIdsInGroup),
+                        'users' => $payloadUsers,
                     ]);
                     $delivered++;
                     $notifiedCount++;

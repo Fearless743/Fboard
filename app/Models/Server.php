@@ -243,6 +243,7 @@ class Server extends Model
     {
         $raw = is_string($value) ? $value : null;
         $type = $this->type;
+        $canonicalType = self::normalizeType($type) ?? (string) $type;
 
         if ($raw !== null
             && $this->protocolSettingsMemo !== null
@@ -252,10 +253,12 @@ class Server extends Model
         }
 
         $settings = json_decode((string) $value, true) ?? [];
-        if ($type === 'trojan') {
+        if ($canonicalType === 'trojan') {
             $settings = self::normalizeTrojanTlsSettings($settings);
         }
-        $configs = self::getProtocolConfigurations()[$type] ?? [];
+        // 历史节点可能仍保存别名类型（如 v2ray / hysteria2），按规范协议类型取配置，
+        // 否则配置表命中为空会把已保存的 protocol_settings 整段丢弃。
+        $configs = self::getProtocolConfigurations()[$canonicalType] ?? [];
         $settings = $this->castSettingsWithConfig($settings, $configs);
 
         if ($raw !== null) {
@@ -271,12 +274,14 @@ class Server extends Model
             $value = json_decode($value, true);
         }
         $value ??= [];
-        if ($this->type === 'trojan') {
+        $type = (string) $this->type;
+        $canonicalType = self::normalizeType($type) ?? $type;
+        if ($canonicalType === 'trojan') {
             // 兼容旧版根级 server_name/allow_insecure，保存时一并迁移进 tls_settings
             $value = self::normalizeTrojanTlsSettings($value);
         }
 
-        $configs = self::getProtocolConfigurations()[$this->type] ?? [];
+        $configs = self::getProtocolConfigurations()[$canonicalType] ?? [];
         $castedSettings = $this->castSettingsWithConfig($value, $configs);
 
         // 保存时规范化 REALITY 密钥为 RawURL Base64，与 Xray/mihomo 一致

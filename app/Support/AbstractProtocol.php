@@ -94,6 +94,9 @@ abstract class AbstractProtocol
         // Hysteria Realms nodes cannot be expressed as ordinary host:port for
         // mainstream subscription clients. Skip them globally (no fake fallback).
         $this->filterHysteriaRealmNodes();
+        // KCP-over-FakeTCP nodes require the dedicated kcp-over-tcp client
+        // (raw socket + local gateway); mainstream clients cannot dial them.
+        $this->filterFakeTCPNodes();
         $hasGlobalConfig = isset($this->protocolRequirements['*']);
         $hasClientConfig = isset($this->protocolRequirements[$this->clientName]);
 
@@ -259,6 +262,24 @@ abstract class AbstractProtocol
                 }
                 $realm = data_get($server, 'protocol_settings.realm');
                 return is_string($realm) && trim($realm) !== '';
+            })
+            ->values()
+            ->all();
+    }
+
+    /**
+     * Skip nodes using the KCP-over-FakeTCP transport.
+     *
+     * Mainstream clients (Clash/mihomo, sing-box, v2rayN, ...) cannot speak
+     * the Fake-TCP+KCP transport; users must run the kcp-over-tcp client
+     * locally and point their client at its local SOCKS5/HTTP/VLESS inbound.
+     */
+    protected function filterFakeTCPNodes(): void
+    {
+        $this->servers = collect($this->servers)
+            ->reject(function ($server) {
+                $network = strtolower((string) data_get($server, 'protocol_settings.network', ''));
+                return in_array($network, ['faketcp', 'kcp-over-tcp', 'kcp_over_tcp'], true);
             })
             ->values()
             ->all();

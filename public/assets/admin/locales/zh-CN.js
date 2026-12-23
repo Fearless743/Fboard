@@ -1625,15 +1625,6 @@
           "title": "\u5173\u95ED\u63D0\u73B0",
           "description": "\u5173\u95ED\u540E\u5C06\u7981\u6B62\u7528\u6237\u7533\u8BF7\u63D0\u73B0\uFF0C\u4E14\u9080\u8BF7\u4F63\u91D1\u5C06\u4F1A\u76F4\u63A5\u8FDB\u5165\u7528\u6237\u4F59\u989D\u3002"
         },
-        "commission_distribution": {
-          "title": "\u4E09\u7EA7\u5206\u9500",
-          "description": "\u5F00\u542F\u540E\u5C06\u4F63\u91D1\u5C06\u6309\u7167\u8BBE\u7F6E\u76843\u6210\u6BD4\u4F8B\u8FDB\u884C\u5206\u6210\uFF0C\u4E09\u6210\u6BD4\u4F8B\u5408\u8BA1\u8BF7\u4E0D\u8981\u5927\u4E8E100%\u3002",
-          "l1": "\u4E00\u7EA7\u9080\u8BF7\u4EBA\u6BD4\u4F8B",
-          "l2": "\u4E8C\u7EA7\u9080\u8BF7\u4EBA\u6BD4\u4F8B",
-          "l3": "\u4E09\u7EA7\u9080\u8BF7\u4EBA\u6BD4\u4F8B",
-          "placeholder": "\u8BF7\u8F93\u5165\u6BD4\u4F8B\uFF0C\u5982\uFF1A50"
-        },
-        "distribution_total": "\u5F53\u524D\u5206\u9500\u6BD4\u4F8B\u5408\u8BA1\uFF1A{{total}}%\uFF08\u4E0D\u5E94\u8D85\u8FC7 100%\uFF09",
         "saving": "\u4FDD\u5B58\u4E2D..."
       },
       "server": {
@@ -1959,6 +1950,9 @@
             "placeholder": "https://example.com",
             "description": "\u7F51\u5173\u901A\u77E5\u5C06\u53D1\u9001\u5230\u8BE5\u57DF\u540D"
           },
+          "uuid": {
+            "label": "\u56DE\u8C03UUID"
+          },
           "handling_fee_percent": {
             "label": "\u767E\u5206\u6BD4\u624B\u7EED\u8D39(%)",
             "placeholder": "0-100"
@@ -1994,6 +1988,11 @@
         },
         "messages": {
           "success": "\u4FDD\u5B58\u6210\u529F"
+        },
+        "resetUuid": {
+          "button": "\u91CD\u7F6EUUID",
+          "warning": "\u91CD\u7F6E\u540E\u65E7\u56DE\u8C03\u5730\u5740\u7ACB\u5373\u5931\u6548\uFF0C\u5FC5\u987B\u5230\u652F\u4ED8\u7F51\u5173\u540E\u53F0\u66F4\u65B0\u901A\u77E5\u5730\u5740\uFF1B\u8FDB\u884C\u4E2D\u7684\u8BA2\u5355\u56DE\u8C03\u5C06\u5931\u8D25\u3002",
+          "success": "\u91CD\u7F6E\u6210\u529F\uFF0C\u65E7\u56DE\u8C03\u5730\u5740\u5DF2\u5931\u6548"
         },
         "config": {
           "title": "\u652F\u4ED8\u914D\u7F6E",
@@ -3058,6 +3057,10 @@
           "kcp-basic": {
             "name": "KCP \u57FA\u7840",
             "description": "mtu / tti \u9ED8\u8BA4"
+          },
+          "faketcp-basic": {
+            "name": "KCP-over-FakeTCP \u57FA\u7840",
+            "description": "PSK + TLS \u4F2A\u88C5 + Brutal KCP \u9ED8\u8BA4\u503C"
           }
         }
       },
@@ -3174,7 +3177,14 @@
           "placeholder": "\u4F18\u60E0\u5238\u7C7B\u578B"
         },
         "value": {
-          "placeholder": "\u8BF7\u8F93\u5165\u91D1\u989D\uFF08\u5143\uFF09"
+          "amount": {
+            "label": "\u4F18\u60E0\u91D1\u989D\uFF08\u5143\uFF09",
+            "placeholder": "\u8BF7\u8F93\u5165\u91D1\u989D\uFF08\u5143\uFF09"
+          },
+          "percent": {
+            "label": "\u4F18\u60E0\u6BD4\u4F8B\uFF08%\uFF09",
+            "placeholder": "\u8BF7\u8F93\u5165\u6BD4\u4F8B\uFF08%\uFF09"
+          }
         },
         "validity": {
           "label": "\u4F18\u60E0\u5238\u6709\u6548\u671F",

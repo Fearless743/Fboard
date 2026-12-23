@@ -1,1 +1,0 @@
-import{t as e}from"./useQuery-CX0FmbGU.js";import{n as t}from"./plan-CZ8c0U9u.js";function n(){return e({queryKey:[`plans`,`options`],queryFn:()=>t(1,200),staleTime:300*1e3,select:e=>(e?.data||[]).map(e=>({id:e.id,name:e.name}))})}export{n as t};

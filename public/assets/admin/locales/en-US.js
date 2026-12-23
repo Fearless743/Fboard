@@ -1107,15 +1107,6 @@
           "title": "Disable Withdrawals",
           "description": "When enabled, users will be prohibited from requesting withdrawals, and invitation commissions will go directly to user balance."
         },
-        "commission_distribution": {
-          "title": "Three-level Distribution",
-          "description": "When enabled, commission will be split according to the three set ratios, total should not exceed 100%.",
-          "l1": "Level 1 Inviter Ratio",
-          "l2": "Level 2 Inviter Ratio",
-          "l3": "Level 3 Inviter Ratio",
-          "placeholder": "Enter ratio e.g. 50"
-        },
-        "distribution_total": "Current distribution total: {{total}}% (should not exceed 100%)",
         "saving": "Saving..."
       },
       "site": {
@@ -1959,6 +1950,9 @@
             "placeholder": "https://example.com",
             "description": "Domain for gateway notifications"
           },
+          "uuid": {
+            "label": "Callback UUID"
+          },
           "handling_fee_percent": {
             "label": "Percentage Fee (%)",
             "placeholder": "0-100"
@@ -1994,6 +1988,11 @@
         },
         "messages": {
           "success": "Saved successfully"
+        },
+        "resetUuid": {
+          "button": "Reset UUID",
+          "warning": "The old callback URL becomes invalid immediately after reset. Update it in the payment gateway dashboard; callbacks for in-flight orders will fail.",
+          "success": "Reset successful. The old callback URL is now invalid"
         },
         "config": {
           "title": "Payment Configuration",
@@ -3083,6 +3082,10 @@
           "kcp-basic": {
             "name": "KCP Basic",
             "description": "default mtu / tti"
+          },
+          "faketcp-basic": {
+            "name": "KCP-over-FakeTCP Basic",
+            "description": "PSK + TLS camouflage + Brutal KCP defaults"
           }
         }
       },
@@ -3174,7 +3177,14 @@
           "placeholder": "Select coupon type"
         },
         "value": {
-          "placeholder": "Enter value (yuan)"
+          "amount": {
+            "label": "Discount Amount (yuan)",
+            "placeholder": "Enter amount (yuan)"
+          },
+          "percent": {
+            "label": "Discount Percentage (%)",
+            "placeholder": "Enter percentage (%)"
+          }
         },
         "validity": {
           "label": "Validity Period",

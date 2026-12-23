@@ -1,0 +1,1 @@
+import{o as e,r as t,s as n,u as r}from"./api-D2U0VkYC.js";var i=()=>`/${e()}`;async function a(e,n){return t(`${i()}${e}`,n)}async function o(e,t){return n(`${i()}${e}`,t)}async function s(e,t){return r(`${i()}${e}`,t)}export{o as n,s as r,a as t};

@@ -258,8 +258,7 @@ pub fn defaults() -> Value {
         "currency": "CNY",
         "currency_symbol": "¥",
         "telegram_bot_enable": 0,
-        "withdraw_close_enable": 0,
-        "commission_distribution_enable": 0
+        "withdraw_close_enable": 0
     })
 }
 

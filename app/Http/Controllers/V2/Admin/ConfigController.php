@@ -197,10 +197,6 @@ class ConfigController extends Controller
                 'commission_withdraw_limit' => admin_setting('commission_withdraw_limit', 100),
                 'commission_withdraw_method' => admin_setting('commission_withdraw_method', Dict::WITHDRAW_METHOD_WHITELIST_DEFAULT),
                 'withdraw_close_enable' => (bool) admin_setting('withdraw_close_enable', 0),
-                'commission_distribution_enable' => (bool) admin_setting('commission_distribution_enable', 0),
-                'commission_distribution_l1' => admin_setting('commission_distribution_l1'),
-                'commission_distribution_l2' => admin_setting('commission_distribution_l2'),
-                'commission_distribution_l3' => admin_setting('commission_distribution_l3'),
             ],
             'site' => [
                 'logo' => admin_setting('logo'),

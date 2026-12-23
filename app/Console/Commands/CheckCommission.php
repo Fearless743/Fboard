@@ -5,7 +5,6 @@ namespace App\Console\Commands;
 use App\Models\CommissionLog;
 use App\Models\Order;
 use App\Models\User;
-use App\Utils\Helper;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\DB;
 
@@ -140,48 +139,27 @@ class CheckCommission extends Command
             return false;
         }
 
-        $level = 3;
-        if ((int) admin_setting('commission_distribution_enable', 0)) {
-            $commissionShareLevels = [
-                0 => (int) admin_setting('commission_distribution_l1'),
-                1 => (int) admin_setting('commission_distribution_l2'),
-                2 => (int) admin_setting('commission_distribution_l3'),
-            ];
+        $inviter = User::query()->lockForUpdate()->find($inviteUserId);
+        if (!$inviter) {
+            return true;
+        }
+        $commissionBalance = (int) $order->commission_balance;
+        if (!$commissionBalance) {
+            return true;
+        }
+        if ((int) admin_setting('withdraw_close_enable', 0)) {
+            $inviter->increment('balance', $commissionBalance);
         } else {
-            $commissionShareLevels = [
-                0 => 100,
-            ];
+            $inviter->increment('commission_balance', $commissionBalance);
         }
-        for ($l = 0; $l < $level; $l++) {
-            $inviter = User::query()->lockForUpdate()->find($inviteUserId);
-            if (!$inviter) {
-                continue;
-            }
-            if (!isset($commissionShareLevels[$l])) {
-                continue;
-            }
-            $commissionBalance = Helper::percentOfCents(
-                (int) $order->commission_balance,
-                $commissionShareLevels[$l]
-            );
-            if (!$commissionBalance) {
-                continue;
-            }
-            if ((int) admin_setting('withdraw_close_enable', 0)) {
-                $inviter->increment('balance', $commissionBalance);
-            } else {
-                $inviter->increment('commission_balance', $commissionBalance);
-            }
-            CommissionLog::create([
-                'invite_user_id' => $inviteUserId,
-                'user_id' => $order->user_id,
-                'trade_no' => $order->trade_no,
-                'order_amount' => $order->total_amount,
-                'get_amount' => $commissionBalance,
-            ]);
-            $inviteUserId = $inviter->invite_user_id;
-            $order->actual_commission_balance = (int) $order->actual_commission_balance + $commissionBalance;
-        }
+        CommissionLog::create([
+            'invite_user_id' => $inviteUserId,
+            'user_id' => $order->user_id,
+            'trade_no' => $order->trade_no,
+            'order_amount' => $order->total_amount,
+            'get_amount' => $commissionBalance,
+        ]);
+        $order->actual_commission_balance = (int) $order->actual_commission_balance + $commissionBalance;
         return true;
     }
 

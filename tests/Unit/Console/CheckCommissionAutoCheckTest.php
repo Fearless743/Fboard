@@ -24,7 +24,6 @@ class CheckCommissionAutoCheckTest extends TestCase
     {
         admin_setting([
             'commission_auto_check_enable' => 1,
-            'commission_distribution_enable' => 0,
             'withdraw_close_enable' => 0,
         ]);
 

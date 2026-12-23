@@ -17,10 +17,6 @@ class ConfigSave extends FormRequest
         'commission_withdraw_limit' => 'nullable|numeric',
         'commission_withdraw_method' => 'nullable|array',
         'withdraw_close_enable' => '',
-        'commission_distribution_enable' => '',
-        'commission_distribution_l1' => 'nullable|numeric',
-        'commission_distribution_l2' => 'nullable|numeric',
-        'commission_distribution_l3' => 'nullable|numeric',
         // site
         'logo' => 'nullable|url',
         'force_https' => '',

@@ -21,7 +21,6 @@ class CheckCommissionDoublePayTest extends TestCase
     public function test_pay_handle_twice_without_status_claim_double_credits_inviter(): void
     {
         admin_setting([
-            'commission_distribution_enable' => 0,
             'withdraw_close_enable' => 0,
         ]);
 
@@ -69,7 +68,6 @@ class CheckCommissionDoublePayTest extends TestCase
     public function test_pay_handle_rejects_when_commission_log_already_exists(): void
     {
         admin_setting([
-            'commission_distribution_enable' => 0,
             'withdraw_close_enable' => 0,
         ]);
 

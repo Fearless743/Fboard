@@ -25,6 +25,7 @@ class Plugin extends AbstractPlugin
         $this->registerTrustTunnel();
         $this->registerMasque();
         $this->registerSnell();
+        $this->registerTsubasa();
     }
 
     /**
@@ -720,6 +721,222 @@ class Plugin extends AbstractPlugin
             'v6_mode' => 'nullable|string|in:default,unshaped,unsafe-raw',
             'reuse' => 'nullable|boolean',
         ], '[snell]', self::builder('snell'), self::password('snell'), [], true);
+    }
+
+    private function registerTsubasa(): void
+    {
+        // Tsubasa（AFK-in-RL/tsubasa）：抗丢包 UDP 隧道 / VPN。节点端为原生 TUN/relay
+        // 服务（非 Xray inbound）；每用户凭证由 HMAC-SHA256 派生为 TSUBASA_PASSWORD。
+        $this->registerProtocolDefinition(ProtocolTypes::TSUBASA, 'Tsubasa', [
+            'mode' => [
+                'type' => 'string',
+                'default' => 'server',
+                'label' => '运行模式',
+                'options' => [
+                    'server' => 'UDP 应用转发（tsubasa-server）',
+                    'tun' => 'VPN 全局隧道（tsubasa-tun，需 root/TUN）',
+                ],
+                'description' => 'server：把解密后的 UDP 负载转发到指定上游（如 WireGuard/游戏服）；tun：整机 IP 流量经 TUN 转发，客户端用 yamabiko/tsubasa-tun。',
+            ],
+            'upstream' => [
+                'type' => 'string',
+                'default' => '',
+                'label' => '上游 UDP 服务',
+                'placeholder' => '127.0.0.1:51820',
+                'show_when' => ['mode' => 'server'],
+                'description' => '仅 server 模式必填：节点解封后转发到的真实 UDP 地址（host:port）。',
+            ],
+            'transport' => [
+                'type' => 'string',
+                'default' => 'udp',
+                'label' => '线路传输',
+                'options' => [
+                    'udp' => 'UDP',
+                    'faketcp' => 'fake-TCP（Linux root）',
+                    'auto' => 'UDP + fake-TCP 双栈（仅 server 模式）',
+                ],
+            ],
+            'mtu' => [
+                'type' => 'integer',
+                'default' => 1452,
+                'label' => 'Wire MTU',
+                'description' => '单个 wire UDP 负载上限（字节），默认 1452。',
+            ],
+            'window' => [
+                'type' => 'string',
+                'default' => 'auto',
+                'label' => '丢包窗口',
+                'placeholder' => 'auto 或 LO-HI（IPv4 total length）',
+            ],
+            'policy' => [
+                'type' => 'string',
+                'default' => 'auto',
+                'label' => '整形策略',
+                'options' => [
+                    'auto' => 'auto',
+                    'padup' => 'padup',
+                    'split' => 'split',
+                ],
+            ],
+            'obfs' => [
+                'type' => 'boolean',
+                'default' => true,
+                'label' => '外层混淆（obfs）',
+                'description' => '按 PSK 混淆 wire；使用 look=quic 时自动由 look 取代。',
+            ],
+            'obfs_prefix' => [
+                'type' => 'string',
+                'default' => 'tls',
+                'label' => '混淆前缀',
+                'options' => [
+                    'tls' => 'TLS 记录前缀（tls，可写进订阅）',
+                    'none' => '随机前缀（none，订阅链接无法表达）',
+                ],
+            ],
+            'look' => [
+                'type' => 'string',
+                'default' => 'none',
+                'label' => '伪装外观（look）',
+                'options' => [
+                    'none' => '无',
+                    'quic' => 'QUIC 外观（look=quic，需填写伪装站点）',
+                ],
+            ],
+            'look_site' => [
+                'type' => 'string',
+                'default' => '',
+                'label' => 'QUIC 伪装站点',
+                'placeholder' => 'www.example.org:443',
+                'show_when' => ['look' => 'quic'],
+                'description' => 'look=quic 时服务端 -look-site 与客户端 sni 的来源（host:port）。',
+            ],
+            'fec' => [
+                'type' => 'boolean',
+                'default' => true,
+                'label' => '前向纠错（FEC）',
+            ],
+            'fec_gen' => [
+                'type' => 'integer',
+                'default' => 16,
+                'label' => 'FEC 世代大小',
+                'description' => '每个 FEC 世代的源包数（默认 16，范围 1-128）。',
+            ],
+            'fec_min' => [
+                'type' => 'integer',
+                'default' => 0,
+                'label' => 'FEC 最小修复数',
+                'description' => '每世代最少要求对端增加的修复包数；0 表示自适应。',
+            ],
+            'fec_target' => [
+                'type' => 'number',
+                'default' => 0.001,
+                'label' => 'FEC 残余丢包目标',
+                'description' => '修复冗余覆盖的残余丢包概率预算，默认 0.001。',
+            ],
+            'harq' => [
+                'type' => 'boolean',
+                'default' => true,
+                'label' => 'FEC HARQ',
+                'description' => '对仍无法解码的世代请求新修复包。',
+            ],
+            'cc' => [
+                'type' => 'boolean',
+                'default' => false,
+                'label' => 'Copa 拥塞控制（实验）',
+            ],
+            'cc_compete' => [
+                'type' => 'boolean',
+                'default' => false,
+                'label' => 'Copa 竞争模式',
+                'show_when' => ['cc' => 'true'],
+                'description' => '仅在启用 Copa 拥塞控制时生效。',
+            ],
+            'reorder' => [
+                'type' => 'boolean',
+                'default' => true,
+                'label' => '重排序缓冲',
+                'description' => '接收端按序号还原应用流，避免路径乱序触发内层 TCP 误重传。',
+            ],
+            'idle' => [
+                'type' => 'integer',
+                'default' => 120,
+                'label' => '会话空闲回收（秒）',
+            ],
+            'workers' => [
+                'type' => 'integer',
+                'default' => 1,
+                'label' => '接收工作线程',
+                'description' => 'Linux 上通过 SO_REUSEPORT 并行收包；1 为单线程。',
+            ],
+            'tun_name' => [
+                'type' => 'string',
+                'default' => 'ts0',
+                'label' => 'TUN 网卡名',
+                'show_when' => ['mode' => 'tun'],
+            ],
+            'tun_addr' => [
+                'type' => 'string',
+                'default' => '10.9.0.1/24',
+                'label' => 'TUN 服务端地址',
+                'placeholder' => '10.9.0.1/24',
+                'show_when' => ['mode' => 'tun'],
+                'description' => '仅 tun 模式使用；客户端需配置同网段的独立地址（如 10.9.0.2/24）。',
+            ],
+            'tun_mtu' => [
+                'type' => 'integer',
+                'default' => 1380,
+                'label' => 'TUN MTU',
+                'show_when' => ['mode' => 'tun'],
+            ],
+            'gateway' => [
+                'type' => 'boolean',
+                'default' => true,
+                'label' => '作为互联网网关（NAT）',
+                'show_when' => ['mode' => 'tun'],
+                'description' => '仅 tun 模式；自动启用 ip_forward 并配置 NAT，退出时回滚。',
+            ],
+            'multi' => [
+                'type' => 'boolean',
+                'default' => true,
+                'label' => '多客户端 TUN 复用',
+                'show_when' => ['mode' => 'tun'],
+                'description' => '仅 tun 模式；每用户独立凭证时开启，按内层地址回程分发。',
+            ],
+            'client_to_client' => [
+                'type' => 'boolean',
+                'default' => false,
+                'label' => '允许客户端互访',
+                'show_when' => ['mode' => 'tun'],
+                'description' => '仅 tun 模式且 multi 开启时生效。',
+            ],
+        ], [
+            'mode' => 'required|string|in:server,tun',
+            'upstream' => 'nullable|string|max:255|required_if:protocol_settings.mode,server',
+            'transport' => 'required|string|in:udp,faketcp,auto',
+            'mtu' => 'required|integer|min:576|max:65535',
+            'window' => 'nullable|string|max:64',
+            'policy' => 'required|string|in:auto,padup,split',
+            'obfs' => 'nullable|boolean',
+            'obfs_prefix' => 'required|string|in:none,tls',
+            'look' => 'required|string|in:none,quic',
+            'look_site' => 'nullable|string|max:255',
+            'fec' => 'nullable|boolean',
+            'fec_gen' => 'required|integer|min:1|max:128',
+            'fec_min' => 'required|integer|min:0|max:128',
+            'fec_target' => 'required|numeric|min:0|max:0.999',
+            'harq' => 'nullable|boolean',
+            'cc' => 'nullable|boolean',
+            'cc_compete' => 'nullable|boolean',
+            'reorder' => 'nullable|boolean',
+            'idle' => 'required|integer|min:1|max:86400',
+            'workers' => 'required|integer|min:1|max:64',
+            'tun_name' => 'nullable|string|max:15',
+            'tun_addr' => 'nullable|string|max:64',
+            'tun_mtu' => 'required|integer|min:576|max:9000',
+            'gateway' => 'nullable|boolean',
+            'multi' => 'nullable|boolean',
+            'client_to_client' => 'nullable|boolean',
+        ], '[tsubasa]', self::builder('tsubasa'), self::password('tsubasa'), ['tsubasa_tun', 'tsubasa-server'], true);
     }
 
     private static function getRealityFields(): array

@@ -27,6 +27,7 @@ final class ProtocolTypes
     public const TRUSTTUNNEL = 'trusttunnel';
     public const MASQUE = 'masque';
     public const SNELL = 'snell';
+    public const TSUBASA = 'tsubasa';
 
     /**
      * CoreProtocols 注册的全部 type（不含别名）。
@@ -52,6 +53,7 @@ final class ProtocolTypes
             self::TRUSTTUNNEL,
             self::MASQUE,
             self::SNELL,
+            self::TSUBASA,
         ];
     }
 }

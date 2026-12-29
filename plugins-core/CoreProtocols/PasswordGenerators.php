@@ -102,6 +102,19 @@ class PasswordGenerators
     }
 
     /**
+     * Tsubasa：由物理节点 ID + 用户 uuid + APP_KEY 经 HMAC-SHA256 稳定生成
+     * 每用户 TSUBASA_PASSWORD（节点端再经 Argon2id 派生 PSK）。
+     * 虚拟子节点沿用父节点身份，保证同账号在父子节点上凭证一致。
+     */
+    public static function tsubasa(Server $node, User $user): string
+    {
+        $physicalNodeId = (int) ($node->parent_id ?: $node->id);
+        $key = 'fboard-tsubasa|' . $physicalNodeId . '|' . (string) config('app.key');
+        $raw = hash_hmac('sha256', (string) ($user->uuid ?? ''), $key, true);
+        return 'tb_' . rtrim(strtr(base64_encode($raw), '+/', '-_'), '=');
+    }
+
+    /**
      * 订阅侧 server_key（Shadowsocks 用 16 字节摘要）。
      */
     public static function shadowsocksServerKey(Server $node): ?string

@@ -25,6 +25,7 @@ class General extends AbstractProtocol
         ProtocolTypes::TRUSTTUNNEL,
         ProtocolTypes::MASQUE,
         ProtocolTypes::SNELL,
+        ProtocolTypes::TSUBASA,
     ];
 
     protected $protocolRequirements = [
@@ -53,6 +54,7 @@ class General extends AbstractProtocol
                 ProtocolTypes::TRUSTTUNNEL => self::buildTrustTunnel($item['password'], $item),
                 ProtocolTypes::MASQUE => self::buildMasque($item['password'], $item),
                 ProtocolTypes::SNELL => self::buildSnell($item['password'], $item),
+                ProtocolTypes::TSUBASA => self::buildTsubasa($item['password'], $item),
                 default => '',
             };
         }
@@ -506,6 +508,70 @@ class General extends AbstractProtocol
         }
         $addr = Helper::wrapIPv6($server['host']);
         return "snell://{$userinfo}@{$addr}:{$server['port']}/?" . http_build_query($params) . "#{$name}\r\n";
+    }
+
+    public static function buildTsubasa($password, $server)
+    {
+        // tsubasa://<TSUBASA_PASSWORD>@host:port?obfs=tls|look=quic&sni=...&transport=faketcp...#name
+        // yamabiko 直接导入该链接；obfs_prefix=none 无法由分享链接表达，故省略 obfs。
+        $protocolSettings = data_get($server, 'protocol_settings', []) ?: [];
+        $credential = (string) data_get($server, 'password', $password);
+        $host = trim((string) ($server['host'] ?? ''));
+        $port = (int) ($server['port'] ?? 0);
+        if ($credential === '' || $host === '' || $port <= 0 || $port > 65535) {
+            return '';
+        }
+        $name = rawurlencode((string) ($server['name'] ?? ''));
+        $params = [];
+        $look = ($protocolSettings['look'] ?? 'none') === 'quic' ? 'quic' : 'none';
+        $obfs = (bool) ($protocolSettings['obfs'] ?? true);
+        $obfsPrefix = ($protocolSettings['obfs_prefix'] ?? 'tls') === 'none' ? 'none' : 'tls';
+        if ($look === 'quic') {
+            $params['look'] = 'quic';
+            $sni = self::tsubasaHostOf((string) ($protocolSettings['look_site'] ?? ''));
+            if ($sni !== '') {
+                $params['sni'] = $sni;
+            }
+        } elseif ($obfs && $obfsPrefix === 'tls') {
+            $params['obfs'] = 'tls';
+        }
+        switch ((string) ($protocolSettings['transport'] ?? 'udp')) {
+            case 'faketcp':
+                $params['transport'] = 'faketcp';
+                break;
+            case 'auto':
+                $params['transport'] = 'faketcp-auto';
+                break;
+            default:
+                break;
+        }
+        $addr = Helper::wrapIPv6($host);
+        $uri = 'tsubasa://' . rawurlencode($credential) . '@' . $addr . ':' . $port;
+        if (!empty($params)) {
+            $uri .= '?' . http_build_query($params, '', '&', PHP_QUERY_RFC3986);
+        }
+        return $uri . '#' . $name . "\r\n";
+    }
+
+    private static function tsubasaHostOf(string $addr): string
+    {
+        $addr = trim($addr);
+        if ($addr === '') {
+            return '';
+        }
+        if (str_contains($addr, '://')) {
+            $host = parse_url($addr, PHP_URL_HOST);
+            return is_string($host) ? $host : '';
+        }
+        if (str_starts_with($addr, '[')) {
+            $end = strpos($addr, ']');
+            return $end !== false ? substr($addr, 1, $end - 1) : trim($addr, '[]');
+        }
+        if (substr_count($addr, ':') === 1) {
+            [$host] = explode(':', $addr, 2);
+            return $host;
+        }
+        return $addr;
     }
 
     public static function buildAnyTLS($password, $server)

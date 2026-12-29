@@ -281,6 +281,84 @@ class NodeConfigBuilders
         ];
     }
 
+    /**
+     * Tsubasa（AFK-in-RL/tsubasa 抗丢包 UDP 隧道 / VPN）。
+     * 所有协议字段以 tsubasa_ 前缀下发，避免与其它协议的 transport/obfs 冲突。
+     */
+    public static function tsubasa(Server $node, array $baseConfig): array
+    {
+        $raw = $node->protocol_settings ?? [];
+
+        $mode = in_array($raw['mode'] ?? 'server', ['server', 'tun'], true) ? ($raw['mode'] ?? 'server') : 'server';
+        $transport = in_array($raw['transport'] ?? 'udp', ['udp', 'faketcp', 'auto'], true) ? ($raw['transport'] ?? 'udp') : 'udp';
+        $policy = in_array($raw['policy'] ?? 'auto', ['auto', 'padup', 'split'], true) ? ($raw['policy'] ?? 'auto') : 'auto';
+        $obfsPrefix = in_array($raw['obfs_prefix'] ?? 'tls', ['none', 'tls'], true) ? ($raw['obfs_prefix'] ?? 'tls') : 'tls';
+        $look = ($raw['look'] ?? 'none') === 'quic' ? 'quic' : 'none';
+        $lookSite = trim((string) ($raw['look_site'] ?? ''));
+        if ($look === 'quic' && self::tsubasaHostOf($lookSite) === '') {
+            $look = 'none';
+        }
+        $window = trim((string) ($raw['window'] ?? ''));
+        $fecGen = max(1, min(128, (int) ($raw['fec_gen'] ?? 16) ?: 16));
+        $fecMin = max(0, min($fecGen, (int) ($raw['fec_min'] ?? 0)));
+        $fecTarget = (float) ($raw['fec_target'] ?? 0.001);
+        if ($fecTarget <= 0) {
+            $fecTarget = 0.001;
+        }
+
+        return [
+            ...$baseConfig,
+            'server_port' => (int) $node->server_port,
+            'tsubasa_mode' => $mode,
+            'tsubasa_upstream' => trim((string) ($raw['upstream'] ?? '')),
+            'tsubasa_transport' => $transport,
+            'tsubasa_mtu' => (int) ($raw['mtu'] ?? 1452) ?: 1452,
+            'tsubasa_window' => $window !== '' ? $window : 'auto',
+            'tsubasa_policy' => $policy,
+            'tsubasa_obfs' => (bool) ($raw['obfs'] ?? true),
+            'tsubasa_obfs_prefix' => $obfsPrefix,
+            'tsubasa_look' => $look,
+            'tsubasa_look_site' => $lookSite,
+            'tsubasa_fec' => (bool) ($raw['fec'] ?? true),
+            'tsubasa_fec_gen' => $fecGen,
+            'tsubasa_fec_min' => $fecMin,
+            'tsubasa_fec_target' => $fecTarget,
+            'tsubasa_harq' => (bool) ($raw['harq'] ?? true),
+            'tsubasa_cc' => (bool) ($raw['cc'] ?? false),
+            'tsubasa_cc_compete' => (bool) ($raw['cc_compete'] ?? false),
+            'tsubasa_reorder' => (bool) ($raw['reorder'] ?? true),
+            'tsubasa_idle_secs' => (int) ($raw['idle'] ?? 120) ?: 120,
+            'tsubasa_workers' => max(1, (int) ($raw['workers'] ?? 1) ?: 1),
+            'tsubasa_tun_name' => trim((string) ($raw['tun_name'] ?? '')) ?: 'ts0',
+            'tsubasa_tun_addr' => trim((string) ($raw['tun_addr'] ?? '')) ?: '10.9.0.1/24',
+            'tsubasa_tun_mtu' => (int) ($raw['tun_mtu'] ?? 1380) ?: 1380,
+            'tsubasa_gateway' => (bool) ($raw['gateway'] ?? true),
+            'tsubasa_multi' => (bool) ($raw['multi'] ?? true),
+            'tsubasa_client_to_client' => (bool) ($raw['client_to_client'] ?? false),
+        ];
+    }
+
+    private static function tsubasaHostOf(string $addr): string
+    {
+        $addr = trim($addr);
+        if ($addr === '') {
+            return '';
+        }
+        if (str_contains($addr, '://')) {
+            $host = parse_url($addr, PHP_URL_HOST);
+            return is_string($host) ? $host : '';
+        }
+        if (str_starts_with($addr, '[')) {
+            $end = strpos($addr, ']');
+            return $end !== false ? substr($addr, 1, $end - 1) : trim($addr, '[]');
+        }
+        if (substr_count($addr, ':') === 1) {
+            [$host] = explode(':', $addr, 2);
+            return $host;
+        }
+        return $addr;
+    }
+
     public static function trusttunnel(Server $node, array $baseConfig): array
     {
         $protocolSettings = $node->protocol_settings;

@@ -16,15 +16,19 @@ use Illuminate\Support\Facades\File;
 */
 
 
-//TODO:: 兼容
-Route::get('/' . admin_setting('secure_path', admin_setting('frontend_admin_path', hash('crc32b', config('app.key')))), function () {
+$securePath = admin_setting('secure_path', admin_setting('frontend_admin_path', hash('crc32b', config('app.key'))));
+
+$renderAdmin = function () use ($securePath) {
     return view('admin', [
         'title' => admin_setting('app_name', 'Fboard'),
         'version' => app(UpdateService::class)->getCurrentVersion(),
         'logo' => admin_setting('logo'),
-        'secure_path' => admin_setting('secure_path', admin_setting('frontend_admin_path', hash('crc32b', config('app.key'))))
+        'secure_path' => $securePath
     ]);
-});
+};
+
+//TODO:: 兼容
+Route::get('/' . $securePath, $renderAdmin);
 
 Route::get('/' . (admin_setting('subscribe_path', 's')) . '/{token}', [\App\Http\Controllers\V1\Client\ClientController::class, 'subscribe'])
     ->middleware('client')
@@ -107,3 +111,10 @@ Route::get('/plugins/{pluginCode}/{path?}', function (string $pluginCode, string
 
     return response()->file($filePath, $mime ? ['Content-Type' => $mime] : []);
 })->where('path', '.*');
+
+// 后台 SPA 入口兜底：
+// 前端使用 HashRouter，正常页面地址是 /{secure_path}#/xxx；但书签、
+// 外部跳转或历史 URL 仍可能命中 /{secure_path}/xxx 子路径。
+// 这些 GET 请求统一回退到 admin 外壳，避免刷新/直达时返回 404。
+// 注册在所有具体路由之后，避免抢走订阅、插件静态文件等路由。
+Route::get('/' . $securePath . '/{path?}', $renderAdmin)->where('path', '.*');
